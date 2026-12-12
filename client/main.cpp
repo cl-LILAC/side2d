@@ -251,6 +251,14 @@ int run(const Options &o) {
   Video video;
   uint32_t wake = 0, reload_ev = 0;
   if (!o.check) {
+    // Prefer native Wayland when WAYLAND_DISPLAY is active (SDL3 otherwise
+    // falls back to XWayland on compositors without wp_fifo_manager_v1).
+    // Respects any explicit SDL_VIDEO_DRIVER / SDL_VIDEODRIVER env override.
+    if (const char *wl = getenv("WAYLAND_DISPLAY");
+        wl && *wl && !getenv("SDL_VIDEO_DRIVER") &&
+        !getenv("SDL_VIDEODRIVER")) {
+      SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
+    }
     if (!SDL_Init(SDL_INIT_VIDEO))
       throw std::runtime_error(SDL_GetError());
     wake = SDL_RegisterEvents(2);
