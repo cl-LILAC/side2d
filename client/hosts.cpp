@@ -42,6 +42,10 @@ std::pair<Fd, pid_t> spawn_bridge(const HostSpec &spec, const std::string &targe
   int sv[2]{-1, -1};
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0)
     throw std::runtime_error("socketpair failed");
+  std::vector<char *> cargv;
+  for (auto &arg : argv)
+    cargv.push_back(arg.data());
+  cargv.push_back(nullptr);
   pid_t pid = fork();
   if (pid < 0) {
     close(sv[0]);
@@ -54,13 +58,9 @@ std::pair<Fd, pid_t> spawn_bridge(const HostSpec &spec, const std::string &targe
     dup2(sv[1], STDOUT_FILENO);
     close(sv[1]);
     dup2(error_writer.fd, STDERR_FILENO);
-    std::vector<char *> cargv;
-    cargv.reserve(argv.size() + 1);
-    for (auto &a : argv)
-      cargv.push_back(a.data());
-    cargv.push_back(nullptr);
     execvp(cargv[0], cargv.data());
-    perror(cargv[0]);
+    constexpr char message[] = "could not execute bridge";
+    (void)!write(STDERR_FILENO, message, sizeof(message) - 1);
     _exit(127);
   }
   close(sv[1]);
@@ -137,15 +137,33 @@ std::string classify_transport(const std::string &target) {
   return "custom";
 }
 
-HostManager::Remote::~Remote() {
-  join_connector();
-  ws.reset();
-  pending_ws.reset();
+void HostManager::Remote::cancel() {
+  connector.request_stop();
+  if (ws)
+    ws->interrupt();
+  std::lock_guard lock(pending_mu);
+  if (pending_ws)
+    pending_ws->interrupt();
 }
 
-void HostManager::Remote::join_connector() {
-  if (connector.joinable())
-    connector.join();
+void HostManager::retire(Retired item) {
+  {
+    std::lock_guard lock(retire_mu);
+    retired.push_back(std::move(item));
+  }
+  retire_ready.notify_one();
+}
+
+void HostManager::reap(std::stop_token stop) {
+  for (;;) {
+    std::unique_lock lock(retire_mu);
+    retire_ready.wait(lock, stop, [&] { return !retired.empty(); });
+    if (retired.empty())
+      return;
+    auto item = std::move(retired.front());
+    retired.pop_front();
+    lock.unlock(); // Destruction and joins must never hold the queue lock.
+  }
 }
 
 std::string system_hostname() {
@@ -166,11 +184,20 @@ void HostManager::set_local_label(std::string label) {
 HostManager::HostManager(Workspace &local, std::function<void()> wake,
                          std::function<void(Workspace &)> on_switch)
     : local_ws(local), wake_ui(std::move(wake)),
-      on_active_changed(std::move(on_switch)) {
+      on_active_changed(std::move(on_switch)),
+      reaper([this](std::stop_token stop) { reap(stop); }) {
   set_local_label({});
 }
 
-HostManager::~HostManager() { remotes.clear(); }
+HostManager::~HostManager() {
+  for (auto &r : remotes) {
+    r->cancel();
+    retire(std::move(r));
+  }
+  // Drain and join while the wake callback and local workspace are still live.
+  reaper.request_stop();
+  reaper.join();
+}
 
 HostManager::Remote *HostManager::find(const std::string &id) {
   for (auto &r : remotes)
@@ -217,19 +244,24 @@ void HostManager::start_connect(Remote &r) {
     targets.push_back({}); // direct bridge command
   }
   auto wake = wake_ui;
-  r.connector = std::thread([&r, spec = std::move(spec), targets = std::move(targets),
-                             wake = std::move(wake)] {
+  r.connector = std::jthread([&r, spec = std::move(spec), targets = std::move(targets),
+                              wake = std::move(wake)](std::stop_token stop) {
     std::unique_ptr<Workspace> created;
     std::string err, used;
     Fd errors;
     for (size_t i = 0; i < targets.size() && !created; ++i) {
+      if (stop.stop_requested())
+        return;
       const auto &target = targets[i];
       // Shorter TCP timeout while other targets remain to be tried.
       int timeout = i + 1 < targets.size() ? 3 : 5;
       Fd attempt_errors;
       try {
         auto [fd, pid] = spawn_bridge(spec, target, timeout, attempt_errors);
-        created = std::make_unique<Workspace>(std::move(fd), wake, pid);
+        auto ws = std::make_unique<Workspace>(std::move(fd), wake, pid, stop);
+        std::stop_callback cancel(stop, [ptr = ws.get()] { ptr->interrupt(); });
+        ws->prompts = std::get<PromptListing>(ws->request(PromptsRead{})).prompts;
+        created = std::move(ws);
         used = target;
         errors = std::move(attempt_errors);
       } catch (const std::exception &e) {
@@ -245,6 +277,8 @@ void HostManager::start_connect(Remote &r) {
       err.clear();
     {
       std::lock_guard lock(r.pending_mu);
+      if (stop.stop_requested())
+        return;
       r.pending_ws = std::move(created);
       r.pending_error = std::move(err);
       r.pending_target = std::move(used);
@@ -283,12 +317,19 @@ void HostManager::add(HostSpec spec) {
 void HostManager::remove(const std::string &id) {
   if (id == "local")
     return;
+  auto it = std::find_if(remotes.begin(), remotes.end(),
+                         [&](const auto &r) { return r->spec.id == id; });
+  if (it == remotes.end())
+    return;
+  auto removed = std::move(*it);
+  remotes.erase(it);
+  removed->cancel();
   if (current_id == id) {
     current_id = "local";
     if (on_active_changed)
       on_active_changed(local_ws);
   }
-  std::erase_if(remotes, [&](const auto &r) { return r->spec.id == id; });
+  retire(std::move(removed));
 }
 
 bool HostManager::select(const std::string &id) {
@@ -319,8 +360,13 @@ void HostManager::reconnect(const std::string &id) {
   auto *r = find(id);
   if (!r)
     return;
-  if (r->status == HostStatus::Connected && r->ws && r->ws->healthy())
-    return;
+  if (r->status == HostStatus::Connected && r->ws) {
+    if (r->ws->healthy())
+      return;
+    // A manual retry can beat tick() to a dead connection. Switch the UI off
+    // the old workspace before the connector can replace it.
+    notify_disconnect(id, r->ws->error_text());
+  }
   r->backoff_ms = 1000;
   r->next_retry_ns = 0;
   if (!r->connector.joinable())
@@ -334,7 +380,9 @@ void HostManager::notify_disconnect(const std::string &id,
     return;
   uint64_t now = SDL_GetTicksNS();
   r->error = reason;
-  r->ws.reset();
+  r->ws->interrupt();
+  auto old = std::move(r->ws);
+  r->stderr_fd = Fd{};
   r->status = HostStatus::Reconnecting;
   r->backoff_ms = 1000;
   r->next_retry_ns = now + uint64_t(r->backoff_ms) * 1000000ull;
@@ -345,6 +393,7 @@ void HostManager::notify_disconnect(const std::string &id,
     if (on_active_changed)
       on_active_changed(local_ws);
   }
+  retire(std::move(old));
 }
 
 int HostManager::tick() {
@@ -363,7 +412,7 @@ int HostManager::tick() {
       done = r.attempt_done;
     }
     if (done) {
-      r.join_connector();
+      retire(std::move(r.connector));
       std::unique_ptr<Workspace> ws;
       std::string err, target;
       Fd errors;
@@ -376,23 +425,14 @@ int HostManager::tick() {
         r.attempt_done = false;
       }
       if (ws) {
-        try {
-          ws->prompts =
-              std::get<PromptListing>(ws->request(PromptsRead{})).prompts;
-          r.ws = std::move(ws);
-          r.stderr_fd = std::move(errors);
-          r.active_target = target;
-          r.transport = r.spec.cmd.empty() ? classify_transport(target) : "custom";
-          r.status = HostStatus::Connected;
-          r.error.clear();
-          r.backoff_ms = 1000;
-          r.next_retry_ns = 0;
-        } catch (const std::exception &e) {
-          r.error = e.what();
-          r.status = HostStatus::Reconnecting;
-          r.next_retry_ns = now + uint64_t(r.backoff_ms) * 1000000ull;
-          r.backoff_ms = next_backoff(r.backoff_ms);
-        }
+        r.ws = std::move(ws);
+        r.stderr_fd = std::move(errors);
+        r.active_target = target;
+        r.transport = r.spec.cmd.empty() ? classify_transport(target) : "custom";
+        r.status = HostStatus::Connected;
+        r.error.clear();
+        r.backoff_ms = 1000;
+        r.next_retry_ns = 0;
       } else {
         r.error = err.empty() ? "connection failed" : err;
         r.status = HostStatus::Reconnecting;
@@ -407,18 +447,7 @@ int HostManager::tick() {
         read_errors(r.stderr_fd);
         r.ws->drain();
       } catch (const std::exception &e) {
-        r.error = e.what();
-        r.ws.reset();
-        r.status = HostStatus::Reconnecting;
-        r.backoff_ms = 1000;
-        r.next_retry_ns = now + uint64_t(r.backoff_ms) * 1000000ull;
-        r.backoff_ms = next_backoff(r.backoff_ms);
-        if (current_id == r.spec.id) {
-          current_id = "local";
-          local_ws.notice = "Host " + r.spec.label + " disconnected — reconnecting";
-          if (on_active_changed)
-            on_active_changed(local_ws);
-        }
+        notify_disconnect(r.spec.id, e.what());
       }
     }
 

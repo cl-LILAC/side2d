@@ -2,6 +2,7 @@
 #include "client/workspace.hpp"
 #include <memory>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace side2::ui {
@@ -56,9 +57,9 @@ class HostManager {
     std::string pending_target;
     Fd pending_stderr;
     std::string active_target, transport;
-    std::thread connector;
-    ~Remote();
-    void join_connector();
+    // Destroy first: the connector publishes into the fields above.
+    std::jthread connector;
+    void cancel();
   };
 
   Workspace &local_ws;
@@ -67,6 +68,17 @@ class HostManager {
   std::string current_id{"local"};
   std::string local_label;
   std::vector<std::unique_ptr<Remote>> remotes;
+
+  // Dropping a workspace may join a reader and wait for the bridge process.
+  // The reaper owns everything it destroys and is joined before its queue.
+  using Retired = std::variant<std::unique_ptr<Remote>, std::unique_ptr<Workspace>,
+                               std::jthread>;
+  std::mutex retire_mu;
+  std::condition_variable_any retire_ready;
+  std::deque<Retired> retired;
+  std::jthread reaper;
+  void retire(Retired item);
+  void reap(std::stop_token stop);
 
   Remote *find(const std::string &id);
   void start_connect(Remote &r);

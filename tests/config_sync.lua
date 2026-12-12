@@ -29,6 +29,7 @@ local host_statuses = {
     {id = "chungus2", status = "disconnected"},
 }
 local put_log, pending_changes = {}, {}
+local reject_ties = false
 local applied_keybinds, applied_prefs, applied_themes = 0, 0, 0
 local local_font = {family = "Envy Code R", size = 14, ui_family = "Envy Code R", ui_size = 12, ui_scale = 1.0}
 local local_files = {
@@ -86,7 +87,8 @@ side2 = {
         config_put = function(hid, rp, mtime_ms, content)
             put_log[#put_log + 1] = {host = hid, relpath = rp, mtime_ms = mtime_ms}
             local cur = stores[hid][rp]
-            if cur and (fake_hash(cur.content) == fake_hash(content) or cur.mtime_ms >= mtime_ms) then
+            if cur and (fake_hash(cur.content) == fake_hash(content) or cur.mtime_ms > mtime_ms
+                or (cur.mtime_ms == mtime_ms and (reject_ties or fake_hash(cur.content) > fake_hash(content)))) then
                 return true
             end
             stores[hid][rp] = {mtime_ms = mtime_ms, content = content}
@@ -157,4 +159,40 @@ pending_changes = {{host = "local", relpath = "themes/amber.lua", mtime_ms = 800
 cs.poll({})
 assert(applied_themes == 1, "live ConfigChanged hot-reloaded themes")
 
-print("config_sync allowlist, LWW merge, loop immunity, catch-up, fanout, font isolation and live push verified")
+-- Isolate one peer and make its higher hash win a timestamp tie. An old
+-- daemon replies Ack but ignores the put. No local hot-apply is warranted.
+host_statuses[2].status = "disconnected"
+cs.sync_all({}) -- settle the earlier broadcast before isolating the tie
+local low, high = 'return {theme="a"}', 'return {theme="blue"}'
+if fake_hash(low) > fake_hash(high) then low, high = high, low end
+assert(fake_hash(low) < fake_hash(high))
+local rp = "preferences.lua"
+stores["local"][rp] = {mtime_ms = 9000, content = low}
+stores["steam-machine"][rp] = {mtime_ms = 9000, content = high}
+local before = applied_prefs
+reject_ties = true
+stats = cs.sync_all({})
+assert(stats.skipped == 1 and stats.pulled == 0 and #stats.applied == 0)
+assert(stores["local"][rp].content == low and applied_prefs == before)
+assert(cs.broadcast_file(rp, low, 9000) == 0, "ignored broadcast was counted")
+reject_ties = false
+stats = cs.sync_all({})
+assert(stats.skipped == 0 and stats.pulled == 1 and stats.applied[1] == rp)
+assert(stores["local"][rp].content == high and applied_prefs == before + 1)
+puts_before = #put_log
+cs.sync_all({})
+assert(#put_log == puts_before, "accepted tie did not converge")
+
+-- A concurrent newer write can win after a successful put.
+local put = side2.hosts.config_put
+stores["steam-machine"][rp] = {mtime_ms = 8999, content = low}
+side2.hosts.config_put = function(hid, path, ts, content)
+    put(hid, path, ts, content)
+    stores[hid][path] = {mtime_ms = ts + 1, content = low}
+    return true
+end
+stats = cs.sync_all({})
+assert(stats.pushed == 0 and stats.skipped == 1, "superseded write was counted")
+side2.hosts.config_put = put
+
+print("config_sync allowlist, merge, catch-up, fanout, live push and verified tie convergence passed")

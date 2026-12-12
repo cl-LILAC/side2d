@@ -248,10 +248,8 @@ function commands.load_user_keybinds()
     end
     local src = side2.system.config_read("keybinds.lua")
     if not src or src == "" then return end
-    local chunk = loadstring(src, "keybinds.lua")
-    if not chunk then return end
-    local ok, tbl = pcall(chunk)
-    if not ok or type(tbl) ~= "table" then return end
+    local tbl = side2.ui.load("config_sync.lua").load_table(src, "keybinds.lua")
+    if not tbl then return end
     for id, chord in pairs(tbl) do
         if type(id) == "string" and type(chord) == "string" then
             user_overrides[id] = chord

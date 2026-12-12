@@ -144,6 +144,9 @@ local function read_config_table(name)
     end
     local src = side2.system.config_read(name)
     if not src or src == "" then return nil end
+    if name == "preferences.lua" then
+        return ui.load("config_sync.lua").load_table(src, name)
+    end
     local chunk = loadstring(src, name)
     if not chunk then return nil end
     local ok, tbl = pcall(chunk)
