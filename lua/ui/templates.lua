@@ -182,6 +182,84 @@ function M.resume_argv(keep)
     return {}
 end
 
+-- Shared across UI module reloads and windows, scoped to the host that owns the PTY.
+side2._tab_recovery = side2._tab_recovery or {hosts = {}}
+local recovery = side2._tab_recovery
+local function host_recovery(host)
+    if not recovery.hosts[host] then recovery.hosts[host] = {seen = {}, attempts = {}} end
+    return recovery.hosts[host]
+end
+
+local function attempt_key(tab, i)
+    return tab.id .. "/" .. i .. "/" .. (tab.nodes[i].keep.external_session_id or "")
+end
+
+function M.resume_error(host, tab, i)
+    local result = host_recovery(host).attempts[attempt_key(tab, i)]
+    return type(result) == "string" and result or nil
+end
+
+function M.resume_leaf(host, tab, i, manual)
+    local state = host_recovery(host)
+    local key = attempt_key(tab, i)
+    if not manual and state.attempts[key] then return end
+    state.attempts[key] = true
+    local keep = tab.nodes[i].keep
+    local cwd = keep.cwd or ""
+    local select = manual or i == tab.active_leaf
+    local ok, sid = pcall(api.terminal_create, cwd, M.resume_argv(keep), select)
+    if not ok or type(sid) ~= "number" or sid <= 0 then
+        state.attempts[key] = ok and "Terminal did not start" or tostring(sid)
+        return
+    end
+    state.seen[sid] = true
+    local nodes = M.copy_nodes(tab.nodes)
+    nodes[i].session_id = sid
+    local updated, err = pcall(spaces.tab_update, tab.id, {
+        title = tab.title, pinned = tab.pinned, active_leaf = manual and i or tab.active_leaf,
+        nodes = nodes, labels = tab.labels, meta = tab.meta,
+    })
+    if not updated then
+        state.attempts[key] = tostring(err)
+        if api.terminal_kill then pcall(api.terminal_kill, sid) end
+        return
+    end
+    if spaces.register_session and (keep.harness or "") ~= "" and (keep.external_session_id or "") ~= "" then
+        pcall(spaces.register_session, sid, keep.harness, keep.external_session_id, cwd)
+    end
+    if manual then api.focus("terminal") end
+    return sid
+end
+
+function M.visit_tab(host, ws, sp, tab, summaries)
+    local state = host_recovery(host)
+    for sid, sum in pairs(summaries) do
+        if sum.alive then state.seen[sid] = true end
+    end
+    if not sp or not tab or sp.id ~= ws.active_space_id or tab.id ~= sp.active_tab_id then return end
+    local visited = recovery.host ~= host or recovery.tab ~= tab.id
+    recovery.host, recovery.tab = host, tab.id
+    local resumed
+    for i, node in ipairs(tab.nodes or {}) do
+        if not node.is_split and node.kind == "terminal" and not M.is_tool(node) then
+            local sid, keep = node.session_id or 0, node.keep
+            local status = sid > 0 and spaces.status(sid) or {}
+            if sid > 0 and (status.unread or (visited and status.attention)) then
+                spaces.clear_flags(sid)
+            end
+            if not resumed and not (summaries[sid] and summaries[sid].alive) and not status.alive
+                and not state.seen[sid] and not status.was_alive and keep
+                and (not side2._settings or side2._settings.auto_resume_tabs ~= false)
+                and (keep.enabled or ((keep.harness or "") ~= "" and (keep.external_session_id or "") ~= ""))
+                and #M.resume_argv(keep) > 0 then
+                -- Refresh the workspace before considering another leaf in this split.
+                resumed = M.resume_leaf(host, tab, i, false)
+            end
+        end
+    end
+    return resumed
+end
+
 function M.spawn_tab(template_id, space)
     local is_remote = api.info and ((api.info().host or "local") ~= "local")
     if not space then

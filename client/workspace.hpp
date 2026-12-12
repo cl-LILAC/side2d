@@ -59,7 +59,7 @@ class Workspace {
   void frame(TerminalFrame);
 
 public:
-  std::set<SessionId> subscribed, unread, attention;
+  std::set<SessionId> subscribed, unread, attention, observed_alive;
   std::map<SessionId, TerminalFrame> screens;
   std::map<SessionId, TerminalStatusUpdate> statuses;
   std::map<SessionId, AgentStatusUpdate> agent_statuses;
@@ -100,10 +100,11 @@ public:
   void drain();
   void refresh_workspace();
   bool kill_terminal(SessionId sid, int sig = 0);
-  void terminal(SessionId); // zero creates
+  void terminal(SessionId, bool visited = true); // zero creates
   SessionId terminal_create(const std::string &cwd,
                             const std::vector<std::string> &argv,
-                            uint16_t cols = 80, uint16_t rows = 24);
+                            uint16_t cols = 80, uint16_t rows = 24,
+                            bool select = true);
   const TerminalFrame *screen_for(SessionId);
   const BufferSnapshot *buffer_for(BufferId);
   void clear_flags(SessionId);

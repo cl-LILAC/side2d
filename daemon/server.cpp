@@ -177,7 +177,7 @@ ConfigTarget config_target(const std::string &path,
   return {std::move(dir), path};
 }
 
-uint64_t config_mtime(const struct stat &st) {
+uint64_t file_mtime_ms(const struct stat &st) {
   return st.st_mtim.tv_sec < 0 ? 0
                                : uint64_t(st.st_mtim.tv_sec) * 1000 +
                                      st.st_mtim.tv_nsec / 1000000;
@@ -199,7 +199,7 @@ ConfigFileData read_config(int dir, const std::string &name,
     throw Problem(ErrorCode::Invalid, "expected regular config file");
   if (uint64_t(st.st_size) > config_file_limit)
     throw Problem(ErrorCode::Limit, "config file exceeds 256 KiB");
-  ConfigFileData out{path, config_mtime(st), {}, {}};
+  ConfigFileData out{path, file_mtime_ms(st), {}, {}};
   out.content.reserve(st.st_size);
   char buf[8192];
   for (;;) {
@@ -333,7 +333,7 @@ bool put_config(const ConfigFilePut &m) {
     struct stat st {};
     if (fstat(file.fd, &st) < 0)
       config_error("stat temporary config file");
-    if (config_mtime(st) != m.mtime_ms)
+    if (file_mtime_ms(st) != m.mtime_ms)
       throw Problem(ErrorCode::Invalid, "mtime outside filesystem range");
     if (renameat(dir.fd, tmp.c_str(), dir.fd, name.c_str()) < 0)
       config_error("replace config file");
@@ -423,8 +423,11 @@ TranscriptChunk tail_transcript(const TranscriptTail &req) {
 
 // Read only the metadata line for a rollout. History may contain several
 // entries, so stream it with bounded memory and skip oversized records.
+using LookupClock = std::chrono::steady_clock;
+using LookupDeadline = LookupClock::time_point;
 template <class Visit>
-void json_lines(const Fd &fd, bool first_only, Visit visit) {
+void json_lines(const Fd &fd, bool first_only, LookupDeadline deadline,
+                Visit visit) {
   constexpr size_t max_line = 4 * 1024 * 1024;
   std::array<char, 8192> chunk;
   std::string line;
@@ -438,7 +441,7 @@ void json_lines(const Fd &fd, bool first_only, Visit visit) {
     line.clear();
     oversized = false;
   };
-  for (;;) {
+  while (LookupClock::now() < deadline) {
     auto n = read(fd.fd, chunk.data(), chunk.size());
     if (n < 0 && errno == EINTR)
       continue;
@@ -489,12 +492,14 @@ bool single_name(const std::string &id) {
          id.find('\0') == id.npos;
 }
 
-template <class Visit> void entries(const fs::path &dir, Visit visit) {
+template <class Visit>
+void entries(const fs::path &dir, LookupDeadline deadline, Visit visit) {
   std::error_code ec;
   if (fs::symlink_status(dir, ec).type() != fs::file_type::directory)
     return;
   fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
-  for (fs::directory_iterator end; !ec && it != end; it.increment(ec))
+  for (fs::directory_iterator end;
+       !ec && it != end && LookupClock::now() < deadline; it.increment(ec))
     visit(*it);
 }
 
@@ -504,7 +509,9 @@ struct Candidate {
   fs::file_time_type mtime;
 };
 
-TranscriptPath find_transcript(const TranscriptFind &req) {
+TranscriptPath
+find_transcript(const TranscriptFind &req, uint64_t earliest_ms = 0,
+                LookupDeadline deadline = LookupDeadline::max()) {
   const auto &h = req.harness, &id = req.external_session_id;
   auto cwd = workspace_path(req.cwd);
   if ((!id.empty() && !single_name(id)) || (id.empty() && cwd.empty()) ||
@@ -530,12 +537,12 @@ TranscriptPath find_transcript(const TranscriptFind &req) {
     auto alias = cwd == "/home" || cwd.starts_with("/home/")
                      ? project_key("/var" + cwd)
                      : key;
-    entries(home / claude_root, [&](const auto &project) {
+    entries(home / claude_root, deadline, [&](const auto &project) {
       if (!id.empty()) {
         add(project.path() / (id + ".jsonl"), id);
       } else if (project.path().filename() == key ||
                  project.path().filename() == alias) {
-        entries(project.path(), [&](const auto &file) {
+        entries(project.path(), deadline, [&](const auto &file) {
           if (file.path().extension() == ".jsonl")
             add(file.path(), file.path().stem().string());
         });
@@ -546,7 +553,7 @@ TranscriptPath find_transcript(const TranscriptFind &req) {
     for (size_t digits : {4, 2, 2}) {
       std::vector<fs::path> next;
       for (const auto &dir : dirs)
-        entries(dir, [&](const auto &e) {
+        entries(dir, deadline, [&](const auto &e) {
           auto name = e.path().filename().string();
           if (name.size() == digits &&
               name.find_first_not_of("0123456789") == name.npos)
@@ -555,7 +562,7 @@ TranscriptPath find_transcript(const TranscriptFind &req) {
       dirs = std::move(next);
     }
     for (const auto &day : dirs)
-      entries(day, [&](const auto &file) {
+      entries(day, deadline, [&](const auto &file) {
         auto p = file.path();
         auto stem = p.stem().string();
         constexpr std::string_view prefix = "rollout-";
@@ -584,7 +591,7 @@ TranscriptPath find_transcript(const TranscriptFind &req) {
       std::set<std::string> seen;
       try {
         auto file = open_transcript(home, home / agy_history, true);
-        json_lines(file.fd, false, [&](const Json &line) {
+        json_lines(file.fd, false, deadline, [&](const Json &line) {
           auto cid = string_field(line, "conversationId");
           if (workspace_path(string_field(line, "workspace")) == cwd &&
               seen.insert(cid).second)
@@ -596,16 +603,22 @@ TranscriptPath find_transcript(const TranscriptFind &req) {
     }
   }
 
+  if (LookupClock::now() >= deadline)
+    return {};
   std::sort(candidates.begin(), candidates.end(),
             [](const auto &a, const auto &b) {
               return std::tie(a.mtime, a.path) > std::tie(b.mtime, b.path);
             });
   for (auto &candidate : candidates) {
+    if (LookupClock::now() >= deadline)
+      return {};
     try {
       auto file = open_transcript(home, candidate.path);
+      if (file_mtime_ms(file.info) < earliest_ms)
+        break;
       if (h == "codex" && (id.empty() || candidate.id != id)) {
         std::string matched;
-        json_lines(file.fd, true, [&](const Json &meta) {
+        json_lines(file.fd, true, deadline, [&](const Json &meta) {
           auto payload = meta.find("payload");
           if (string_field(meta, "type") != "session_meta" ||
               payload == meta.end() || !payload->is_object())
@@ -659,7 +672,17 @@ class Server {
   std::map<SessionId, std::unique_ptr<HeldTerminal>> terminals;
   struct IdentityProbe {
     ForegroundAgent process;
-    uint64_t next_probe_ms{};
+    uint64_t next_probe_ms{}, next_lookup_ms{};
+    std::optional<uint64_t> checked_workspace_rev;
+    std::string checked_cwd;
+    // Recovered holders use the creation time of their private socket.
+    uint64_t created_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    std::string launch_cwd;
+    TranscriptPath discovered;
+    AgentState previous_state{AgentState::Unknown};
     std::optional<Generation> screen_generation;
     std::string screen_harness;
     std::pair<std::string, std::string> published;
@@ -828,7 +851,11 @@ class Server {
     auto now = now_ms();
     if (t.summary.alive && now >= probe.next_probe_ms) {
       pid_t root = t.is_held() ? holder_pty_child(t.fd.fd) : t.local_pid();
-      probe.process = inspect_pty_foreground(root);
+      auto process = inspect_pty_foreground(root);
+      if (process.pid != probe.process.pid ||
+          process.harness != probe.process.harness)
+        probe.discovered = {};
+      probe.process = std::move(process);
       probe.next_probe_ms = now + 1000;
     }
     if (probe.screen_generation != t.summary.generation) {
@@ -836,19 +863,134 @@ class Server {
           visible_agent_harness(frame_plain_lines(t.current_screen()));
       probe.screen_generation = t.summary.generation;
     }
-    return with_detected_identity(t.current_agent_status(), probe.process,
-                                  probe.screen_harness);
+    auto ag = with_detected_identity(t.current_agent_status(), probe.process,
+                                     probe.screen_harness);
+    if (ag.harness.empty())
+      ag.harness = probe.discovered.harness;
+    if (ag.external_session_id.empty() &&
+        ag.harness == probe.discovered.harness)
+      ag.external_session_id = probe.discovered.external_session_id;
+    return ag;
+  }
+  bool transcript_conflicts(SessionId sid, const TranscriptPath &found,
+                            const std::string &matched_cwd) {
+    for (const auto &tab : store.workspace().tabs)
+      for (const auto &node : tab.nodes)
+        if (!node.is_split && node.kind == PaneKind::Terminal &&
+            node.session_id != sid &&
+            node.keep.external_session_id == found.external_session_id)
+          return true;
+    for (auto &[other, t] : terminals) {
+      if (other == sid || !t->summary.alive)
+        continue;
+      const auto ag = resolved_status(*t);
+      if (ag.external_session_id == found.external_session_id)
+        return true;
+      // Two unidentified agents in the same directory cannot be distinguished
+      // by mtime. Wait for a hook or an explicit ID to disambiguate them.
+      if (!matched_cwd.empty() && ag.harness == found.harness &&
+          ag.external_session_id.empty() &&
+          workspace_path(probes[other].process.cwd) ==
+              workspace_path(matched_cwd))
+        return true;
+    }
+    return false;
+  }
+  bool persist_identity(const AgentStatusUpdate &ag, const std::string &cwd) {
+    if (ag.harness.empty() || ag.external_session_id.empty())
+      return true;
+    try {
+      if (store.register_terminal_session(
+              {ag.session_id, ag.harness, ag.external_session_id, cwd}))
+        emit(WorkspaceStateUpdated{store.workspace()});
+    } catch (const std::exception &e) {
+      std::cerr << "persist session identity: " << e.what() << '\n';
+      return false;
+    }
+    return true;
   }
   AgentStatusUpdate publish_agent(HeldTerminal &t,
                                   bool only_if_changed = false) {
     auto ag = resolved_status(t);
-    auto &published = probes[t.summary.session_id].published;
+    auto sid = t.summary.session_id;
+    auto &probe = probes[sid];
+    auto &published = probe.published;
+    auto &cwd =
+        probe.process.cwd.empty() ? probe.launch_cwd : probe.process.cwd;
+    if (t.summary.alive && !ag.harness.empty() &&
+        ag.external_session_id.empty() && !cwd.empty() &&
+        now_ms() >= probe.next_lookup_ms) {
+      probe.next_lookup_ms = now_ms() + 5000;
+      try {
+        auto found =
+            find_transcript({sid, ag.harness, cwd, {}}, probe.created_ms - 5000,
+                            LookupClock::now() + std::chrono::milliseconds(40));
+        if (!found.external_session_id.empty() &&
+            !transcript_conflicts(sid, found, cwd)) {
+          ag.external_session_id = found.external_session_id;
+          probe.discovered = std::move(found);
+        }
+      } catch (const Problem &) {
+        // HOME or the transcript directory can be temporarily unavailable.
+      }
+    }
     auto identity = std::make_pair(ag.harness, ag.external_session_id);
+    if (probe.checked_workspace_rev != store.workspace().workspace_rev ||
+        identity != published || cwd != probe.checked_cwd) {
+      if (persist_identity(ag, cwd)) {
+        probe.checked_workspace_rev = store.workspace().workspace_rev;
+        probe.checked_cwd = cwd;
+      } else {
+        probe.checked_workspace_rev.reset();
+      }
+    }
+    bool unread = t.unread;
+    if (ag.state == AgentState::Working)
+      t.unread = false;
+    else if (probe.previous_state == AgentState::Working &&
+             (ag.state == AgentState::Idle || ag.state == AgentState::Unknown ||
+              (ag.state == AgentState::Exited && ag.source == "hook")))
+      t.unread = true;
+    bool newly_blocked = ag.state == AgentState::Blocked &&
+                         probe.previous_state != AgentState::Blocked &&
+                         !t.attention;
+    probe.previous_state = ag.state;
+    t.attention |= newly_blocked;
+    if (unread != t.unread || newly_blocked)
+      emit(TerminalStatusUpdate{sid, t.attention, t.unread, t.summary.alive,
+                                t.summary.exit_status});
     if (!only_if_changed || identity != published) {
       published = std::move(identity);
       emit(ag);
     }
     return ag;
+  }
+  // Terminal creation and tab creation are separate RPCs. A short-lived agent
+  // can report its identity (and exit) before its first pane exists.
+  void seed_pane_identities(std::vector<SplitNode> &nodes) {
+    for (auto &node : nodes) {
+      if (node.is_split || node.kind != PaneKind::Terminal ||
+          !node.keep.external_session_id.empty())
+        continue;
+      auto it = probes.find(node.session_id);
+      if (it == probes.end())
+        continue;
+      const auto &probe = it->second;
+      const auto &[harness, external_id] = probe.published;
+      if (harness.empty() || external_id.empty() ||
+          (!node.keep.harness.empty() && node.keep.harness != harness))
+        continue;
+      const auto &cwd =
+          probe.process.cwd.empty() ? probe.launch_cwd : probe.process.cwd;
+      if (harness.size() > 64 || external_id.size() > 256 ||
+          !valid_utf8(harness) || !valid_utf8(external_id))
+        continue;
+      node.keep.enabled = true;
+      node.keep.harness = harness;
+      node.keep.external_session_id = external_id;
+      if (!cwd.empty() && cwd.size() <= 4096 && valid_utf8(cwd))
+        node.keep.cwd = cwd;
+    }
   }
   void flush_client_frames(Client &c, bool force = false) {
     if (c.pending_frames.empty() || c.drop || c.closing || !c.ready)
@@ -898,13 +1040,8 @@ class Server {
   void apply_pump_result(HeldTerminal &t, HeldTerminal::PumpResult &res) {
     bool status_changed = false;
     auto sid = t.summary.session_id;
-    if (res.frame_updated) {
+    if (res.frame_updated)
       notify_frame(t);
-      if (!t.unread) {
-        t.unread = true;
-        status_changed = true;
-      }
-    }
     for (auto &s : res.signals) {
       emit(s, sid);
       if ((s.kind == SignalKind::Notification || s.kind == SignalKind::Bell) &&
@@ -913,13 +1050,8 @@ class Server {
         status_changed = true;
       }
     }
-    if (res.agent_updated) {
-      const auto ag = publish_agent(t);
-      if (ag.state == AgentState::Blocked && !t.attention) {
-        t.attention = true;
-        status_changed = true;
-      }
-    }
+    if (res.agent_updated)
+      publish_agent(t);
     if (res.exited) {
       emit(*res.exited, sid);
       status_changed = true;
@@ -1063,13 +1195,7 @@ class Server {
         if (std::holds_alternative<AgentStatusUpdate>(reply)) {
           if (auto it = terminals.find(sid); it != terminals.end()) {
             auto &t = *it->second;
-            const auto ag = publish_agent(t);
-            if (ag.state == AgentState::Blocked && !t.attention) {
-              t.attention = true;
-              emit(TerminalStatusUpdate{sid, true, t.unread, t.summary.alive,
-                                        t.summary.exit_status});
-            }
-            respond(ag);
+            respond(publish_agent(t));
             return;
           }
         }
@@ -1177,6 +1303,7 @@ class Server {
             watch(t.fd.fd, EPOLLIN, EPOLL_CTL_ADD);
             masters.emplace(t.fd.fd, sid);
             terminals.emplace(sid, std::move(obj));
+            probes[sid].launch_cwd = m.cwd;
             auto initial = t.attach({});
             c.attached.insert(sid);
             c.last_sent[sid] = initial.generation;
@@ -1394,10 +1521,12 @@ class Server {
             emit(WorkspaceStateUpdated{ws_state});
             return ws_state;
           } else if constexpr (std::is_same_v<T, TabCreate>) {
+            seed_pane_identities(m.nodes);
             auto tab = store.tab_create(m);
             emit(WorkspaceStateUpdated{store.workspace()});
             return tab;
           } else if constexpr (std::is_same_v<T, TabUpdate>) {
+            seed_pane_identities(m.nodes);
             auto tab = store.tab_update(m);
             emit(WorkspaceStateUpdated{store.workspace()});
             return tab;
@@ -1426,21 +1555,16 @@ class Server {
                 } catch (const Problem &) {
                 }
               }
-              publish_agent(*it->second);
+              // A detached holder publishes its new identity asynchronously.
+              if (!it->second->is_held())
+                publish_agent(*it->second);
             }
             return Ack{};
           } else if constexpr (std::is_same_v<T, AgentReport>) {
             auto &t = term(m.session_id);
             with_holder_rpc(t, [&] { t.apply_agent_report(m); });
             drain_holder_pushes(t);
-            const auto ag = publish_agent(t);
-            if (ag.state == AgentState::Blocked && !t.attention) {
-              t.attention = true;
-              emit(TerminalStatusUpdate{t.summary.session_id, true, t.unread,
-                                        t.summary.alive,
-                                        t.summary.exit_status});
-            }
-            return ag;
+            return publish_agent(t);
           } else if constexpr (std::is_same_v<T, ConfigManifestGet>) {
             c.config_capable = true;
             return config_manifest();
@@ -1455,33 +1579,59 @@ class Server {
             return Ack{};
           } else if constexpr (std::is_same_v<T, TranscriptFind>) {
             auto req = m;
-            if (auto it = terminals.find(req.session_id);
-                it != terminals.end()) {
-              auto &t = *it->second;
-              auto ag = resolved_status(t);
-              if (req.harness.empty())
-                req.harness = ag.harness;
-              if (req.external_session_id.empty() && req.harness == ag.harness)
-                req.external_session_id = ag.external_session_id;
-              if (req.cwd.empty() && req.external_session_id.empty() &&
-                  !req.harness.empty()) {
-                req.cwd = probes[req.session_id].process.cwd;
-                if (req.cwd.empty() && t.summary.alive) {
-                  try {
-                    req.cwd = with_holder_rpc(t, [&] { return t.blocks(1); }).cwd;
-                    drain_holder_pushes(t);
-                  } catch (const Problem &) {
-                  }
+            auto it = terminals.find(req.session_id);
+            if (it == terminals.end())
+              return find_transcript(req);
+            auto &t = *it->second;
+            auto ag = resolved_status(t);
+            auto &probe = probes[req.session_id];
+            auto cwd = probe.process.cwd.empty() ? probe.launch_cwd
+                                                 : probe.process.cwd;
+            if (req.harness.empty())
+              req.harness = ag.harness;
+            if (req.external_session_id.empty() && req.harness == ag.harness)
+              req.external_session_id = ag.external_session_id;
+            if (req.cwd.empty() && req.external_session_id.empty()) {
+              if (cwd.empty() && t.summary.alive) {
+                try {
+                  cwd = with_holder_rpc(t, [&] { return t.blocks(1); }).cwd;
+                  drain_holder_pushes(t);
+                } catch (const Problem &) {
                 }
               }
+              req.cwd = cwd;
             }
-            return find_transcript(req);
+            bool fallback = req.external_session_id.empty();
+            bool bind =
+                t.summary.alive &&
+                (ag.harness.empty() || ag.harness == req.harness) &&
+                ag.external_session_id.empty() &&
+                (!fallback || (!cwd.empty() &&
+                               workspace_path(cwd) == workspace_path(req.cwd)));
+            auto found = find_transcript(
+                req, bind && fallback ? probe.created_ms - 5000 : 0);
+            if (bind && !found.external_session_id.empty()) {
+              if (transcript_conflicts(req.session_id, found,
+                                       fallback ? cwd : ""))
+                return TranscriptPath{};
+              probe.discovered = found;
+              publish_agent(t);
+            }
+            return found;
           } else if constexpr (std::is_same_v<T, TranscriptTail>) {
             return tail_transcript(m);
           } else if constexpr (std::is_same_v<T, AgentStatusList>) {
             AgentStatusListing out;
-            for (auto &[sid, t] : terminals)
+            for (auto &[sid, t] : terminals) {
               out.items.push_back(resolved_status(*t));
+              if (!c.bridge && c.socket.fd >= 0 && (t->attention || t->unread))
+                enqueue(c,
+                        std::make_shared<const Bytes>(encode(
+                            {{},
+                             TerminalStatusUpdate{sid, t->attention, t->unread,
+                                                  t->summary.alive,
+                                                  t->summary.exit_status}})));
+            }
             return out;
           } else if constexpr (std::is_same_v<T, TerminalClearFlags>) {
             auto &t = term(m.session_id);
@@ -1683,6 +1833,22 @@ class Server {
       SessionId sid{raw_id};
       if (auto ht = HeldTerminal::reconnect_held(sid, entry.path().string())) {
         store.reserve_session_id(raw_id);
+        auto &probe = probes[sid];
+        struct stat st{};
+        if (lstat(entry.path().c_str(), &st) == 0)
+          probe.created_ms = file_mtime_ms(st);
+        // A holder can outlive side2d and its transcript may now be cold.
+        // Restore the association before attempting any cwd-based discovery.
+        probe.process = inspect_pty_foreground(holder_pty_child(ht->fd.fd));
+        for (const auto &tab : store.workspace().tabs)
+          for (const auto &node : tab.nodes)
+            if (!node.is_split && node.kind == PaneKind::Terminal &&
+                node.session_id == sid &&
+                !node.keep.external_session_id.empty()) {
+              probe.discovered = {
+                  {}, node.keep.harness, node.keep.external_session_id};
+              probe.launch_cwd = node.keep.cwd;
+            }
         int hfd = ht->fd.fd;
         watch(hfd, EPOLLIN, EPOLL_CTL_ADD);
         masters.emplace(hfd, sid);
@@ -1799,7 +1965,6 @@ public:
       if (!terminals.empty()) {
         auto now = now_ms();
         uint64_t rpc_soonest = UINT64_MAX;
-        bool has_disconnected = false;
         for (auto &[sid, t] : terminals) {
           if (t->is_held() && t->has_pending_rpcs()) {
             t->expire_rpcs(now);
@@ -1813,25 +1978,15 @@ public:
               continue;
             if (t->is_held() && t->fd.fd < 0)
               try_reconnect_holder(*t);
-            if (t->is_held() && t->summary.alive && t->fd.fd < 0)
-              has_disconnected = true;
-            if (!clients.empty() && t->summary.alive) {
+            if (t->summary.alive) {
               publish_agent(*t, true);
               identity_tick_ms =
                   std::min(identity_tick_ms, probes[sid].next_probe_ms);
             }
           }
-        } else if (clients.empty()) {
-          for (const auto &[sid, t] : terminals)
-            if (t->is_held() && t->summary.alive && t->fd.fd < 0) {
-              has_disconnected = true;
-              break;
-            }
         }
-        if (!clients.empty() || has_disconnected) {
-          int wait = static_cast<int>(identity_tick_ms - now);
-          timeout = timeout < 0 ? wait : std::min(timeout, wait);
-        }
+        int wait = static_cast<int>(identity_tick_ms - now);
+        timeout = timeout < 0 ? wait : std::min(timeout, wait);
         if (rpc_soonest != UINT64_MAX) {
           int wait_ms = rpc_soonest <= now
                             ? 1

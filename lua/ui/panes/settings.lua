@@ -21,6 +21,8 @@ local BEHAVIOR = {
         title = "Dim unfocused panes", desc = "Fade every pane except the focused one."},
     {key = "show_herdr_sidebar", kind = "bool", default = true,
         title = "Show herdr fleet in sidebar", desc = "List herdr agents from other hosts under Spaces."},
+    {key = "auto_resume_tabs", kind = "bool", default = true,
+        title = "Resume sessions on tab visit", desc = "Reopen saved terminal sessions when you visit their tab after a restart."},
     {key = "harness_ui_default", kind = "bool", default = false,
         title = "Open agents in Chat view", desc = "Claude, Codex and Antigravity panes open in the chat view (Alt+V toggles)."},
     {key = "sync_config_across_hosts", kind = "bool", default = true,

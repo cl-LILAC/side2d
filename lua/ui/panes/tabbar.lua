@@ -17,33 +17,8 @@ local function tab_icon(tab)
     return ">_"
 end
 
-local function tab_status(tab, alive_set)
-    local has_term, running, attention, unread, recoverable, exited = false, false, false, false, false, false
-    for _, n in ipairs(tab.nodes or {}) do
-        if not n.is_split and n.kind == "terminal" then
-            has_term = true
-            if n.session_id and n.session_id > 0 then
-                local st = spaces.status(n.session_id)
-                if st.attention or st.agent_state == "blocked" then attention = true end
-                if st.unread then unread = true end
-                if alive_set[n.session_id] then running = true
-                elseif n.keep and (n.keep.external_session_id ~= "" or n.keep.enabled) then recoverable = true
-                else exited = true end
-            elseif n.keep and (n.keep.external_session_id ~= "" or n.keep.enabled) then
-                recoverable = true
-            end
-        end
-    end
-    if not has_term then return nil end
-    if attention then return "attention"
-    elseif unread then return "unread"
-    elseif running then return "running"
-    elseif recoverable then return "recoverable"
-    elseif exited then return "exited" end
-    return nil
-end
-
 return {
+    tab_status = T.count_tab,
     init = function(s)
         s.drag_tab = nil
         s.tab_rects = {}
@@ -131,11 +106,6 @@ return {
 
         local tabs_by_id = {}
         for _, t in ipairs(ws.tabs or {}) do tabs_by_id[t.id] = t end
-        local alive_set = {}
-        for _, sum in ipairs(side2.state.summaries() or {}) do
-            if sum.alive then alive_set[sum.id] = true end
-        end
-
         -- Right-hand action buttons (Inbox, Split V, Split H, Zoom, Palette, Settings)
         local attn_items = (side2.hosts and side2.hosts.attention_items and side2.hosts.attention_items()) or {}
         local attn_count = #attn_items
@@ -198,13 +168,9 @@ return {
                 end
 
                 local icon = tab_icon(tab)
-                local status = tab_status(tab, alive_set)
+                local counts = T.count_tab(tab, spaces.status)
                 local ty = tr.y + math.floor((tr.h - lh) / 2)
-                local lx = tr.x + 8
-                if status then
-                    T.status_dot(lx + 4, tr.y + math.floor(tr.h / 2), 3.5, status)
-                    lx = lx + 12
-                end
+                local lx = T.status_pips(tr.x + 8, tr.y + math.floor(tr.h / 2), counts)
                 d.text(lx, ty, icon, active and th.accent or th.dim)
                 lx = lx + d.measure_text(icon) + 6
                 if s.rename and s.rename.tab.id == tab.id then

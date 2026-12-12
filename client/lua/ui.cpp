@@ -859,6 +859,12 @@ int binding(lua_State *l) {
           lua_newtable(l);
           for (const auto &[sid, st] : wptr->statuses) {
             lua_newtable(l);
+            lua_pushboolean(l, std::any_of(wptr->prompts.begin(),
+                                           wptr->prompts.end(),
+                                           [&](const auto &p) {
+                                             return p.session_id == sid;
+                                           }));
+            lua_setfield(l, -2, "pending_prompt");
             lua_pushboolean(l, st.alive);
             lua_setfield(l, -2, "alive");
             lua_pushboolean(l, st.attention || wptr->attention.contains(sid));
@@ -1293,7 +1299,8 @@ int binding(lua_State *l) {
           lua_pop(l, 1);
         }
       }
-      auto sid = ws.terminal_create(cwd, argv);
+      auto sid = ws.terminal_create(
+          cwd, argv, 80, 24, lua_isnoneornil(l, 3) || lua_toboolean(l, 3));
       lua_pushnumber(l, sid.value);
       return 1;
     }
@@ -1660,6 +1667,12 @@ int binding(lua_State *l) {
       SessionId sid{uint64_t(luaL_checkinteger(l, 1))};
       auto it = ws.statuses.find(sid);
       lua_newtable(l);
+      lua_pushboolean(
+          l, std::any_of(ws.prompts.begin(), ws.prompts.end(),
+                         [&](const auto &p) { return p.session_id == sid; }));
+      lua_setfield(l, -2, "pending_prompt");
+      lua_pushboolean(l, ws.observed_alive.contains(sid));
+      lua_setfield(l, -2, "was_alive");
       lua_pushboolean(l, it != ws.statuses.end() ? it->second.attention
                                                  : ws.attention.contains(sid));
       lua_setfield(l, -2, "attention");
@@ -2080,7 +2093,8 @@ int binding(lua_State *l) {
       return 1;
     }
     case Attach:
-      ws.terminal({uint64_t(luaL_optnumber(l, 1, 0))});
+      ws.terminal({uint64_t(luaL_optnumber(l, 1, 0))},
+                  lua_isnoneornil(l, 2) || lua_toboolean(l, 2));
       lua_pushnumber(l, ws.screen.session_id.value);
       return 1;
     case Open:

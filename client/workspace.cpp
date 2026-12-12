@@ -49,9 +49,12 @@ void Workspace::init_connection(std::stop_token stop) {
       welcome = hello(protocol_version);
     }
     layout = welcome.layout;
-    for (const auto &t : welcome.terminals)
+    for (const auto &t : welcome.terminals) {
+      if (t.alive)
+        observed_alive.insert(t.session_id);
       statuses[t.session_id] = {t.session_id, false, false, t.alive,
                                 t.exit_status};
+    }
     try {
       space_state = std::get<WorkspaceState>(request(WorkspaceGet{}));
     } catch (const Problem &e) {
@@ -344,9 +347,11 @@ void Workspace::apply(Message &m) {
     space_state = std::move(ws_up->state);
   else if (auto st = std::get_if<TerminalStatusUpdate>(&m)) {
     statuses[st->session_id] = *st;
-    if (st->unread && st->session_id != screen.session_id)
+    if (st->alive)
+      observed_alive.insert(st->session_id);
+    if (st->unread)
       unread.insert(st->session_id);
-    else if (!st->unread)
+    else
       unread.erase(st->session_id);
     if (st->attention && st->session_id != screen.session_id)
       attention.insert(st->session_id);
@@ -372,14 +377,10 @@ void Workspace::apply(Message &m) {
     if (p->listing.buffer_id == buffer.buffer_id)
       proposals = std::move(p->listing);
   } else if (auto f = std::get_if<TerminalFrame>(&m)) {
-    auto sid = f->session_id;
     frame(std::move(*f));
-    if (sid != screen.session_id)
-      unread.insert(sid);
   } else if (auto s = std::get_if<TerminalSignal>(&m)) {
     block_cache.erase(s->session_id);
     if (s->session_id != screen.session_id) {
-      unread.insert(s->session_id);
       if (s->kind == SignalKind::Notification || s->kind == SignalKind::Bell)
         attention.insert(s->session_id);
     }
@@ -445,7 +446,7 @@ std::vector<TerminalSummary> Workspace::sessions() {
   }
   return out;
 }
-void Workspace::terminal(SessionId id) {
+void Workspace::terminal(SessionId id, bool visited) {
   TerminalFrame f;
   if (id.value)
     f = std::get<TerminalFrame>(request(TerminalAttach{id, {}}));
@@ -454,8 +455,7 @@ void Workspace::terminal(SessionId id) {
   screen.session_id = f.session_id;
   frame(std::move(f));
   subscribed.insert(screen.session_id);
-  unread.erase(screen.session_id);
-  attention.erase(screen.session_id);
+
   auto listing = std::get<TerminalListing>(request(TerminalList{}));
   for (const auto &t : listing.terminals) {
     auto &st = statuses[t.session_id];
@@ -467,29 +467,31 @@ void Workspace::terminal(SessionId id) {
       listing.terminals.begin(), listing.terminals.end(), [&](const auto &t) {
         return t.session_id == screen.session_id && t.alive;
       });
-  if (!terminal_exited)
-    try {
-      request(TerminalClearFlags{screen.session_id});
-    } catch (...) {
-    }
+  if (visited && !terminal_exited)
+    clear_flags(screen.session_id);
   sync_active_history();
   last_cw = last_ch = 0;
 }
 SessionId Workspace::terminal_create(const std::string &cwd,
                                      const std::vector<std::string> &argv,
-                                     uint16_t cols, uint16_t rows) {
+                                     uint16_t cols, uint16_t rows,
+                                     bool select) {
   auto created = std::get<TerminalCreated>(
       request(TerminalCreate{cols, rows, cwd, argv}));
   auto sid = created.session_id;
-  screen.session_id = sid;
+  if (select)
+    screen.session_id = sid;
   frame(std::move(created.frame));
   subscribed.insert(sid);
+  observed_alive.insert(sid);
   unread.erase(sid);
   attention.erase(sid);
   statuses[sid] = {sid, false, false, true, -1};
-  terminal_exited = false;
-  sync_active_history();
-  last_cw = last_ch = 0;
+  if (select) {
+    terminal_exited = false;
+    sync_active_history();
+    last_cw = last_ch = 0;
+  }
   return sid;
 }
 void Workspace::forget_terminal(SessionId sid) {

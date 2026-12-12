@@ -521,7 +521,12 @@ local function draw_recoverable_card(s, tab, leaf_idx, node, r)
     d.text(cx + 16, cy + 14, T.truncate(heading, cw - 32), th.ink)
     local detail = ext_id ~= "" and ("Session ID: " .. short_id)
         or ("Dir: " .. T.short_path(keep.cwd))
-    d.text(cx + 16, cy + lh + 22, T.truncate(detail, cw - 32), th.muted)
+    local host = api.info().host or "local"
+    local err = templates.resume_error(host, tab, leaf_idx)
+    local st = (node.session_id or 0) > 0 and spaces.status(node.session_id) or {}
+    if err then detail = "Resume failed: " .. err
+    elseif st.exit_status and st.exit_status >= 0 then detail = detail .. " · Exit " .. st.exit_status end
+    d.text(cx + 16, cy + lh + 22, T.truncate(detail, cw - 32), err and th.attention or th.muted)
     local argv = templates.resume_argv(keep)
     local cmd_preview = #argv > 0 and table.concat(argv, " ") or "$SHELL"
     d.text(cx + 16, cy + lh * 2 + 28, T.truncate("$ " .. cmd_preview, cw - 32), th.accent)
@@ -533,18 +538,7 @@ local function draw_recoverable_card(s, tab, leaf_idx, node, r)
         {x = cx + 16, y = cy + ch - lh - 22, w = cw - 32, h = lh + 12},
         btn_label, {bg = th.accent_dim, fg = th.accent})
     if btn.clicked then
-        local new_sid = api.terminal_create(keep.cwd or "", argv)
-        local nodes = templates.copy_nodes(tab.nodes)
-        nodes[leaf_idx].session_id = new_sid
-        spaces.tab_update(tab.id, {
-            title = tab.title,
-            pinned = tab.pinned,
-            active_leaf = leaf_idx,
-            nodes = nodes,
-            labels = tab.labels,
-            meta = tab.meta,
-        })
-        api.focus("terminal")
+        templates.resume_leaf(host, tab, leaf_idx, true)
     end
 end
 
@@ -575,7 +569,7 @@ local function draw_leaf_contents(s, ws, sp, tab, node_idx, r, summaries, mounte
         else
             local sid = node.session_id or 0
             local alive = summaries[sid] and summaries[sid].alive
-            local recoverable = (not alive) and node.keep and (node.keep.external_session_id ~= "" or node.keep.enabled)
+            local recoverable = (not alive) and node.keep and ((node.keep.external_session_id or "") ~= "" or node.keep.enabled)
             if recoverable then
                 draw_recoverable_card(s, tab, node_idx, node, r)
             else
@@ -688,7 +682,7 @@ return {
         local focus, term, buf, split = layout:match("^[^\n]*"):match("^side2/1 (%a+) (%d+) (%d+) ?([%d.]*)$")
         s.split = math.max(0.1, math.min(0.9, tonumber(split) or default_split))
         s.default_split = default_split
-        s.term = api.terminal(select_id(api.sessions(), tonumber(term)))
+        s.term = api.terminal(select_id(api.sessions(), tonumber(term)), false)
         s.buf = api.buffer(select_id(api.buffers(), tonumber(buf)))
         api.focus(focus == "terminal" and "terminal" or "editor")
         s.sidebar_open = true
@@ -815,6 +809,7 @@ return {
         local th = T.theme
         if s.crt then d.push_shader("shaders/effects/crt.frag") end
         if CS and CS.poll then pcall(CS.poll, s) end
+        local summary_host = api.info().host
         local summaries = {}
         for _, sum in ipairs(api.summaries() or {}) do
             summaries[sum.id] = sum
@@ -909,6 +904,11 @@ return {
         }
         s.content_r = content_r
         active_ws, active_sp, active_tab = active_space_and_tab()
+        info = api.info()
+        if info.host ~= summary_host then
+            summaries = {}
+            for _, sum in ipairs(api.summaries() or {}) do summaries[sum.id] = sum end
+        end
         local cur_bid = info.buffer
         if cur_bid and cur_bid > 0 and cur_bid ~= s.last_active_buf then
             s.last_active_buf = cur_bid
@@ -935,6 +935,11 @@ return {
                     active_ws, active_sp, active_tab = active_space_and_tab()
                 end
             end
+        end
+        local resumed = templates.visit_tab(info.host or "local", active_ws, active_sp, active_tab, summaries)
+        if resumed then
+            active_ws, active_sp, active_tab = active_space_and_tab()
+            for _, sum in ipairs(api.summaries() or {}) do summaries[sum.id] = sum end
         end
         nav.track(s)
 

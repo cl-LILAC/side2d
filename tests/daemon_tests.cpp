@@ -4,6 +4,7 @@
 #ifdef SIDE2_TEST_DESKTOP
 #include "client/workspace.hpp"
 #endif
+#include <cctype>
 #include <chrono>
 #include <deque>
 #include <fcntl.h>
@@ -1367,6 +1368,154 @@ void pass_a(Fixture &f) {
   check(found_quarantine, "corrupt journal quarantined on disk");
 }
 
+void indicators_and_resume(Fixture &f) {
+  Client c(f.socket);
+  auto space = c.call<SpaceState>(SpaceCreate{"agents", f.root, {}, ""});
+  auto pane = [&](std::vector<std::string> argv) {
+    SplitNode leaf;
+    leaf.session_id =
+        c.call<TerminalCreated>(TerminalCreate{60, 8, f.root, std::move(argv)})
+            .session_id;
+    return c.call<TabState>(
+        TabCreate{space.space_id, "Agent", false, {leaf}, {}, ""});
+  };
+  auto hook_tab = pane({"/bin/cat"});
+  auto sid = hook_tab.nodes.front().session_id;
+  auto report = [&](AgentState state) {
+    c.call<AgentStatusUpdate>(
+        AgentReport{sid, state, "hook", "", "claude", "hook-id"});
+  };
+  auto unread_push = [&](bool unread) {
+    c.push<TerminalStatusUpdate>(
+        [&](auto &st) { return st.session_id == sid && st.unread == unread; });
+  };
+  report(AgentState::Working);
+  c.pushes.clear();
+  c.call<Ack>(TerminalInputBytes{sid, "redraw\n"});
+  see(c, "redraw");
+  c.call<AgentStatusListing>(AgentStatusList{});
+  for (auto &push : c.pushes)
+    if (auto *st = std::get_if<TerminalStatusUpdate>(&push))
+      check(!st->unread, "working redraw marked unread");
+  report(AgentState::Idle);
+  unread_push(true);
+  c.pushes.clear();
+  c.call<Ack>(TerminalClearFlags{sid});
+  unread_push(false);
+  report(AgentState::Working);
+  report(AgentState::Unknown);
+  unread_push(true);
+  report(AgentState::Working);
+  unread_push(false);
+
+  // A layout edit from a client with a stale copy of the node preserves keep.
+  auto partial = c.call<TabState>(
+      TabUpdate{hook_tab.tab_id, "renamed", false, 0, hook_tab.nodes, {}, ""});
+  check(partial.nodes[0].keep.enabled &&
+            partial.nodes[0].keep.external_session_id == "hook-id",
+        "partial tab update erased hook identity");
+  auto rev = c.call<WorkspaceState>(WorkspaceGet{}).workspace_rev;
+  report(AgentState::Working);
+  check(c.call<WorkspaceState>(WorkspaceGet{}).workspace_rev == rev,
+        "duplicate identity rewrote workspace");
+
+  // Fresh harness invocation with no resume flag. Only its live cwd matches.
+  auto cwd = fs::path(f.root) / "work";
+  fs::create_directory(cwd);
+  std::string key = cwd.string();
+  for (auto &ch : key)
+    if (!std::isalnum(static_cast<unsigned char>(ch)))
+      ch = '-';
+  auto project = fs::path(f.root) / ".claude/projects" / key;
+  fs::create_directories(project);
+  auto old = project / "old.jsonl";
+  std::ofstream(old) << "{}\n";
+  fs::last_write_time(old, fs::file_time_type::clock::now() - 1h);
+  auto fresh = pane({"/bin/bash", "-c", "cd work && exec -a claude /bin/cat"});
+  auto fresh_sid = fresh.nodes[0].session_id;
+  // Wait for the foreground probe, without supplying an ID or registering.
+  c.push<AgentStatusUpdate>([&](auto &ag) {
+    return ag.session_id == fresh_sid && ag.harness == "claude";
+  });
+  auto lookup = [&] {
+    return c.call<TranscriptPath>(TranscriptFind{fresh_sid, "", "", ""});
+  };
+  check(lookup().path.empty(), "stale transcript was eligible for auto-bind");
+  std::ofstream(project / "hook-id.jsonl") << "{}\n";
+  check(lookup().path.empty(),
+        "another pane's transcript was eligible for auto-bind");
+  auto peer = pane({"/bin/bash", "-c", "cd work && exec -a claude /bin/cat"});
+  auto peer_sid = peer.nodes[0].session_id;
+  c.push<AgentStatusUpdate>([&](auto &ag) {
+    return ag.session_id == peer_sid && ag.harness == "claude";
+  });
+  fs::remove(project / "hook-id.jsonl");
+  std::ofstream(project / "ambiguous.jsonl") << "{}\n";
+  check(lookup().path.empty(),
+        "two unidentified agents in the same cwd are ambiguous");
+  fs::remove(project / "ambiguous.jsonl");
+  c.call<AgentStatusUpdate>(
+      AgentReport{peer_sid, AgentState::Idle, "hook", "", "claude", "peer-id"});
+  std::ofstream(project / "fresh-id.jsonl") << "{}\n";
+
+  auto persisted = [&](const WorkspaceState &ws, TabId id,
+                       const std::string &external, const std::string &dir) {
+    for (const auto &tab : ws.tabs)
+      if (tab.tab_id == id) {
+        const auto &keep = tab.nodes.at(0).keep;
+        return keep.enabled && keep.harness == "claude" &&
+               keep.external_session_id == external && keep.cwd == dir;
+      }
+    return false;
+  };
+  bool found = false;
+  for (int i = 0; i < 90 && !found; ++i) {
+    found = persisted(c.call<WorkspaceState>(WorkspaceGet{}), fresh.tab_id,
+                      "fresh-id", cwd.string());
+    if (!found)
+      std::this_thread::sleep_for(100ms);
+  }
+  check(found, "background transcript discovery did not persist the foreground "
+               "cwd and ID");
+
+  auto resumed =
+      pane({"/bin/bash", "-c",
+            "exec -a claude /bin/sh -c 'read line' --resume proc-id"});
+  c.push<AgentStatusUpdate>([&](auto &ag) {
+    return ag.session_id == resumed.nodes[0].session_id &&
+           ag.external_session_id == "proc-id";
+  });
+  // A probe may run before the tab is created.
+  bool saved_proc = false;
+  for (int i = 0; i < 30 && !saved_proc; ++i) {
+    saved_proc = persisted(c.call<WorkspaceState>(WorkspaceGet{}),
+                           resumed.tab_id, "proc-id", f.root);
+    if (!saved_proc)
+      std::this_thread::sleep_for(100ms);
+  }
+  check(saved_proc, "foreground resume argv was not journaled");
+
+  auto rpc_tab = pane({"/bin/cat"});
+  auto rpc_sid = rpc_tab.nodes[0].session_id;
+  std::ofstream(project / "rpc-id.jsonl") << "{}\n";
+  auto path =
+      c.call<TranscriptPath>(TranscriptFind{rpc_sid, "claude", "", "rpc-id"});
+  check(path.external_session_id == "rpc-id", "explicit transcript lookup");
+  // All sessions are unbacked after restarting this no-holder fixture.
+  f.stop(SIGKILL);
+  f.start();
+  Client restarted(f.socket);
+  auto workspace = restarted.call<WorkspaceState>(WorkspaceGet{});
+  check(persisted(workspace, hook_tab.tab_id, "hook-id", f.root),
+        "hook binding survived restart");
+  check(persisted(workspace, fresh.tab_id, "fresh-id", cwd.string()),
+        "discovery binding survived restart");
+  check(persisted(workspace, resumed.tab_id, "proc-id", f.root),
+        "foreground binding survived restart");
+  check(persisted(workspace, rpc_tab.tab_id, "rpc-id", f.root),
+        "TranscriptFind binding survived restart");
+}
+
 void agent_status(Fixture &f) {
   // 1. Pure state-machine precedence checks
   {
@@ -1839,7 +1988,8 @@ int main(int argc, char **argv) {
               suite == "holder_survives_restart" ||
                   suite == "holder_self_rebuild" ||
                   suite == "holder_auto_reconnect",
-              suite == "config_sync" || suite == "codec");
+              suite == "config_sync" || suite == "codec" ||
+                  suite == "indicators_and_resume");
     if (suite == "lsp")
       lsp(f);
     else if (suite == "proposals_and_disk")
@@ -1877,6 +2027,8 @@ int main(int argc, char **argv) {
       spaces(f);
     else if (suite == "pass_a")
       pass_a(f);
+    else if (suite == "indicators_and_resume")
+      indicators_and_resume(f);
     else if (suite == "agent_status") {
       agent_status(f);
       Fixture tf(argv[2], false, true);

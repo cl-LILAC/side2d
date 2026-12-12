@@ -183,6 +183,59 @@ function T.status_dot(x, y, radius, status)
     d.circle(x, y, radius, col)
 end
 
+-- Count unique sessions so a terminal shown through two panes counts once.
+function T.status_counts()
+    return {blocked = 0, working = 0, unread = 0, running = 0, seen = {}}
+end
+
+function T.count_tab(tab, status, counts)
+    counts = counts or T.status_counts()
+    for _, node in ipairs(tab.nodes or {}) do
+        if not node.is_split and node.kind == "terminal" then
+            local sid = node.session_id or 0
+            if sid == 0 or not counts.seen[sid] then
+                counts.seen[sid] = true
+                local st = sid > 0 and status(sid) or {}
+                if st.attention or st.pending_prompt or st.agent_state == "blocked" then
+                    counts.blocked = counts.blocked + 1
+                end
+                if st.alive and st.agent_state == "working" then counts.working = counts.working + 1 end
+                if st.unread then counts.unread = counts.unread + 1 end
+                if st.alive then counts.running = counts.running + 1
+                elseif node.keep and (node.keep.enabled or (node.keep.external_session_id or "") ~= "") then
+                    counts.recoverable = true
+                elseif sid > 0 then counts.exited = true end
+            end
+        end
+    end
+    return counts
+end
+
+-- Distinct silhouettes also work when theme colors are close together.
+function T.status_pips(x, y, counts)
+    if counts.blocked > 0 then
+        d.rect(x, y - 4, 7, 8, T.theme.attention, 1)
+        x = x + 11
+    end
+    if counts.working > 0 then
+        d.rect(x, y - 2, 8, 4, T.theme.running, 2)
+        x = x + 12
+    end
+    if counts.unread > 0 then
+        T.status_dot(x + 4, y, 4, "unread")
+        x = x + 12
+    end
+    if counts.blocked + counts.working + counts.unread == 0 then
+        local status = counts.running > 0 and "idle" or counts.recoverable and "recoverable"
+            or counts.exited and "exited"
+        if status then
+            T.status_dot(x + 3, y, 2.5, status)
+            x = x + 10
+        end
+    end
+    return x
+end
+
 -- Reusable single-line text input (shared by Palette, New Space, Rename, etc.)
 function T.input_init(initial)
     local text = initial or ""

@@ -138,16 +138,22 @@ void usage() {
       "  term-list | term-new [program args...]\n"
       "  buf-list | buf-open [path]\n"
       "  space ls | space new <name> [--cwd DIR] | space rm <id>\n"
-      "  tab ls [--space ID] | tab new [--space ID] [--title T] [--cwd DIR] [--cmd ...] | tab close <id>\n"
-      "  run [--space ID] [--cwd DIR] [--title T] [--label k=v] [--keep] [--bg] <cmd...>\n"
+      "  tab ls [--space ID] | tab new [--space ID] [--title T] [--cwd DIR] "
+      "[--cmd ...] | tab close <id>\n"
+      "  run [--space ID] [--cwd DIR] [--title T] [--label k=v] [--keep] "
+      "[--bg] <cmd...>\n"
       "  read <session_id> [--lines N]\n"
       "  send [--safe] [--force] <session_id> <text> | interrupt <session_id>\n"
-      "  report-agent <session_id|env> --state <working|idle|blocked|unknown|exited> [--source S] [--detail D] [--harness H] [--seq N]\n"
+      "  report-agent <session_id|env> --state "
+      "<working|idle|blocked|unknown|exited> [--source S] [--detail D] "
+      "[--harness H] [--external-id ID | --external-id-from-hook] [--seq N]\n"
       "  wait <session_id> [--timeout SEC]\n"
       "  hook-install <claude|codex|agy> [--dry-run] [--config-path PATH]\n"
       "  mcp-install <claude|codex|agy> [--dry-run] [--config-path PATH]\n"
-      "  register-session <session_id> --harness <name> --external-id <id> [--cwd DIR]\n"
-      "  ws-serve [--listen ADDR:PORT] [--token TOK | --token-file PATH] [--socket SOCK] [--print-token]\n"
+      "  register-session <session_id> --harness <name> --external-id <id> "
+      "[--cwd DIR]\n"
+      "  ws-serve [--listen ADDR:PORT] [--token TOK | --token-file PATH] "
+      "[--socket SOCK] [--print-token]\n"
       "           Phone Protocol v1 WebSocket bridge (docs/PHONE_PROTOCOL.md)");
 }
 
@@ -301,16 +307,17 @@ int install_harness_hooks(const std::string &harness, bool dry_run,
     root["hooks"] = nlohmann::json::object();
 
   // Fail-open shell snippet: only fires inside a SIDE2 terminal (SIDE2_SESSION_ID set)
-  auto make_cmd = [&](const char *state) {
-    return std::string(
-               "[ -n \"${SIDE2_SESSION_ID:-}\" ] && "
-               "(side2ctl --socket \"${SIDE2_SOCKET:-}\" report-agent "
-               "\"$SIDE2_SESSION_ID\" --state ") +
+  auto make_cmd = [&](const char *state, bool read_id = true) {
+    return std::string("[ -n \"${SIDE2_SESSION_ID:-}\" ] && "
+                       "(side2ctl --socket \"${SIDE2_SOCKET:-}\" report-agent "
+                       "\"$SIDE2_SESSION_ID\" --state ") +
            state + " --source hook --harness " + harness +
+           (read_id ? " --external-id-from-hook" : "") +
            " >/dev/null 2>&1 || true)";
   };
 
-  auto ensure_hook = [&](const char *event_name, const std::string &cmd_str) {
+  auto ensure_hook = [&](const char *event_name, const char *state) {
+    auto cmd_str = make_cmd(state);
     auto &arr = root["hooks"][event_name];
     if (!arr.is_array())
       arr = nlohmann::json::array();
@@ -318,17 +325,25 @@ int install_harness_hooks(const std::string &harness, bool dry_run,
       if (harness == "claude" && entry.is_object() && entry.contains("hooks") &&
           entry["hooks"].is_array()) {
         for (auto &hook : entry["hooks"]) {
-          if (!hook.is_object()) continue;
+          if (!hook.is_object())
+            continue;
           auto command = hook.value("command", std::string{});
-          if (command == cmd_str) return;
-          if (std::string_view(event_name) == "Notification" &&
-              command == make_cmd("blocked")) {
+          if (command == cmd_str)
+            return;
+          if (command == make_cmd(state, false) ||
+              (std::string_view(event_name) == "Notification" &&
+               (command == make_cmd("blocked") ||
+                command == make_cmd("blocked", false)))) {
             hook["command"] = cmd_str;
             return;
           }
         }
-      } else if (entry.is_object() && entry.value("command", std::string{}) == cmd_str) {
-        return;
+      } else if (entry.is_object()) {
+        auto command = entry.value("command", std::string{});
+        if (command == cmd_str || command == make_cmd(state, false)) {
+          entry["command"] = cmd_str;
+          return;
+        }
       }
     }
     if (harness == "claude") {
@@ -344,14 +359,14 @@ int install_harness_hooks(const std::string &harness, bool dry_run,
   };
 
   if (harness == "claude") {
-    ensure_hook("UserPromptSubmit", make_cmd("working"));
-    ensure_hook("PreToolUse", make_cmd("working"));
-    ensure_hook("Notification", make_cmd("claude-notification"));
-    ensure_hook("Stop", make_cmd("idle"));
+    ensure_hook("UserPromptSubmit", "working");
+    ensure_hook("PreToolUse", "working");
+    ensure_hook("Notification", "claude-notification");
+    ensure_hook("Stop", "idle");
   } else {
-    ensure_hook("on_turn_start", make_cmd("working"));
-    ensure_hook("on_approval_required", make_cmd("blocked"));
-    ensure_hook("on_turn_end", make_cmd("idle"));
+    ensure_hook("on_turn_start", "working");
+    ensure_hook("on_approval_required", "blocked");
+    ensure_hook("on_turn_end", "idle");
   }
 
   std::string out_str = root.dump(2) + "\n";
@@ -738,26 +753,15 @@ int main(int argc, char **argv) {
       } else {
         req.session_id.value = std::stoull(sid_arg);
       }
-      bool got_state = false;
+      std::string state;
+      bool hook_input = false;
       while (i < argc) {
         std::string a = argv[i++];
-        if (a == "--state" && i < argc) {
-          std::string state = argv[i++];
-          if (state == "claude-notification") {
-            auto payload = nlohmann::json::parse(std::cin, nullptr, false);
-            if (!payload.is_object()) return 0;
-            auto type = payload.find("notification_type");
-            if (type == payload.end()) return 0;
-            if (*type == "idle_prompt") state = "idle";
-            else if (*type == "permission_prompt" || *type == "elicitation_dialog") state = "blocked";
-            else return 0;
-          }
-          auto st = parse_agent_state(state);
-          if (!st)
-            throw std::runtime_error("invalid --state value");
-          req.state = *st;
-          got_state = true;
-        } else if (a == "--source" && i < argc)
+        if (a == "--external-id-from-hook")
+          hook_input = true;
+        else if (a == "--state" && i < argc)
+          state = argv[i++];
+        else if (a == "--source" && i < argc)
           req.source = argv[i++];
         else if (a == "--detail" && i < argc)
           req.detail = argv[i++];
@@ -770,8 +774,38 @@ int main(int argc, char **argv) {
         else
           throw std::runtime_error("unknown report-agent option: " + a);
       }
-      if (!got_state)
-        throw std::runtime_error("report-agent requires --state");
+      if (hook_input || state == "claude-notification") {
+        auto payload = nlohmann::json::parse(std::cin, nullptr, false);
+        if (payload.is_object() && req.external_session_id.empty()) {
+          for (auto key : {"session_id", "thread_id", "conversation_id",
+                           "conversationId"}) {
+            auto it = payload.find(key);
+            if (it != payload.end() && it->is_string() &&
+                !it->get_ref<const std::string &>().empty()) {
+              req.external_session_id = it->get<std::string>();
+              break;
+            }
+          }
+        }
+        if (state == "claude-notification") {
+          if (!payload.is_object())
+            return 0;
+          auto type = payload.find("notification_type");
+          if (type == payload.end())
+            return 0;
+          if (*type == "idle_prompt")
+            state = "idle";
+          else if (*type == "permission_prompt" ||
+                   *type == "elicitation_dialog")
+            state = "blocked";
+          else
+            return 0;
+        }
+      }
+      auto parsed = parse_agent_state(state);
+      if (!parsed)
+        throw std::runtime_error("report-agent requires a valid --state");
+      req.state = *parsed;
       auto st = std::get<AgentStatusUpdate>(call(req));
       std::cout << agent_state_name(st.state) << "\tsource=" << st.source
                 << "\tdetail=" << st.detail << '\n';

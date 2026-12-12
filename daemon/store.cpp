@@ -1087,24 +1087,35 @@ TabState Store::tab_update(const TabUpdate &req) {
           existing_keep[old.session_id] = old.keep;
       }
       auto merged_nodes = req.nodes;
-      for (auto &n : merged_nodes) {
-        if (!n.is_split && n.kind == PaneKind::Terminal && n.session_id.value) {
-          if (auto kit = existing_keep.find(n.session_id);
-              kit != existing_keep.end()) {
-            const auto &prev = kit->second;
-            if (n.keep.external_session_id.empty() &&
-                !prev.external_session_id.empty()) {
-              n.keep.external_session_id = prev.external_session_id;
-              if (n.keep.harness.empty())
-                n.keep.harness = prev.harness;
-              if (n.keep.cwd.empty())
-                n.keep.cwd = prev.cwd;
-              n.keep.enabled = n.keep.enabled || prev.enabled;
-            } else if (n.keep.harness.empty() && !prev.harness.empty()) {
-              n.keep.harness = prev.harness;
-            }
-          }
+      for (size_t i = 0; i < merged_nodes.size(); ++i) {
+        auto &n = merged_nodes[i];
+        if (n.is_split || n.kind != PaneKind::Terminal)
+          continue;
+        const KeepSpec *prev = nullptr;
+        if (auto it = existing_keep.find(n.session_id);
+            it != existing_keep.end())
+          prev = &it->second;
+        else if (!n.session_id.value && i < t.nodes.size()) {
+          const auto &old = t.nodes[i];
+          if (!old.is_split && old.kind == PaneKind::Terminal &&
+              !old.session_id.value)
+            prev = &old.keep;
         }
+        if (!prev)
+          continue;
+        if (n.keep.harness.empty())
+          n.keep.harness = prev->harness;
+        if (n.keep.harness != prev->harness)
+          continue;
+        if (n.keep.external_session_id.empty())
+          n.keep.external_session_id = prev->external_session_id;
+        if (n.keep.cwd.empty())
+          n.keep.cwd = prev->cwd;
+        n.keep.enabled |=
+            prev->enabled ||
+            (!n.keep.harness.empty() && !n.keep.external_session_id.empty());
+        if (prev->enabled && n.keep.argv.empty())
+          n.keep.argv = prev->argv;
       }
       t.title = req.title;
       t.pinned = req.pinned;
@@ -1186,26 +1197,43 @@ SpaceState Store::tab_select(const TabSelect &req) {
   return copy;
 }
 bool Store::register_terminal_session(const TerminalSessionRegister &req) {
-  if (!valid_utf8(req.harness) || !valid_utf8(req.external_session_id) ||
-      !valid_utf8(req.cwd) || req.harness.size() > 64 ||
-      req.external_session_id.size() > 256 || req.cwd.size() > 4096)
+  if (!req.session_id.value || !valid_utf8(req.harness) ||
+      !valid_utf8(req.external_session_id) || !valid_utf8(req.cwd) ||
+      req.harness.size() > 64 || req.external_session_id.size() > 256 ||
+      req.cwd.size() > 4096)
     throw Problem(ErrorCode::Invalid, "invalid session registration");
-  auto next = workspace_;
-  bool updated = false;
-  for (auto &t : next.tabs) {
-    for (auto &n : t.nodes) {
-      if (!n.is_split && n.kind == PaneKind::Terminal &&
-          n.session_id == req.session_id) {
-        n.keep.harness = req.harness;
-        n.keep.external_session_id = req.external_session_id;
-        if (!req.cwd.empty())
-          n.keep.cwd = req.cwd;
-        updated = true;
-      }
+  // Check in place first. Identity probes run even when nothing has changed.
+  std::optional<WorkspaceState> next;
+  for (size_t i = 0; i < workspace_.tabs.size(); ++i) {
+    const auto &tab = workspace_.tabs[i];
+    for (size_t j = 0; j < tab.nodes.size(); ++j) {
+      const auto &node = tab.nodes[j];
+      if (node.is_split || node.kind != PaneKind::Terminal ||
+          node.session_id != req.session_id)
+        continue;
+      const auto &keep = node.keep;
+      auto cwd = req.cwd.empty() ? keep.cwd : req.cwd;
+      if (cwd.empty())
+        for (const auto &space : workspace_.spaces)
+          if (space.space_id == tab.space_id)
+            cwd = space.cwd;
+      bool enabled = keep.enabled ||
+                     (!req.harness.empty() && !req.external_session_id.empty());
+      if (keep.harness == req.harness &&
+          keep.external_session_id == req.external_session_id &&
+          keep.enabled == enabled && keep.cwd == cwd)
+        continue;
+      if (!next)
+        next = workspace_;
+      auto &dest = next->tabs[i].nodes[j].keep;
+      dest.harness = req.harness;
+      dest.external_session_id = req.external_session_id;
+      dest.enabled = enabled;
+      dest.cwd = std::move(cwd);
     }
   }
-  if (updated)
-    commit_workspace(std::move(next));
-  return updated;
+  if (next)
+    commit_workspace(std::move(*next));
+  return next.has_value();
 }
 } // namespace side2

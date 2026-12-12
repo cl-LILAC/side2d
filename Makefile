@@ -16,7 +16,7 @@ test:
 
 test-headless:
 	@SIDE2_RUN_TESTS=1 SIDE2_JOBS=$(JOBS) \
-	  SIDE2_CTEST_ARGS='-E ^(fuzzy_picker|inline_diff|lsp_ui|mcp_ui|multi_window|pane_modules|shader_effects|terminal_overlays|modal_editor|syntax_render|multi_view|dogfood_shell|multi_host|vim_grammar|pane_navigation|editor_playtest|theme_playtest|folding_playtest|pane_windows|pane_actions|hints_and_views|harness_view)$$' \
+	  SIDE2_CTEST_ARGS='-E ^(fuzzy_picker|inline_diff|lsp_ui|mcp_ui|multi_window|pane_modules|shader_effects|terminal_overlays|modal_editor|syntax_render|multi_view|dogfood_shell|multi_host|vim_grammar|pane_navigation|active_tab_resume|editor_playtest|theme_playtest|folding_playtest|pane_windows|pane_actions|hints_and_views|harness_view)$$' \
 	  ./tools/build.sh
 
 install: build

@@ -108,9 +108,24 @@ def main(daemon_path):
                              ("auth_success", "idle"), ("elicitation_dialog", "blocked"),
                              ("other", "blocked")]
             for kind, expected_state in notifications:
-                subprocess.run(["sh", "-c", command], input=json.dumps({"notification_type": kind}),
+                subprocess.run(["sh", "-c", command], input=json.dumps({"notification_type": kind, "session_id": "hook-claude"}),
                                text=True, env=hook_env, check=True, timeout=3)
                 assert run_ctl(ctl, sock, "wait", sid, "--timeout", 0).split()[0] == expected_state
+
+            # The tracker rejects a hook from a different external session.
+            def mismatched_hook(session):
+                return run_ctl(ctl, sock, "report-agent", session, "--source", "hook",
+                               "--state", "working", "--external-id", "unrelated").split()[0]
+
+            assert mismatched_hook(sid) == "blocked"
+            for harness, id_key in [("codex", "thread_id"), ("agy", "conversationId")]:
+                hs = run_ctl(ctl, sock, "term-new", "/bin/cat")
+                cfg = tmp / (harness + ".json")
+                run_ctl(ctl, sock, "hook-install", harness, "--config-path", cfg)
+                stop = json.loads(cfg.read_text())["hooks"]["on_turn_end"][0]["command"]
+                subprocess.run(["sh", "-c", stop], input=json.dumps({id_key: harness + "-id"}),
+                               text=True, env=dict(hook_env, SIDE2_SESSION_ID=hs), check=True, timeout=3)
+                assert mismatched_hook(hs) == "idle"
 
             run_ctl(ctl, sock, "send", sid, "hello_side2\n")
             found_got = False

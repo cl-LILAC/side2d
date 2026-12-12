@@ -213,7 +213,7 @@ ForegroundAgent command_identity(pid_t pid) {
   }
   constexpr std::string_view id_chars =
       "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
-  ForegroundAgent found{std::string(name), {}, process_cwd(pid)};
+  ForegroundAgent found{std::string(name), {}, process_cwd(pid), pid};
   for (size_t i = command + 1; i < args.size(); ++i) {
     auto arg = args[i];
     std::string_view id;

@@ -5,29 +5,12 @@ local templates = ui.load("templates.lua")
 local spaces = side2.spaces
 
 local function space_status_from(sp, tabs_by_id, statuses_map)
-    local running, attention, unread, exited, working = 0, false, false, false, false
+    local counts = T.status_counts()
+    local function status(sid) return statuses_map[sid] or {} end
     for _, tid in ipairs(sp.tab_order or {}) do
-        local tab = tabs_by_id[tid]
-        if tab then
-            for _, node in ipairs(tab.nodes or {}) do
-                if not node.is_split and node.kind == "terminal" and node.session_id and node.session_id > 0 then
-                    local st = statuses_map[node.session_id] or {}
-                    if st.attention or st.agent_state == "blocked" then attention = true end
-                    if st.agent_state == "working" then working = true end
-                    if st.unread then unread = true end
-                    if st.alive then running = running + 1
-                    elseif st.exit_status and st.exit_status >= 0 then exited = true end
-                end
-            end
-        end
+        if tabs_by_id[tid] then T.count_tab(tabs_by_id[tid], status, counts) end
     end
-    local dot = "idle"
-    if attention then dot = "attention"
-    elseif working then dot = "running"
-    elseif unread then dot = "unread"
-    elseif running > 0 then dot = "running"
-    elseif exited then dot = "exited" end
-    return dot, running, working
+    return counts
 end
 
 local function load_optional(name)
@@ -42,6 +25,7 @@ local function register_hint(rect, label, action)
 end
 
 return {
+    space_status_from = space_status_from,
     init = function(s)
         s.scroll = 0
         s.content_h = 0
@@ -322,17 +306,16 @@ return {
                         elseif hit.hovered then
                             d.rect(box.x, box.y, box.w, box.h, th.hover_bg, 6)
                         end
-                        local dot, running = space_status_from(sp, htabs, hst)
-                        T.status_dot(box.x + 14, box.y + math.floor(lh / 2) + 5, 4, dot)
+                        local counts = space_status_from(sp, htabs, hst)
+                        local name_x = T.status_pips(box.x + 10, box.y + math.floor(lh / 2) + 5, counts)
                         local idx_str = (host.active and i <= 9) and tostring(i) or ""
-                        local name_x = box.x + 24
                         if custom then
                             d.circle(name_x + 3, box.y + 5 + lh / 2, 3, custom)
                             name_x = name_x + 11
                         end
                         d.text(name_x, box.y + 5, T.truncate(sp.name, box.x + box.w - 26 - name_x), active and th.ink or (th.text or th.ink))
-                        if running > 0 then
-                            local badge = tostring(running)
+                        if counts.running > 0 then
+                            local badge = tostring(counts.running)
                             local bw = d.measure_text(badge) + 10
                             d.rect(box.x + box.w - bw - 6, box.y + 4, bw, lh + 2, th.accent_dim, 4)
                             d.text(box.x + box.w - bw - 1, box.y + 5, badge, th.accent)
