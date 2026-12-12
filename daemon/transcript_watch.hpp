@@ -1,0 +1,54 @@
+#pragma once
+#include "shared/io.hpp"
+#include <cstdint>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace side2 {
+
+class TranscriptWatcher {
+  struct Subscription {
+    std::string client_path;
+    uint64_t offset{};
+    uint32_t max_bytes{262144};
+  };
+  struct DirWatch {
+    int wd{-1};
+    size_t refs{0};
+  };
+
+  Fd inotify_fd;
+  std::map<std::string, std::map<uint64_t, Subscription>> path_subs;
+  std::map<uint64_t, std::set<std::string>> client_paths;
+  std::map<std::string, DirWatch> dir_watches;
+  std::map<int, std::set<std::string>> wd_to_dirs;
+
+  void acquire_dir_watch(const std::string &dir);
+  void release_dir_watch(const std::string &dir);
+  void remove_subscription(uint64_t client_cookie,
+                           const std::string &canonical_path);
+
+public:
+  static constexpr size_t max_watches_per_client = 32;
+  static constexpr uint32_t min_chunk_bytes = 4;
+  static constexpr uint32_t max_chunk_bytes = 2 * 1024 * 1024;
+
+  TranscriptWatcher();
+  ~TranscriptWatcher() = default;
+  TranscriptWatcher(const TranscriptWatcher &) = delete;
+  TranscriptWatcher &operator=(const TranscriptWatcher &) = delete;
+
+  int fd() const { return inotify_fd.fd; }
+  bool empty() const { return path_subs.empty(); }
+
+  TranscriptUpdate watch(uint64_t client_cookie, const std::string &path,
+                         uint64_t offset, uint32_t max_bytes);
+  void unwatch(uint64_t client_cookie, const std::string &path);
+  void remove_client(uint64_t client_cookie);
+  std::vector<std::pair<uint64_t, TranscriptUpdate>> drain();
+};
+
+} // namespace side2
