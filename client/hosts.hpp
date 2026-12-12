@@ -1,5 +1,6 @@
 #pragma once
 #include "client/workspace.hpp"
+#include <map>
 #include <memory>
 #include <string>
 #include <variant>
@@ -39,6 +40,7 @@ struct HostInfo {
   std::vector<std::string> ssh_fallbacks;
   std::string active_target; // the ssh target of the live connection
   std::string transport;     // classify_transport(active_target), or "local"
+  uint32_t rtt_ms{};
 };
 
 class HostManager {
@@ -55,8 +57,11 @@ class HostManager {
     std::unique_ptr<Workspace> pending_ws;
     std::string pending_error;
     std::string pending_target;
+    std::string pending_transport;
+    uint32_t pending_rtt_ms{};
     Fd pending_stderr;
     std::string active_target, transport;
+    uint32_t rtt_ms{};
     // Destroy first: the connector publishes into the fields above.
     std::jthread connector;
     void cancel();
@@ -79,6 +84,12 @@ class HostManager {
   std::jthread reaper;
   void retire(Retired item);
   void reap(std::stop_token stop);
+
+  std::mutex fleet_mu;
+  std::map<std::string, FleetPeerInfo> fleet_peers;
+  std::jthread fleet_watcher;
+  void watch_fleet(std::stop_token stop);
+  bool use_fleet_mesh(const HostSpec &spec) const;
 
   Remote *find(const std::string &id);
   void start_connect(Remote &r);
