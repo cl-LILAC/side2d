@@ -370,6 +370,45 @@ local function check_wrap()
     local b = HV._md_blocks("# Title\nSome **bold** `code`\n- item\n```lua\nlocal x = 1\n```\n| a | b |")
     assert(b[1].kind == "heading" and b[2].kind == "para" and b[2].text == "Some bold code" and b[3].kind == "bullet"
         and b[4].kind == "code" and b[4].lang == "lua" and b[4].lines[1] == "local x = 1" and b[5].kind == "table", "markdown blocks")
+
+    -- Rich inline span parsing (bold, italic, snake_case safety, inline code, strike, web link)
+    local plain, refs, spans = HV._parse_inline("Use **bold**, *italic*, `my_code`, ~~old~~, snake_case_var, and [docs](https://example.com/a).")
+    assert(plain == "Use bold, italic, my_code, old, snake_case_var, and docs.", "rich inline plain: " .. plain)
+    assert(#refs == 0, "no false file refs in rich inline")
+    local has_bold, has_italic, has_code, has_strike, has_url = false, false, false, false, false
+    for _, sp in ipairs(spans) do
+        local sub = plain:sub(sp.first, sp.last)
+        if sp.bold and sub == "bold" then has_bold = true end
+        if sp.italic and sub == "italic" then has_italic = true end
+        if sp.code and sub == "my_code" then has_code = true end
+        if sp.strike and sub == "old" then has_strike = true end
+        if sp.url == "https://example.com/a" and sub == "docs" then has_url = true end
+    end
+    assert(has_bold and has_italic and has_code and has_strike and has_url, "all rich inline spans parsed")
+
+    -- Rich block types: hr, blockquote, task list, nested list, structured markdown table
+    local rich = table.concat({
+        "## Overview",
+        "> Quoted **note**",
+        "> Second line",
+        "---",
+        "- [x] Done item",
+        "  - Nested child",
+        "- [ ] Open item",
+        "| Name | Status |",
+        "| :--- | ---: |",
+        "| `foo` | **ok** |",
+        "| bar | ~~old~~ |",
+    }, "\n")
+    local rb = HV._md_blocks(rich)
+    assert(rb[1].kind == "heading" and rb[1].level == 2, "h2")
+    assert(rb[2].kind == "quote" and rb[2].text == "Quoted note\nSecond line", "blockquote merged")
+    assert(rb[3].kind == "hr", "horizontal rule")
+    assert(rb[4].kind == "bullet" and rb[4].checked == true and rb[4].mark:find("☑", 1, true), "checked task")
+    assert(rb[5].kind == "bullet" and rb[5].depth == 1, "nested bullet depth")
+    assert(rb[6].kind == "bullet" and rb[6].checked == false and rb[6].mark:find("☐", 1, true), "unchecked task")
+    assert(rb[7].kind == "table" and #rb[7].headers == 2 and rb[7].headers[1] == "Name"
+        and rb[7].aligns[2] == "right" and #rb[7].rows == 2 and rb[7].rows[1][1] == "`foo`", "structured table")
 end
 
 local function check_chat_v2()
@@ -773,6 +812,32 @@ local function check_chat_cards()
         and #layout.nodes == 2, "remote lookup and reuse of existing editor")
     host = "local"; draw()
     assert(st.comp.text == draft, "switch back restores the local draft")
+
+    -- Rich markdown draw ops check (inline bold/italic/code/strike/url, quote, hr, table, syntax-colored code block)
+    local md_entries, _, md_reader = HT.parse_text("claude", [=[
+{"type":"assistant","message":{"content":[{"type":"text","text":"# Heading\n\nUse **bold**, *italic*, `inline_fn`, ~~gone~~, and [site](https://example.com).\n\n> Quoted line\n\n---\n\n- [x] Done\n  - Sub\n\n| Key | Value |\n| --- | ---: |\n| `a` | **1** |\n| b | 2 |\n\n```lua\n-- comment\nlocal x = \"hi\"\nreturn 42\n```"}]}}
+]=])
+    HV.reader_for = function() return {reader = md_reader, harness = "claude", cwd = "/work"} end
+    st = {}
+    draw()
+    local md_ops = st.cache.items[md_entries[1].uid].ops
+    local seen_bold, seen_code_pill, seen_url, seen_quote, seen_hdr, seen_kw, seen_str, seen_num, seen_comment, seen_stripe =
+        false, false, false, false, false, false, false, false, false, false
+    for _, op in ipairs(md_ops) do
+        if op.k == "text" and op.bold and op.s == "bold" then seen_bold = true end
+        if op.k == "rect" and op.c == "code_bg" then seen_code_pill = true end
+        if op.k == "url_link" and op.url == "https://example.com" then seen_url = true end
+        if op.k == "rect" and op.c == "quote_bg" then seen_quote = true end
+        if op.k == "rect" and op.c == "code_hdr" then seen_hdr = true end
+        if op.k == "mono" and op.c == "code_kw" and op.s == "local" then seen_kw = true end
+        if op.k == "mono" and op.c == "code_str" then seen_str = true end
+        if op.k == "mono" and op.c == "code_num" and op.s == "42" then seen_num = true end
+        if op.k == "mono" and op.c == "code_comment" then seen_comment = true end
+        if op.k == "rect" and op.c == "table_stripe" then seen_stripe = true end
+    end
+    assert(seen_bold and seen_code_pill and seen_url and seen_quote and seen_hdr
+        and seen_kw and seen_str and seen_num and seen_comment and seen_stripe,
+        "rich markdown draw ops emitted cleanly")
     HV.shared.seen[sid] = nil
     ui.hit, HV.reader_for, side2.state.info = old_hit, old_reader, old_info
     side2.editor.is_file, side2.editor.jump, side2.state.search = old_file, old_jump, old_search
