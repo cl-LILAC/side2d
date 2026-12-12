@@ -302,7 +302,7 @@ void codec(Fixture &f) {
   }
 }
 
-void wire_v5(Fixture &f) {
+void wire_v5(Fixture &f, const std::string &daemon_exe) {
   Client a(f.socket, wire_v5_server_revision);
   check(a.welcome.version == wire_v5_server_revision,
         "wire_v5 welcome advertises revision 5");
@@ -405,16 +405,125 @@ void wire_v5(Fixture &f) {
     check(e_caps.replay_gap, "future resume_event_seq sets replay_gap");
   }
 
-  // Unwired transcript/fleet hooks return ErrorCode::Missing cleanly.
+  // Wired TranscriptWatch push via inotify + path allowlist enforcement.
   {
-    auto tw = a.request(TranscriptWatch{"/tmp/nonexistent", 0, 1024});
-    auto *tw_err = std::get_if<ErrorResponse>(&tw);
-    check(tw_err && tw_err->code == ErrorCode::Missing,
-          "unwired TranscriptWatch returns Missing");
-    auto fp = a.request(FleetPeersList{});
-    auto *fp_err = std::get_if<ErrorResponse>(&fp);
-    check(fp_err && fp_err->code == ErrorCode::Missing,
-          "unwired FleetPeersList returns Missing");
+    auto bad_tw = a.request(TranscriptWatch{"/tmp/nonexistent", 0, 1024});
+    auto *tw_err = std::get_if<ErrorResponse>(&bad_tw);
+    check(tw_err && tw_err->code == ErrorCode::Invalid,
+          "TranscriptWatch rejects paths outside allowlist");
+
+    fs::path tdir = fs::path(f.root) / ".claude/projects/demo";
+    fs::create_directories(tdir);
+    fs::path tfile = tdir / "sess.jsonl";
+    {
+      std::ofstream out(tfile);
+      out << "{\"msg\":\"one\"}\n";
+    }
+    Client twc(f.socket, wire_v5_server_revision);
+    (void)twc.call<ServerCapabilities>(ClientNegotiate{
+        WireCapTranscriptPush | WireCapHeartbeat, 16, 1024 * 1024, 0});
+    auto init_upd = twc.call<TranscriptUpdate>(
+        TranscriptWatch{tfile.string(), 0, 65536});
+    check(init_upd.data == "{\"msg\":\"one\"}\n" &&
+              init_upd.next_offset == init_upd.data.size(),
+          "TranscriptWatch returns initial data");
+    {
+      std::ofstream out(tfile, std::ios::app);
+      out << "{\"msg\":\"two\"}\n";
+    }
+    auto pushed = twc.push<TranscriptUpdate>([&](const TranscriptUpdate &u) {
+      return u.path == tfile.string() && u.data.find("\"two\"") != std::string::npos;
+    });
+    check(pushed.data == "{\"msg\":\"two\"}\n" &&
+              pushed.next_offset == init_upd.next_offset + pushed.data.size(),
+          "TranscriptWatch pushes appended bytes via inotify");
+    twc.call<Ack>(TranscriptUnwatch{tfile.string()});
+  }
+
+  // Wired FleetMesh + FleetBind multiplexer between two real daemons.
+  Fixture peer_f(daemon_exe, false, true);
+  Client peer_direct(peer_f.socket, wire_v5_server_revision);
+  auto peer_space = peer_direct.call<SpaceState>(
+      SpaceCreate{"remote-space", "/tmp", {}, ""});
+  {
+    Client fc(f.socket, wire_v5_server_revision);
+    auto fcaps = fc.call<ServerCapabilities>(ClientNegotiate{
+        WireCapFleetMesh | WireCapCompactFrames | WireCapHeartbeat, 16,
+        1024 * 1024, 0});
+    check((fcaps.capabilities & WireCapFleetMesh) != 0,
+          "FleetMesh capability negotiated");
+    check(fc.call<FleetPeersListing>(FleetPeersList{}).peers.empty(),
+          "initial fleet peer list is empty");
+    FleetPeerSpec spec;
+    spec.id = "peer1";
+    spec.label = "Peer One";
+    spec.cmd = {daemon_exe, "ctl", "--socket", peer_f.socket, "connect"};
+    spec.auto_connect = true;
+    fc.call<Ack>(FleetPeerUpsert{spec});
+
+    bool connected = false;
+    for (int i = 0; i < 80; ++i) {
+      auto listing = fc.call<FleetPeersListing>(FleetPeersList{});
+      for (const auto &p : listing.peers) {
+        if (p.id == "peer1" && p.state == FleetPeerState::Connected &&
+            p.daemon_id == peer_direct.welcome.daemon_id) {
+          connected = true;
+          break;
+        }
+      }
+      if (connected)
+        break;
+      std::this_thread::sleep_for(50ms);
+    }
+    check(connected, "FleetMesh connected to peer1 via shared pipe");
+
+    // Two independent FleetBind local clients share the single upstream peer pipe.
+    auto open_bound = [&]() {
+      Fd fd = connect_local(f.socket);
+      send_packet(fd.fd, {{1}, FleetBind{"peer1"}});
+      auto ack = receive_packet(fd.fd);
+      check(ack.request_id.value == 1 &&
+                std::holds_alternative<Ack>(ack.message),
+            "FleetBind succeeds");
+      send_packet(fd.fd, {{2}, Hello{wire_v5_server_revision, "bound-test"}});
+      auto wel = receive_packet(fd.fd);
+      check(wel.request_id.value == 2 &&
+                std::holds_alternative<Welcome>(wel.message),
+            "FleetBind synthesizes peer Welcome");
+      auto &w = std::get<Welcome>(wel.message);
+      check(w.daemon_id == peer_direct.welcome.daemon_id,
+            "FleetBind Welcome carries remote daemon_id");
+      return fd;
+    };
+    Fd b1 = open_bound();
+    Fd b2 = open_bound();
+    send_packet(b1.fd, {{3}, WorkspaceGet{}});
+    send_packet(b2.fd, {{4}, WorkspaceGet{}});
+    auto r1 = receive_packet(b1.fd);
+    auto r2 = receive_packet(b2.fd);
+    check(r1.request_id.value == 3 &&
+              std::holds_alternative<WorkspaceState>(r1.message),
+          "FleetBind client 1 gets remote WorkspaceState");
+    check(r2.request_id.value == 4 &&
+              std::holds_alternative<WorkspaceState>(r2.message),
+          "FleetBind client 2 gets remote WorkspaceState");
+    bool saw_remote_space = false;
+    for (const auto &sp : std::get<WorkspaceState>(r1.message).spaces)
+      if (sp.space_id == peer_space.space_id && sp.name == "remote-space")
+        saw_remote_space = true;
+    check(saw_remote_space, "FleetBind exposes remote daemon spaces");
+
+#ifdef SIDE2_TEST_DESKTOP
+    {
+      auto fws = ui::Workspace::connect_fleet_peer(f.socket, "peer1", [] {});
+      check(fws && fws->healthy() &&
+                fws->welcome.daemon_id == peer_direct.welcome.daemon_id,
+            "ui::Workspace::connect_fleet_peer binds cleanly to peer1");
+    }
+#endif
+    fc.call<Ack>(FleetPeerRemove{"peer1"});
+    check(fc.call<FleetPeersListing>(FleetPeersList{}).peers.empty(),
+          "FleetPeerRemove cleans up peer1");
   }
 
 #ifdef SIDE2_TEST_DESKTOP
@@ -435,11 +544,11 @@ void wire_v5(Fixture &f) {
           "Workspace drain_transcript_updates initially empty");
     bool fleet_missing = false;
     try {
-      (void)ui::Workspace::connect_fleet_peer(f.socket, "peer1", [] {});
+      (void)ui::Workspace::connect_fleet_peer(f.socket, "unknown-peer", [] {});
     } catch (const Problem &p) {
       fleet_missing = p.code == ErrorCode::Missing;
     }
-    check(fleet_missing, "connect_fleet_peer surfaces unwired FleetBind Missing");
+    check(fleet_missing, "connect_fleet_peer surfaces unknown peer Missing");
   }
 #endif
 
@@ -2271,7 +2380,7 @@ int main(int argc, char **argv) {
                   suite == "holder_self_rebuild" ||
                   suite == "holder_auto_reconnect",
               suite == "config_sync" || suite == "codec" ||
-                  suite == "indicators_and_resume");
+                  suite == "indicators_and_resume" || suite == "wire_v5");
     if (suite == "lsp")
       lsp(f);
     else if (suite == "proposals_and_disk")
@@ -2282,7 +2391,7 @@ int main(int argc, char **argv) {
       codec(f);
       config_sync(f);
     } else if (suite == "wire_v5")
-      wire_v5(f);
+      wire_v5(f, daemon_exe);
     else if (suite == "config_sync")
       config_sync(f);
     else if (suite == "terminal")

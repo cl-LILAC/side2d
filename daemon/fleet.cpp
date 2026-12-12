@@ -107,11 +107,12 @@ void set_nonblock(int fd) {
 }
 
 // --- Lightweight, safe Lua table literal parser for fleet.lua (no Lua VM) ---
-struct LuaVal;
-using LuaTable = std::vector<std::pair<std::string, LuaVal>>;
-
+struct LuaTable;
 struct LuaVal {
-  std::variant<std::monostate, bool, std::string, LuaTable> data;
+  std::variant<std::monostate, bool, std::string, std::shared_ptr<LuaTable>> data;
+};
+struct LuaTable {
+  std::vector<std::pair<std::string, LuaVal>> entries;
 };
 
 struct LuaParser {
@@ -235,8 +236,8 @@ struct LuaParser {
     if (pos >= src.size())
       return false;
     if (src[pos] == '{') {
-      LuaTable tbl;
-      if (!parse_table(tbl, depth + 1))
+      auto tbl = std::make_shared<LuaTable>();
+      if (!parse_table(*tbl, depth + 1))
         return false;
       val.data = std::move(tbl);
       return true;
@@ -278,7 +279,7 @@ struct LuaParser {
     if (pos >= src.size() || src[pos] != '{')
       return false;
     ++pos;
-    out.clear();
+    out.entries.clear();
     while (true) {
       skip_ws();
       if (pos >= src.size())
@@ -323,7 +324,7 @@ struct LuaParser {
       LuaVal v;
       if (!parse_value(v, depth + 1))
         return false;
-      out.emplace_back(has_key ? std::move(key) : std::string{}, std::move(v));
+      out.entries.emplace_back(has_key ? std::move(key) : std::string{}, std::move(v));
       skip_ws();
       if (pos < src.size() && (src[pos] == ',' || src[pos] == ';'))
         ++pos;
@@ -332,7 +333,7 @@ struct LuaParser {
 };
 
 const LuaVal *table_get(const LuaTable &t, std::string_view key) {
-  for (const auto &[k, v] : t)
+  for (const auto &[k, v] : t.entries)
     if (k == key)
       return &v;
   return nullptr;
@@ -379,16 +380,18 @@ parse_fleet_lua(std::string_view src, const std::vector<std::string> &self_names
 
   const LuaTable *list = &root;
   if (const auto *hosts_v = table_get(root, "hosts")) {
-    if (const auto *hosts_t = std::get_if<LuaTable>(&hosts_v->data))
-      list = hosts_t;
+    if (const auto *hosts_t = std::get_if<std::shared_ptr<LuaTable>>(&hosts_v->data);
+        hosts_t && *hosts_t)
+      list = hosts_t->get();
   }
 
-  for (const auto &[k, v] : *list) {
+  for (const auto &[k, v] : list->entries) {
     if (!k.empty())
       continue;
-    const auto *entry = std::get_if<LuaTable>(&v.data);
-    if (!entry)
+    const auto *entry_p = std::get_if<std::shared_ptr<LuaTable>>(&v.data);
+    if (!entry_p || !*entry_p)
       continue;
+    const LuaTable *entry = entry_p->get();
     if (table_bool(*entry, "disabled").value_or(false))
       continue;
     std::string id = trim(table_str(*entry, "id"));
@@ -420,8 +423,9 @@ parse_fleet_lua(std::string_view src, const std::vector<std::string> &self_names
     };
 
     if (const auto *fbs = table_get(*entry, "ssh_fallbacks")) {
-      if (const auto *fbt = std::get_if<LuaTable>(&fbs->data)) {
-        for (const auto &[fk, fv] : *fbt) {
+      if (const auto *fbt = std::get_if<std::shared_ptr<LuaTable>>(&fbs->data);
+          fbt && *fbt) {
+        for (const auto &[fk, fv] : (*fbt)->entries) {
           if (const auto *s = std::get_if<std::string>(&fv.data))
             add_fb(*s, false);
         }

@@ -1,9 +1,11 @@
+#include "daemon/fleet.hpp"
 #include "daemon/holder.hpp"
 #include "daemon/lsp.hpp"
 #include "daemon/mcp.hpp"
 #include "daemon/search.hpp"
 #include "daemon/store.hpp"
 #include "daemon/terminal.hpp"
+#include "daemon/transcript_watch.hpp"
 #include "daemon/watcher.hpp"
 #include "shared/embedded_assets.hpp"
 #include <algorithm>
@@ -645,7 +647,7 @@ find_transcript(const TranscriptFind &req, uint64_t earliest_ms = 0,
 struct Client {
   Fd socket;
   uint64_t cookie{};
-  bool bridge{}, config_capable{};
+  bool bridge{}, config_capable{}, fleet_bound{};
   SessionId bound_session_id{};
   bool ready{}, drop{}, closing{};
   Bytes incoming;
@@ -667,6 +669,8 @@ class Server {
   Store store;
   Search search;
   Watcher watcher;
+  TranscriptWatcher transcript_watcher;
+  std::unique_ptr<FleetMesh> fleet;
   std::string path, state_dir;
   bool use_holders{true};
   Fd socket_lock, listener, loop, signals;
@@ -853,7 +857,7 @@ class Server {
     std::shared_ptr<const Bytes> blob;
     std::shared_ptr<const Bytes> seq_blob;
     for (auto &[fd, c] : clients)
-      if (c.ready && !c.drop &&
+      if (c.ready && !c.drop && !c.fleet_bound &&
           (c.config_capable || !std::holds_alternative<ConfigChanged>(m)) &&
           c.bridge == std::holds_alternative<McpNotification>(m) &&
           (!session || c.attached.contains(*session))) {
@@ -1302,10 +1306,60 @@ class Server {
           }
         }
   }
+  void flush_transcript_updates() {
+    auto updates = transcript_watcher.drain();
+    for (auto &[cookie, upd] : updates) {
+      auto blob = std::make_shared<const Bytes>(encode({{}, std::move(upd)}));
+      for (auto &[fd, c] : clients) {
+        if (c.cookie == cookie && c.ready && !c.drop && !c.closing &&
+            !c.fleet_bound) {
+          enqueue(c, blob);
+          break;
+        }
+      }
+    }
+  }
+  void flush_fleet_updates() {
+    if (!fleet)
+      return;
+    for (auto &peer : fleet->take_dirty_peers()) {
+      auto blob = std::make_shared<const Bytes>(
+          encode({{}, FleetPeerUpdated{std::move(peer)}}));
+      for (auto &[fd, c] : clients) {
+        if (c.ready && !c.drop && !c.closing && !c.bridge && !c.fleet_bound &&
+            (c.capabilities & WireCapFleetMesh) != 0) {
+          enqueue(c, blob);
+        }
+      }
+    }
+  }
   Message handle(Client &c, Message &message) {
-    // INTEGRATOR_HOOK_FLEET
-    if (std::holds_alternative<FleetBind>(message))
-      return ErrorResponse{ErrorCode::Missing, "not wired"};
+    if (auto *fb = std::get_if<FleetBind>(&message)) {
+      if (c.ready || c.fleet_bound)
+        throw Problem(ErrorCode::Invalid, "FleetBind must precede Hello");
+      if (!fleet)
+        throw Problem(ErrorCode::Missing, "fleet mesh unavailable");
+      int cfd = c.socket.fd;
+      uint64_t cookie = c.cookie;
+      fleet->bind_client(
+          cookie, fb->peer_id,
+          [this, cfd, cookie](std::shared_ptr<const Bytes> blob) {
+            auto it = clients.find(cfd);
+            if (it != clients.end() && it->second.cookie == cookie &&
+                !it->second.drop && !it->second.closing)
+              enqueue(it->second, std::move(blob));
+          },
+          [this, cfd, cookie](std::string) {
+            auto it = clients.find(cfd);
+            if (it != clients.end() && it->second.cookie == cookie) {
+              it->second.drop = true;
+              if (it->second.socket.fd >= 0)
+                shutdown(it->second.socket.fd, SHUT_RDWR);
+            }
+          });
+      c.fleet_bound = true;
+      return Ack{};
+    }
     if (auto *h = std::get_if<Hello>(&message)) {
       if (h->version < protocol_version || h->version > wire_v5_server_revision)
         throw Problem(ErrorCode::Version, "unsupported protocol version");
@@ -1720,16 +1774,32 @@ class Server {
                                       oldest_event_seq, replay_gap};
           } else if constexpr (std::is_same_v<T, Ping>) {
             return Pong{m.nonce, m.sent_ms, now_ms(), next_event_seq};
-          } else if constexpr (std::is_same_v<T, TranscriptWatch> ||
-                               std::is_same_v<T, TranscriptUnwatch>) {
-            // INTEGRATOR_HOOK_TRANSCRIPT
-            return ErrorResponse{ErrorCode::Missing, "not wired"};
-          } else if constexpr (std::is_same_v<T, FleetPeersList> ||
-                               std::is_same_v<T, FleetPeerUpsert> ||
-                               std::is_same_v<T, FleetPeerRemove> ||
-                               std::is_same_v<T, FleetPeerReconnect>) {
-            // INTEGRATOR_HOOK_FLEET
-            return ErrorResponse{ErrorCode::Missing, "not wired"};
+          } else if constexpr (std::is_same_v<T, TranscriptWatch>) {
+            return transcript_watcher.watch(c.cookie, m.path, m.offset,
+                                            m.max_bytes);
+          } else if constexpr (std::is_same_v<T, TranscriptUnwatch>) {
+            transcript_watcher.unwatch(c.cookie, m.path);
+            return Ack{};
+          } else if constexpr (std::is_same_v<T, FleetPeersList>) {
+            return fleet ? fleet->list_peers() : FleetPeersListing{};
+          } else if constexpr (std::is_same_v<T, FleetPeerUpsert>) {
+            if (!fleet)
+              throw Problem(ErrorCode::Missing, "fleet mesh unavailable");
+            fleet->upsert_peer(m.spec);
+            flush_fleet_updates();
+            return Ack{};
+          } else if constexpr (std::is_same_v<T, FleetPeerRemove>) {
+            if (!fleet)
+              throw Problem(ErrorCode::Missing, "fleet mesh unavailable");
+            fleet->remove_peer(m.id);
+            flush_fleet_updates();
+            return Ack{};
+          } else if constexpr (std::is_same_v<T, FleetPeerReconnect>) {
+            if (!fleet)
+              throw Problem(ErrorCode::Missing, "fleet mesh unavailable");
+            fleet->reconnect_peer(m.id);
+            flush_fleet_updates();
+            return Ack{};
           } else if constexpr (std::is_same_v<T, TerminalClearFlags>) {
             auto &t = term(m.session_id);
             if (t.attention || t.unread) {
@@ -1768,6 +1838,11 @@ class Server {
           break;
         auto packet = decode(data.subspan(4, size));
         offset += 4 + size;
+        if (c.fleet_bound) {
+          if (fleet)
+            fleet->forward_from_client(c.cookie, std::move(packet));
+          continue;
+        }
         uint64_t replay_resume_seq = 0;
         if (auto *neg = std::get_if<ClientNegotiate>(&packet.message))
           replay_resume_seq = neg->resume_event_seq;
@@ -1906,6 +1981,8 @@ class Server {
     pid_t pid;
     while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
       lsp->reaped(pid);
+      if (fleet)
+        fleet->reaped(pid);
       for (auto &[sid, t] : terminals)
         if (t->local_pid() == pid) {
           t->clear_local_pid();
@@ -2018,6 +2095,9 @@ public:
     watch(listener.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(signals.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(watcher.fd.fd, EPOLLIN, EPOLL_CTL_ADD);
+    watch(transcript_watcher.fd(), EPOLLIN, EPOLL_CTL_ADD);
+    fleet = std::make_unique<FleetMesh>(loop.fd);
+    fleet->load_default_config();
     recover_holders();
     for (auto &s : store.list())
       if (!s.path.empty()) {
@@ -2063,6 +2143,10 @@ public:
       bool any_pending = false;
       int pending_wait_ms = 50;
       uint64_t loop_now = now_ms();
+      if (fleet) {
+        fleet->tick(loop_now);
+        flush_fleet_updates();
+      }
       for (auto &[fd, c] : clients) {
         if (!c.pending_frames.empty() && !c.drop && !c.closing) {
           flush_client_frames(c);
@@ -2116,6 +2200,11 @@ public:
       if (any_pending)
         timeout =
             timeout < 0 ? pending_wait_ms : std::min(timeout, pending_wait_ms);
+      if (fleet) {
+        int ft = fleet->next_timeout_ms(now_ms());
+        if (ft >= 0)
+          timeout = timeout < 0 ? ft : std::min(timeout, ft);
+      }
       if (!submit_queues.empty()) {
         uint64_t now = now_ms();
         uint64_t soonest = UINT64_MAX;
@@ -2140,11 +2229,16 @@ public:
           accept_client();
         else if (fd == watcher.fd.fd)
           reconcile();
+        else if (fd == transcript_watcher.fd())
+          flush_transcript_updates();
         else if (fd == signals.fd)
           handle_signal();
         else if (lsp->event(fd, flags))
           continue;
-        else if (masters.contains(fd))
+        else if (fleet && fleet->owns_fd(fd)) {
+          fleet->handle_fd(fd, flags);
+          flush_fleet_updates();
+        } else if (masters.contains(fd))
           handle_pty(fd, flags);
         else if (auto it = clients.find(fd); it != clients.end()) {
           auto &c = it->second;
@@ -2157,9 +2251,15 @@ public:
         }
       }
       lsp->tick();
-      for (auto &[fd, c] : clients)
-        if (c.drop && c.bridge)
-          mcp->disconnected(c.cookie);
+      for (auto &[fd, c] : clients) {
+        if (c.drop) {
+          if (c.bridge)
+            mcp->disconnected(c.cookie);
+          if (c.fleet_bound && fleet)
+            fleet->unbind_client(c.cookie);
+          transcript_watcher.remove_client(c.cookie);
+        }
+      }
       std::erase_if(clients,
                     [](const auto &entry) { return entry.second.drop; });
     }
