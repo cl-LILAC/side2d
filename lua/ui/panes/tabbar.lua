@@ -98,6 +98,14 @@ return {
         local actions_w = 274
         local ax = r.x + r.w - actions_w - 8
         local x = r.x + 6
+        if s.sidebar_open == false then
+            if T.button("show_sidebar_btn", {x = x, y = r.y + 4, w = 24, h = btn_h}, "▸", {
+                bg = th.chip_bg or 0x1c242dff, fg = th.accent, hover_bg = th.hover_bg,
+            }).clicked and side2.commands and side2.commands.run then
+                side2.commands.run("view.sidebar_toggle")
+            end
+            x = x + 30
+        end
         if host then
             local used = identity.draw_host_pill(d, {x = x, y = r.y, w = math.max(0, math.min(170, ax - x - 42)), h = r.h}, host)
             if used > 0 then x = x + used + 6 end

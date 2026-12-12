@@ -122,6 +122,12 @@ return {
         d.rect(r.x, r.y, r.w - 1, header_h, th.rail_bg)
         d.rect(r.x, r.y + header_h - 1, r.w - 1, 1, th.divider)
         d.text(r.x + pad, r.y + math.floor((header_h - lh) / 2), "SPACES", th.muted)
+        local hide_btn = T.button("hide_sidebar_top", {x = r.x + r.w - 58, y = r.y + 5, w = 22, h = header_h - 10}, "◂", {
+            fg = th.muted, hover_bg = th.hover_bg,
+        })
+        if hide_btn.clicked and side2.commands and side2.commands.run then
+            side2.commands.run("view.sidebar_toggle")
+        end
         local add_btn = T.button("new_space_top", {x = r.x + r.w - 32, y = r.y + 5, w = 24, h = header_h - 10}, "+", {
             fg = th.accent, hover_bg = th.hover_bg,
         })

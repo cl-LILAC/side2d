@@ -35,6 +35,19 @@ local BEHAVIOR = {
         title = "Show host identity", desc = "Show host badges and accent stripes on panes, tabs, and sidebar."},
     {key = "host_tint_strength", kind = "float", default = 0, steps = {0, 1, 2},
         title = "Remote pane tint", desc = "Subtle host-colored tint on remote panes (1 = subtle, 2 = medium)."},
+    -- Shader & layout preferences (rendered in the Shaders tab / sidebar drag handle, persisted with preferences.lua)
+    {key = "global_crt", kind = "bool", default = false, hidden = true,
+        title = "Global CRT shader", desc = "Apply the retro CRT post-process pass to the whole window."},
+    {key = "pane_shader_fx", kind = "enum", default = "none", hidden = true,
+        values = {"none", "focus_pulse", "vignette", "crt", "phosphor"},
+        title = "Default pane shader", desc = "Default shader effect applied to editor and terminal panes."},
+    {key = "pane_vignette_strength", kind = "float", default = 0.65, hidden = true,
+        steps = {0.25, 0.45, 0.65, 0.85, 1.0},
+        title = "Vignette strength", desc = "Intensity of the pane vignette shader."},
+    {key = "pane_focus_pulse", kind = "bool", default = false, hidden = true,
+        title = "Pane focus pulse", desc = "Briefly highlight a pane with a subtle glow when focus changes."},
+    {key = "sidebar_width", kind = "number", default = 220, hidden = true, min = 150, max = 420,
+        title = "Spaces sidebar width", desc = "Persisted width of the Spaces sidebar in logical pixels."},
 }
 local BEHAVIOR_BY_KEY = {}
 for _, b in ipairs(BEHAVIOR) do BEHAVIOR_BY_KEY[b.key] = b end
@@ -51,13 +64,21 @@ local function coerce(b, v)
         if type(v) == "boolean" then return v end
         return nil
     end
+    if b.kind == "enum" then
+        if type(v) ~= "string" then return nil end
+        for _, opt in ipairs(b.values or {}) do
+            if v == opt then return v end
+        end
+        return nil
+    end
     v = tonumber(v)
     if not v then return nil end
     if b.kind == "float" then
         local c = math.max(0.0, math.min(21.0, v))
-        return math.floor(c * 10 + 0.5) / 10
+        return math.floor(c * 100 + 0.5) / 100
     end
-    return math.max(20, math.min(1000, math.floor(v + 0.5)))
+    local lo, hi = b.min or 20, b.max or 1000
+    return math.max(lo, math.min(hi, math.floor(v + 0.5)))
 end
 
 -- Push settings that need a native call (space chord timing, min contrast) to C++.
@@ -70,6 +91,10 @@ local function apply_behavior()
     end
     if side2.system and type(side2.system.set_min_contrast) == "function" then
         pcall(side2.system.set_min_contrast, live.terminal_min_contrast or 0)
+    end
+    if side2._root_state then
+        side2._root_state.crt = live.global_crt and true or false
+        if live.sidebar_width then side2._root_state.sidebar_w = live.sidebar_width end
     end
 end
 
@@ -94,8 +119,10 @@ local function format_preferences()
         if v == nil then v = b.default end
         if b.kind == "bool" then
             rows[#rows + 1] = ("    %s = %s,"):format(b.key, v and "true" or "false")
+        elseif b.kind == "enum" then
+            rows[#rows + 1] = ("    %s = %q,"):format(b.key, tostring(v))
         elseif b.kind == "float" then
-            rows[#rows + 1] = ("    %s = %.1f,"):format(b.key, v)
+            rows[#rows + 1] = ("    %s = %.2f,"):format(b.key, v)
         else
             rows[#rows + 1] = ("    %s = %d,"):format(b.key, v)
         end
@@ -125,8 +152,10 @@ local function save_settings(opts)
         if v == nil then v = b.default end
         if b.kind == "bool" then
             rows[#rows + 1] = ("    %s = %s,"):format(b.key, v and "true" or "false")
+        elseif b.kind == "enum" then
+            rows[#rows + 1] = ("    %s = %q,"):format(b.key, tostring(v))
         elseif b.kind == "float" then
-            rows[#rows + 1] = ("    %s = %.1f,"):format(b.key, v)
+            rows[#rows + 1] = ("    %s = %.2f,"):format(b.key, v)
         else
             rows[#rows + 1] = ("    %s = %d,"):format(b.key, v)
         end
@@ -203,6 +232,30 @@ local function load_settings()
                 if not st then return false end
                 local mod = ui.load("panes/settings.lua")
                 if not st.open then mod.toggle(st, "behavior") else st.tab = "behavior" end
+            end,
+        })
+    end
+    if side2.commands and side2.commands.register and not (side2.commands.get and side2.commands.get("settings.shaders")) then
+        side2.commands.register("settings.shaders", {
+            title = "Open Shader Settings",
+            category = "Settings",
+            run = function()
+                local st = ui.state("settings")
+                if not st then return false end
+                local mod = ui.load("panes/settings.lua")
+                if not st.open then mod.toggle(st, "shaders") else st.tab = "shaders" end
+            end,
+        })
+    end
+    if side2.commands and side2.commands.register and not (side2.commands.get and side2.commands.get("settings.config")) then
+        side2.commands.register("settings.config", {
+            title = "Open Config Settings",
+            category = "Settings",
+            run = function()
+                local st = ui.state("settings")
+                if not st then return false end
+                local mod = ui.load("panes/settings.lua")
+                if not st.open then mod.toggle(st, "config") else st.tab = "config" end
             end,
         })
     end
@@ -377,10 +430,14 @@ local function draw_behavior(s, d, body, lh)
     s.beh_list_r = list_r
     s.scroll_beh = s.scroll_beh or {scroll = 0}
     local has_chord = side2.system and side2.system.set_space_chord
-    s.beh_content_h = #BEHAVIOR * (row_h + 4) + (has_chord and 8 or (lh + 16))
+    local visible = {}
+    for _, b in ipairs(BEHAVIOR) do
+        if not b.hidden then visible[#visible + 1] = b end
+    end
+    s.beh_content_h = #visible * (row_h + 4) + (has_chord and 8 or (lh + 16))
     T.scroll_area("set_beh_scroll", s.scroll_beh, list_r, s.beh_content_h, function(scroll)
         local y = list_r.y - scroll
-        for i, b in ipairs(BEHAVIOR) do
+        for i, b in ipairs(visible) do
             local r = {x = list_r.x, y = y, w = list_r.w - 8, h = row_h}
             if r.y + r.h >= list_r.y and r.y <= list_r.y + list_r.h then
                 if i % 2 == 0 then d.rect(r.x, r.y, r.w, r.h, th.row_alt, 6) end
@@ -424,6 +481,200 @@ local function draw_behavior(s, d, body, lh)
     end)
 end
 
+local SHADER_PRESETS = {
+    {id = "none", label = "None"},
+    {id = "focus_pulse", label = "Focus Pulse"},
+    {id = "vignette", label = "Vignette"},
+    {id = "crt", label = "CRT"},
+    {id = "phosphor", label = "Phosphor"},
+}
+
+local function draw_shaders(s, d, body, lh)
+    local th = T.theme
+    local row_h = lh * 2 + 20
+    local y = body.y
+    s.shader_rects = {}
+
+    local r1 = {x = body.x, y = y, w = body.w, h = row_h}
+    d.rect(r1.x, r1.y, r1.w, r1.h, th.row_alt, 6)
+    d.text(r1.x + 12, r1.y + 8, "Global Window CRT Shader", th.ink)
+    d.text(r1.x + 12, r1.y + 12 + lh, "Apply retro CRT scanlines & curvature across the whole SIDE2 window.", th.dim)
+    local crt_on = (side2._root_state and side2._root_state.crt) or live.global_crt
+    local sw1 = {x = r1.x + r1.w - 62, y = r1.y + math.floor((row_h - 22) / 2), w = 46, h = 22}
+    s.shader_rects.global_crt = sw1
+    if draw_switch(d, "sh_global_crt", sw1, crt_on).clicked then
+        set_behavior("global_crt", not crt_on)
+        s.notice = ("Global CRT shader: %s"):format((not crt_on) and "on" or "off")
+    end
+    y = y + row_h + 8
+
+    local r2 = {x = body.x, y = y, w = body.w, h = row_h + lh + 10}
+    d.text(r2.x + 12, r2.y + 6, "Default Pane Shader Effect", th.ink)
+    d.text(r2.x + 12, r2.y + 10 + lh, "Applies to all editor and terminal panes without a per-pane override.", th.dim)
+    local py = r2.y + lh * 2 + 18
+    local cur_preset = live.pane_shader_fx or "none"
+    local pcols = T.row({x = r2.x + 12, y = py, w = r2.w - 24, h = lh + 10},
+        {{flex = 1}, {flex = 1.2}, {flex = 1}, {flex = 0.8}, {flex = 1.1}}, {gap = 6})
+    for i, opt in ipairs(SHADER_PRESETS) do
+        local active = (cur_preset == opt.id)
+        s.shader_rects["preset_" .. opt.id] = pcols[i]
+        if T.button("sh_preset_" .. opt.id, pcols[i], opt.label, {
+            active = active, bg = th.input_bg, fg = active and th.accent or th.muted,
+        }).clicked then
+            set_behavior("pane_shader_fx", opt.id)
+            s.notice = "Default pane shader: " .. opt.label
+        end
+    end
+    y = y + r2.h + 10
+
+    local r3 = {x = body.x, y = y, w = body.w, h = row_h}
+    d.rect(r3.x, r3.y, r3.w, r3.h, th.row_alt, 6)
+    d.text(r3.x + 12, r3.y + 8, "Pane Vignette Strength", th.ink)
+    d.text(r3.x + 12, r3.y + 12 + lh, "Edge darkening intensity when Vignette is active on a pane.", th.dim)
+    local vsteps = {0.25, 0.45, 0.65, 0.85, 1.0}
+    local bw, gap = 46, 4
+    local x0 = r3.x + r3.w - (#vsteps * (bw + gap)) - 12
+    local cur_v = tonumber(live.pane_vignette_strength) or 0.65
+    for i, step in ipairs(vsteps) do
+        local br = {x = x0 + (i - 1) * (bw + gap), y = r3.y + math.floor((row_h - lh - 10) / 2), w = bw, h = lh + 10}
+        local active = math.abs(cur_v - step) < 0.03
+        if T.button("sh_vig_" .. i, br, ("%.2f"):format(step), {
+            active = active, bg = th.input_bg, fg = active and th.accent or th.muted,
+        }).clicked then
+            set_behavior("pane_vignette_strength", step)
+            s.notice = ("Vignette strength: %.2f"):format(step)
+        end
+    end
+    y = y + row_h + 8
+
+    local r4 = {x = body.x, y = y, w = body.w, h = row_h}
+    d.text(r4.x + 12, r4.y + 8, "Focus Change Glow Pulse", th.ink)
+    d.text(r4.x + 12, r4.y + 12 + lh, "Briefly pulse an accent glow on the newly focused pane.", th.dim)
+    local pulse_on = live.pane_focus_pulse and true or false
+    local sw2 = {x = r4.x + r4.w - 62, y = r4.y + math.floor((row_h - 22) / 2), w = 46, h = 22}
+    s.shader_rects.focus_pulse = sw2
+    if draw_switch(d, "sh_focus_pulse", sw2, pulse_on).clicked then
+        set_behavior("pane_focus_pulse", not pulse_on)
+        if side2._root_state then side2._root_state.pane_focus_pulse = not pulse_on end
+        s.notice = ("Pane focus pulse: %s"):format((not pulse_on) and "on" or "off")
+    end
+    y = y + row_h + 12
+
+    local overrides = 0
+    if side2._root_state and side2._root_state.pane_shaders then
+        for _ in pairs(side2._root_state.pane_shaders) do overrides = overrides + 1 end
+    end
+    local r5 = {x = body.x, y = y, w = body.w, h = lh * 2 + 26}
+    T.panel(r5, th.input_bg, th.divider, 6)
+    d.text(r5.x + 12, r5.y + 8, ("Per-pane shader overrides active: %d"):format(overrides), th.muted)
+    local act_cols = T.row({x = r5.x + 12, y = r5.y + lh + 14, w = r5.w - 24, h = lh + 10},
+        {{flex = 1}, {flex = 1}}, {gap = 8})
+    if T.button("sh_cycle_focused", act_cols[1], "Cycle Focused Pane Shader", {
+        bg = th.hover_bg, fg = th.accent,
+    }).clicked then
+        if side2.commands and side2.commands.run then side2.commands.run("pane.cycle_shader") end
+        s.notice = (side2._root_state and side2._root_state.pane_shader_notice) or "Cycled focused pane shader"
+    end
+    if T.button("sh_reset_overrides", act_cols[2], "Reset Per-Pane Overrides", {
+        bg = th.hover_bg, fg = overrides > 0 and th.ink or th.dim,
+    }).clicked then
+        if side2._root_state then side2._root_state.pane_shaders = {} end
+        s.notice = "Cleared all per-pane shader overrides"
+    end
+end
+
+local CONFIG_FILES = {
+    {name = "init.lua", synced = false, desc = "Custom Lua startup hook & personal commands."},
+    {name = "preferences.lua", synced = true, desc = "Theme, behavior, and shader settings (synced across hosts)."},
+    {name = "settings.lua", synced = false, desc = "Per-machine code/UI font families, sizes, and scale."},
+    {name = "keybinds.lua", synced = true, desc = "Custom keybindings and multi-step chords."},
+    {name = "fleet.lua", synced = true, desc = "Shared multi-host SSH fleet roster & host colors."},
+    {name = "templates.lua", synced = false, desc = "Custom tab/split templates for new tabs."},
+    {name = "hosts.lua", synced = false, desc = "Per-machine host overrides."},
+}
+
+local function draw_config(s, d, body, lh)
+    local th = T.theme
+    local y = body.y
+    local cfg_dir = (side2.system and side2.system.config_dir and side2.system.config_dir()) or "~/.config/side2"
+    local ok_cs, cs = pcall(ui.load, "config_sync.lua")
+    local sync_on = ok_cs and cs and cs.is_enabled and cs.is_enabled()
+    local peers = (ok_cs and cs and cs.connected_hosts and cs.connected_hosts()) or {"local"}
+
+    local sum_h = lh * 2 + 46
+    T.panel({x = body.x, y = y, w = body.w, h = sum_h}, th.input_bg, th.divider, 6)
+    d.text(body.x + 12, y + 8, "Config Directory: " .. T.short_path(cfg_dir), th.ink)
+    local sync_lbl = ("Fleet Sync: %s  ·  Connected hosts: %s"):format(
+        sync_on and "enabled" or "disabled", table.concat(peers, ", "))
+    d.text(body.x + 12, y + 12 + lh, T.truncate(sync_lbl, body.w - 24), sync_on and th.accent or th.muted)
+
+    local btn_row = T.row({x = body.x + 12, y = y + lh * 2 + 18, w = body.w - 24, h = lh + 10},
+        {{flex = 1}, {flex = 1}, {flex = 1}}, {gap = 8})
+    if T.button("cfg_reload", btn_row[1], "Reload Config Now", {bg = th.hover_bg, fg = th.accent}).clicked then
+        load_settings()
+        if side2.ui and side2.ui.reload then pcall(side2.ui.reload) end
+        s.notice = "Reloaded config & UI modules"
+    end
+    if T.button("cfg_sync_now", btn_row[2], "Sync Fleet Now", {
+        bg = th.hover_bg, fg = sync_on and th.ink or th.dim,
+    }).clicked then
+        if ok_cs and cs and cs.sync_all then
+            local ok, res = pcall(cs.sync_all, side2._root_state)
+            s.notice = ok and ("Config sync complete (" .. tostring(#peers) .. " host(s))") or ("Sync error: " .. tostring(res))
+        else
+            s.notice = "Config sync unavailable"
+        end
+    end
+    if T.button("cfg_toggle_sync", btn_row[3], live.sync_config_across_hosts and "Disable Sync" or "Enable Sync", {
+        bg = th.hover_bg, fg = th.muted,
+    }).clicked then
+        local nxt = not live.sync_config_across_hosts
+        set_behavior("sync_config_across_hosts", nxt)
+        s.notice = ("Fleet config sync: %s"):format(nxt and "enabled" or "disabled")
+    end
+    y = y + sum_h + 10
+
+    local list_r = {x = body.x, y = y, w = body.w, h = math.max(60, body.y + body.h - y)}
+    s.cfg_list_r = list_r
+    T.panel(list_r, th.input_bg, th.divider, 6)
+    local row_h = lh * 2 + 14
+    s.cfg_content_h = #CONFIG_FILES * (row_h + 2) + 8
+    T.scroll_area("set_cfg_scroll", s.scroll_cfg, list_r, s.cfg_content_h, function(scroll)
+        local ry = list_r.y + 4 - scroll
+        for i, f in ipairs(CONFIG_FILES) do
+            if ry + row_h >= list_r.y and ry <= list_r.y + list_r.h then
+                if i % 2 == 0 then d.rect(list_r.x + 6, ry, list_r.w - 14, row_h, th.row_alt, 4) end
+                local exists = side2.system and side2.system.config_read and (side2.system.config_read(f.name) or "") ~= ""
+                d.text(list_r.x + 14, ry + 6, f.name, exists and th.ink or th.muted, exists)
+                local tag = f.synced and "synced" or "local"
+                local tw = d.measure_text(tag) + 10
+                local tag_x = list_r.x + 14 + d.measure_text(f.name) + 10
+                d.rect(tag_x, ry + 5, tw, lh + 2, f.synced and th.accent_dim or th.chip_bg, 4)
+                d.text(tag_x + 5, ry + 6, tag, f.synced and th.accent or th.dim)
+                if not exists then
+                    d.text(tag_x + tw + 8, ry + 6, "(not created)", th.dim)
+                end
+                d.text(list_r.x + 14, ry + lh + 9, T.truncate(f.desc, math.max(40, list_r.w - 110)), th.dim)
+                local edit_r = {x = list_r.x + list_r.w - 78, y = ry + math.floor((row_h - lh - 10) / 2), w = 62, h = lh + 10}
+                if T.button("cfg_edit_" .. i, edit_r, "Edit", {bg = th.hover_bg, fg = th.accent}).clicked then
+                    local full = cfg_dir:gsub("/$", "") .. "/" .. f.name
+                    if not exists and side2.system and side2.system.config_write then
+                        pcall(side2.system.config_write, f.name, "-- SIDE2 " .. f.name .. "\nreturn {}\n")
+                    end
+                    if side2.editor and side2.editor.jump then
+                        pcall(side2.editor.jump, full, 1, 1)
+                        if side2.state and side2.state.focus then pcall(side2.state.focus, "editor") end
+                        s.open = false
+                    else
+                        s.notice = "Path: " .. full
+                    end
+                end
+            end
+            ry = ry + row_h + 2
+        end
+    end)
+end
+
 return {
     load_settings = load_settings,
     load_preferences = load_preferences,
@@ -454,7 +705,7 @@ return {
 
     init = function(s)
         s.open = false
-        s.tab = "fonts" -- "fonts" | "keybinds" | "behavior"
+        s.tab = "fonts" -- "fonts" | "keybinds" | "behavior" | "shaders" | "config"
         s.fonts = nil
         s.fonts_reload = nil
         s.font_target = "code" -- "code" | "ui"
@@ -464,6 +715,7 @@ return {
         s.scroll_fonts = {scroll = 0}
         s.scroll_kb = {scroll = 0}
         s.scroll_beh = {scroll = 0}
+        s.scroll_cfg = {scroll = 0}
         s.capturing_cmd = nil
         s.notice = nil
     end,
@@ -533,9 +785,11 @@ return {
                 if T.scroll_wheel(s.scroll_kb, s.kb_list_r, s.kb_content_h or 0, ev) then return true end
             elseif s.tab == "behavior" and s.beh_list_r then
                 if T.scroll_wheel(s.scroll_beh, s.beh_list_r, s.beh_content_h or 0, ev) then return true end
+            elseif s.tab == "config" and s.cfg_list_r then
+                if T.scroll_wheel(s.scroll_cfg, s.cfg_list_r, s.cfg_content_h or 0, ev) then return true end
             end
         end
-        if s.tab == "behavior" then
+        if s.tab == "behavior" or s.tab == "shaders" or s.tab == "config" then
             if ev.kind == "key" and ev.key == "Escape" then s.open = false end
             return ev.kind == "key" or ev.kind == "text"
         end
@@ -558,7 +812,7 @@ return {
         local _, lh = d.measure_text("M")
         d.rect(r.x, r.y, r.w, r.h, th.overlay)
 
-        local mw = math.min(760, math.max(460, r.w - 48))
+        local mw = math.min(820, math.max(520, r.w - 48))
         local mh = math.min(660, math.max(360, r.h - 48))
         local mx = r.x + math.floor((r.w - mw) / 2)
         local my = r.y + math.floor((r.h - mh) / 2)
@@ -573,19 +827,22 @@ return {
         d.rect(mx, my + hh - 1, mw, 1, th.divider)
         d.text(mx + 18, my + math.floor((hh - lh) / 2), "Settings", th.ink, true)
 
-        local tx = mx + 110
-        local t1 = T.button("set_tab_fonts", {x = tx, y = my + 6, w = 148, h = hh - 12}, "Appearance & Fonts", {
-            active = s.tab == "fonts", fg = s.tab == "fonts" and th.accent or th.muted,
-        })
-        if t1.clicked then s.tab = "fonts"; s.capturing_cmd = nil end
-        local t2 = T.button("set_tab_kb", {x = tx + 156, y = my + 6, w = 112, h = hh - 12}, "Keybindings", {
-            active = s.tab == "keybinds", fg = s.tab == "keybinds" and th.accent or th.muted,
-        })
-        if t2.clicked then s.tab = "keybinds"; s.capturing_cmd = nil end
-        local t3 = T.button("set_tab_behavior", {x = tx + 276, y = my + 6, w = 92, h = hh - 12}, "Behavior", {
-            active = s.tab == "behavior", fg = s.tab == "behavior" and th.accent or th.muted,
-        })
-        if t3.clicked then s.tab = "behavior"; s.capturing_cmd = nil end
+        local tab_defs = {
+            {id = "fonts", label = "Appearance", bid = "set_tab_fonts"},
+            {id = "keybinds", label = "Keybindings", bid = "set_tab_kb"},
+            {id = "behavior", label = "Behavior", bid = "set_tab_behavior"},
+            {id = "shaders", label = "Shaders", bid = "set_tab_shaders"},
+            {id = "config", label = "Config", bid = "set_tab_config"},
+        }
+        local tx = mx + 104
+        for _, td in ipairs(tab_defs) do
+            local tw = math.max(76, d.measure_text(td.label) + 22)
+            local btn = T.button(td.bid, {x = tx, y = my + 6, w = tw, h = hh - 12}, td.label, {
+                active = s.tab == td.id, fg = s.tab == td.id and th.accent or th.muted,
+            })
+            if btn.clicked then s.tab = td.id; s.capturing_cmd = nil end
+            tx = tx + tw + 6
+        end
 
         local close_b = T.button("set_close", {x = mx + mw - 86, y = my + 6, w = 72, h = hh - 12}, "Done", {
             bg = th.hover_bg, fg = th.ink,
@@ -596,6 +853,10 @@ return {
 
         if s.tab == "behavior" then
             draw_behavior(s, d, body, lh)
+        elseif s.tab == "shaders" then
+            draw_shaders(s, d, body, lh)
+        elseif s.tab == "config" then
+            draw_config(s, d, body, lh)
         elseif s.tab == "fonts" then
             local f = side2.system.get_font()
             local y = body.y
