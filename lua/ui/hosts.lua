@@ -234,9 +234,17 @@ function M.read_fleet()
         end
     end
     if not src then return {hosts = {}, switchyard = true, switchyard_auto_connect = false} end
-    local tbl, err = read_lua_table(src, "@fleet.lua")
+    -- hosts.lua also runs outside the desktop in the standalone Lua tests.
+    local sync = side2.ui and side2.ui.load and side2.ui.load("config_sync.lua")
+        or dofile(assert(os.getenv("SIDE2_ROOT")) .. "/lua/ui/config_sync.lua")
+    local tbl, err = sync.load_table(src, "@fleet.lua")
     if not tbl then
         return {hosts = {}, switchyard = true, switchyard_auto_connect = false, error = tostring(err)}
+    end
+    -- A custom bridge executes locally. Only the machine's own hosts.lua may
+    -- supply one, even if a synced entry has the same id.
+    for _, spec in ipairs(type(tbl.hosts) == "table" and tbl.hosts or tbl) do
+        if type(spec) == "table" then spec.cmd = nil end
     end
     if type(tbl.hosts) == "table" then
         return {
@@ -404,7 +412,8 @@ end
 -- Promote a host (e.g. Switchyard-discovered) into shared fleet.lua with auto_connect = true.
 function M.save_to_fleet(spec)
     if type(spec) ~= "table" or type(spec.id) ~= "string" or spec.id == "" then return false end
-    if os.getenv("SIDE2_NO_USER_CONFIG") then return false end
+    -- Keep local bridge commands (and their arguments) out of broadcasts.
+    if spec.cmd or os.getenv("SIDE2_NO_USER_CONFIG") then return false end
     local fleet = M.read_fleet()
     local next_hosts = {}
     local replaced = false

@@ -5,6 +5,37 @@
 
 local M = {}
 
+-- Keep executable values and cyclic tables out of downstream consumers.
+local function is_data(value, seen, depth)
+    local kind = type(value)
+    if kind ~= "table" then
+        return kind == "string" or kind == "number" or kind == "boolean"
+    end
+    if depth > 64 then return false end
+    if seen[value] ~= nil then return seen[value] end
+    seen[value] = false
+    for k, v in pairs(value) do
+        if not is_data(k, seen, depth + 1) or not is_data(v, seen, depth + 1) then return false end
+    end
+    seen[value] = true
+    return true
+end
+
+-- Synced files may come from any connected peer. LuaJIT's text-only mode
+-- rejects binary chunks before decoding. Each config gets fresh, empty globals.
+function M.load_table(src, name)
+    if type(src) ~= "string" then return nil, "missing config" end
+    local chunk, err = load(src, name, "t", {})
+    if not chunk then return nil, err end
+    if jit then jit.off(chunk, true) end -- keep the UI instruction hook effective
+    local ok, data = pcall(chunk)
+    if not ok then return nil, tostring(data) end
+    if type(data) ~= "table" or not is_data(data, {}, 0) then
+        return nil, name .. " must return a data table"
+    end
+    return data
+end
+
 local function now_ms()
     if side2.system and side2.system.now_ms then
         local ok, v = pcall(side2.system.now_ms)
@@ -88,10 +119,21 @@ local function is_newer_winner(a, b)
     return tostring(a.sha256 or "") > tostring(b.sha256 or "")
 end
 
+-- Ack also covers no-op writes (e.g. older peers refusing timestamp ties).
+-- Read the actual target back before reporting success or applying locally.
+local function put_verified(hid, rp, ts, content, expected_hash)
+    local H = side2.hosts
+    local ok, result = pcall(H.config_put, hid, rp, ts, content)
+    if not ok or not result then return false end
+    local read, file = pcall(H.config_get, hid, rp)
+    return read and type(file) == "table" and file.content == content
+        and (not expected_hash or file.sha256 == expected_hash)
+end
+
 -- Compare manifests across `local` + all connected hosts and propagate the newest
 -- version of each allowed config file (loop-proof: identical sha256 is a no-op).
 function M.sync_all(s)
-    local stats = {pulled = 0, pushed = 0, applied = {}}
+    local stats = {pulled = 0, pushed = 0, skipped = 0, applied = {}}
     if not M.is_enabled() then return stats end
     local hosts = M.connected_hosts()
     if #hosts < 2 then return stats end
@@ -138,17 +180,20 @@ function M.sync_all(s)
             end
             if #targets > 0 then
                 local ok_get, data = pcall(H.config_get, win_hid, rp)
-                if ok_get and type(data) == "table" and type(data.content) == "string" then
-                    local ts = tonumber(data.mtime_ms) or tonumber(win_meta.mtime_ms) or now_ms()
+                if not ok_get or type(data) ~= "table" or type(data.content) ~= "string"
+                    or not win_meta.sha256 or data.sha256 ~= win_meta.sha256
+                    or data.mtime_ms ~= win_meta.mtime_ms then
+                    -- The winner changed between listing and reading. Re-elect next pass.
+                    stats.skipped = stats.skipped + #targets
+                else
                     for _, hid in ipairs(targets) do
-                        local ok_put, res = pcall(H.config_put, hid, rp, ts, data.content)
-                        if ok_put and res ~= false then
-                            if hid == "local" then
-                                stats.pulled = stats.pulled + 1
-                                stats.applied[#stats.applied + 1] = rp
-                            else
-                                stats.pushed = stats.pushed + 1
-                            end
+                        if not put_verified(hid, rp, data.mtime_ms, data.content, win_meta.sha256) then
+                            stats.skipped = stats.skipped + 1
+                        elseif hid == "local" then
+                            stats.pulled = stats.pulled + 1
+                            stats.applied[#stats.applied + 1] = rp
+                        else
+                            stats.pushed = stats.pushed + 1
                         end
                     end
                 end
@@ -167,12 +212,10 @@ function M.broadcast_file(relpath, content, mtime_ms)
     if M._applying or not M.is_allowed(relpath) or type(content) ~= "string" then return 0 end
     if not M.is_enabled() then return 0 end
     local ts = tonumber(mtime_ms) or now_ms()
-    local H = side2.hosts
     local sent = 0
     for _, hid in ipairs(M.connected_hosts()) do
-        if hid ~= "local" then
-            local ok, res = pcall(H.config_put, hid, relpath, ts, content)
-            if ok and res ~= false then sent = sent + 1 end
+        if hid ~= "local" and put_verified(hid, relpath, ts, content) then
+            sent = sent + 1
         end
     end
     return sent

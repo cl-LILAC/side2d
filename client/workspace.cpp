@@ -3,6 +3,7 @@
 #include <cmath>
 #include <csignal>
 #include <iterator>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 namespace side2::ui {
@@ -12,35 +13,48 @@ namespace {
 constexpr uint64_t scroll_request_bit = uint64_t{1} << 63;
 constexpr uint32_t scroll_chunk = 512, scroll_limit = 4096,
                    prefetch_margin = 64;
+using Clock = std::chrono::steady_clock;
+constexpr auto rpc_timeout = std::chrono::seconds(6);
+
+// A full Unix listener backlog can block connect() before we have a reader.
+Fd connect_workspace(const std::string &path) {
+  auto addr = address(path);
+  Fd fd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  sys_check(fd.fd >= 0, "socket");
+  timeval timeout{rpc_timeout.count(), 0};
+  sys_check(setsockopt(fd.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout) == 0,
+            "set connect timeout");
+  sys_check(connect(fd.fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) == 0,
+            "connect");
+  if (!peer_is(fd.fd, geteuid()))
+    throw Problem(ErrorCode::Invalid, "unexpected daemon uid");
+  return fd;
+}
 } // namespace
-void Workspace::init_connection() {
+void Workspace::init_connection(std::stop_token stop) {
   try {
-    timeval hs{6, 0};
-    setsockopt(socket.fd, SOL_SOCKET, SO_RCVTIMEO, &hs, sizeof hs);
-    setsockopt(socket.fd, SOL_SOCKET, SO_SNDTIMEO, &hs, sizeof hs);
+    // A stalled bridge can block before Welcome or partway through hydration.
+    // Use the same cancellable request path for both. Idle readers have no
+    // receive timeout, so quiet but healthy connections stay open.
+    std::stop_callback cancel(stop, [this] { interrupt(); });
+    reader = std::thread(&Workspace::read_loop, this);
     auto hello = [&](uint16_t revision) {
-      send_packet(socket.fd, {{++serial}, Hello{revision, "side2"}});
-      return receive_packet(socket.fd);
+      return std::get<Welcome>(request_sync(Hello{revision, "side2"}));
     };
-    auto p = hello(config_server_revision);
-    if (auto *err = std::get_if<ErrorResponse>(&p.message);
-        p.request_id.value == serial && err && err->code == ErrorCode::Version)
-      p = hello(protocol_version);
-    if (p.request_id.value != serial ||
-        !std::holds_alternative<Welcome>(p.message))
-      throw std::runtime_error("daemon rejected handshake");
-    timeval none{0, 0};
-    setsockopt(socket.fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
-    setsockopt(socket.fd, SOL_SOCKET, SO_SNDTIMEO, &none, sizeof none);
-    welcome = std::get<Welcome>(std::move(p.message));
+    try {
+      welcome = hello(config_server_revision);
+    } catch (const Problem &e) {
+      if (e.code != ErrorCode::Version)
+        throw;
+      welcome = hello(protocol_version);
+    }
     layout = welcome.layout;
     for (const auto &t : welcome.terminals)
       statuses[t.session_id] = {t.session_id, false, false, t.alive,
                                 t.exit_status};
-    reader = std::thread(&Workspace::read_loop, this);
     try {
       space_state = std::get<WorkspaceState>(request(WorkspaceGet{}));
-    } catch (const std::exception &e) {
+    } catch (const Problem &e) {
       throw std::runtime_error(
           std::string("daemon does not support Spaces/Tabs (older side2d still "
                       "running? restart side2d): ") +
@@ -50,53 +64,55 @@ void Workspace::init_connection() {
       auto agents = std::get<AgentStatusListing>(request(AgentStatusList{}));
       for (auto &a : agents.items)
         agent_statuses[a.session_id] = std::move(a);
-    } catch (...) {
+    } catch (const Problem &) {
+      // Older daemons may not support agent status.
     }
   } catch (...) {
-    if (reader.joinable()) {
-      shutdown(socket.fd, SHUT_RDWR);
-      {
-        std::lock_guard lock(mutex);
-        failure = "closed";
-      }
-      changed.notify_all();
-      reader.join();
-    }
-    socket = Fd{};
-    if (bridge_pid > 0) {
-      kill(bridge_pid, SIGTERM);
-      while (waitpid(bridge_pid, nullptr, 0) < 0 && errno == EINTR) {
-      }
-      bridge_pid = -1;
-    }
+    close_transport();
     throw;
   }
 }
 Workspace::Workspace(const std::string &path, std::function<void()> wake)
-    : socket(connect_local(path)), wake_ui(std::move(wake)) {
+    : socket(connect_workspace(path)), wake_ui(std::move(wake)) {
   init_connection();
 }
 Workspace::Workspace(Fd connected_fd, std::function<void()> wake,
-                     pid_t child_pid)
+                     pid_t child_pid, std::stop_token stop)
     : socket(std::move(connected_fd)), bridge_pid(child_pid),
       wake_ui(std::move(wake)) {
-  init_connection();
+  init_connection(stop);
 }
-Workspace::~Workspace() {
-  shutdown(socket.fd, SHUT_RDWR);
+Workspace::~Workspace() { close_transport(); }
+
+void Workspace::fail_transport(std::string reason) {
   {
     std::lock_guard lock(mutex);
-    failure = "closed";
+    if (failure.empty())
+      failure = std::move(reason);
   }
+  shutdown(socket.fd, SHUT_RDWR);
   changed.notify_all();
+}
+
+void Workspace::interrupt() { fail_transport("workspace interrupted"); }
+
+void Workspace::close_transport() {
+  interrupt();
   if (reader.joinable())
     reader.join();
   socket = Fd{};
   if (bridge_pid > 0) {
     kill(bridge_pid, SIGTERM);
-    while (waitpid(bridge_pid, nullptr, 0) < 0 && errno == EINTR) {
+    // A custom bridge may ignore TERM. Bound its grace period even on exit.
+    auto deadline = Clock::now() + std::chrono::milliseconds(100);
+    while (Clock::now() < deadline) {
+      auto rc = waitpid(bridge_pid, nullptr, WNOHANG);
+      if (rc == bridge_pid || (rc < 0 && errno == ECHILD))
+        return;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    bridge_pid = -1;
+    kill(bridge_pid, SIGKILL);
+    while (waitpid(bridge_pid, nullptr, 0) < 0 && errno == EINTR) {}
   }
 }
 bool Workspace::healthy() const {
@@ -123,16 +139,19 @@ void Workspace::read_loop() {
       packets.push_back(std::move(p));
       lock.unlock();
       changed.notify_all();
-      if (notify)
+      if (notify && wake_ui)
         wake_ui();
     }
   } catch (const std::exception &e) {
     {
       std::lock_guard lock(mutex);
+      if (!failure.empty())
+        return;
       failure = e.what();
     }
     changed.notify_all();
-    wake_ui();
+    if (wake_ui)
+      wake_ui();
   }
 }
 Message Workspace::request(Message m) {
@@ -161,12 +180,49 @@ Message Workspace::request(Message m) {
   }
   return request_sync(std::move(m));
 }
+void Workspace::send_until(const Packet &packet, Deadline deadline) {
+  auto bytes = encode(packet);
+  size_t sent = 0;
+  while (sent < bytes.size()) {
+    auto remaining = deadline - Clock::now();
+    if (remaining <= Clock::duration::zero()) {
+      fail_transport("workspace send timed out");
+      throw std::runtime_error(error_text());
+    }
+    auto n = send(socket.fd, bytes.data() + sent, bytes.size() - sent,
+                  MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n > 0) {
+      sent += size_t(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      pollfd pfd{socket.fd, POLLOUT, 0};
+      auto ms = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+      if (poll(&pfd, 1, int(ms.count())) >= 0 || errno == EINTR)
+        continue;
+    }
+    fail_transport("workspace send failed");
+    throw std::runtime_error(error_text());
+  }
+}
 Message Workspace::request_sync(Message m) {
+  const auto deadline = Clock::now() + rpc_timeout;
   RequestId id{++serial};
-  send_packet(socket.fd, {id, std::move(m)});
+  send_until({id, std::move(m)}, deadline);
   for (;;) {
     std::unique_lock lock(mutex);
-    changed.wait(lock, [&] { return !packets.empty() || !failure.empty(); });
+    // Push traffic must not extend the deadline. Discard the connection on
+    // timeout so a late reply cannot be consumed by a subsequent request.
+    if (Clock::now() >= deadline ||
+        !changed.wait_until(lock, deadline, [&] {
+          return !packets.empty() || !failure.empty();
+        })) {
+      lock.unlock();
+      fail_transport("workspace request timed out");
+      throw std::runtime_error(error_text());
+    }
     if (packets.empty())
       throw std::runtime_error(failure);
     auto p = std::move(packets.front());
@@ -215,7 +271,7 @@ void Workspace::drain() {
     more = !packets.empty() && !wake_pending;
     wake_pending |= more;
   }
-  if (more)
+  if (more && wake_ui)
     wake_ui();
   // RPC replies can interleave with pushes. Finish the second close here,
   // outside apply(), so there is only one outstanding request on this socket.
@@ -712,8 +768,8 @@ void Workspace::update_scroll(SessionId sid, ScrollCache &c, int direction) {
     start = uint32_t(cached_end);
   }
   RequestId id{scroll_request_bit | ++serial};
-  send_packet(socket.fd,
-              {id, TerminalScrollbackRead{sid, start, scroll_chunk}});
+  send_until({id, TerminalScrollbackRead{sid, start, scroll_chunk}},
+             Clock::now() + rpc_timeout);
   ++scroll_rpc_count;
   c.pending = id;
   c.fetch_start = start;

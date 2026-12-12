@@ -1,11 +1,13 @@
 #pragma once
 #include "shared/io.hpp"
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <set>
+#include <stop_token>
 #include <thread>
 namespace side2::ui {
 class Workspace {
@@ -47,7 +49,11 @@ class Workspace {
   void reset_scroll(SessionId);
   void forget_terminal(SessionId);
   void remove_exited_terminal(SessionId);
-  void init_connection();
+  using Deadline = std::chrono::steady_clock::time_point;
+  void init_connection(std::stop_token stop = {});
+  void send_until(const Packet &, Deadline);
+  void fail_transport(std::string reason);
+  void close_transport();
   void read_loop();
   void apply(Message &);
   void frame(TerminalFrame);
@@ -83,8 +89,11 @@ public:
   bool terminal_exited{};
   explicit Workspace(const std::string &path, std::function<void()> wake);
   explicit Workspace(Fd connected_fd, std::function<void()> wake,
-                     pid_t child_pid = -1);
+                     pid_t child_pid = -1, std::stop_token stop = {});
   ~Workspace();
+  // Thread-safe. Interrupt the transport without releasing its descriptor
+  // while a connector, sender or reader may still be using it.
+  void interrupt();
   bool healthy() const;
   std::string error_text() const;
   Message request(Message);

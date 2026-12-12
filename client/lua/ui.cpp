@@ -16,6 +16,46 @@ namespace {
 void ui_budget_hook(lua_State *l, lua_Debug *) {
   luaL_error(l, "Lua UI instruction budget exceeded");
 }
+// Turning off compilation alone leaves previously compiled loops runnable.
+// Flush only the Lua functions entered by a timer, preserving unrelated draw
+// traces. A callback may call an already-hot helper outside its own prototype.
+void timer_budget_hook(lua_State *l, lua_Debug *ar) {
+  if (ar->event == LUA_HOOKCOUNT) {
+    ui_budget_hook(l, ar);
+  } else if (lua_getinfo(l, "f", ar)) {
+    if (!lua_iscfunction(l, -1))
+      luaJIT_setmode(l, -1, LUAJIT_MODE_FUNC | LUAJIT_MODE_FLUSH);
+    lua_pop(l, 1);
+  }
+}
+
+int call_ui(lua_State *l, int args, int results) {
+  // A timer can trigger a reload. Keep its existing hook and remaining budget
+  // in force across nested UI calls.
+  if (lua_gethook(l) == timer_budget_hook)
+    return lua_pcall(l, args, results, 0);
+  lua_sethook(l, ui_budget_hook, LUA_MASKCOUNT, 3000000);
+  int rc = lua_pcall(l, args, results, 0);
+  lua_sethook(l, nullptr, 0, 0);
+  return rc;
+}
+
+int call_timer(lua_State *l) {
+  // The registry holds the original jit.status even if a UI module shadows jit.
+  lua_getfield(l, LUA_REGISTRYINDEX, "side2.jit_status");
+  bool enabled = lua_pcall(l, 0, 1, 0) == 0 && lua_toboolean(l, -1);
+  lua_pop(l, 1);
+  auto hook = lua_gethook(l);
+  int mask = lua_gethookmask(l), count = lua_gethookcount(l);
+  luaJIT_setmode(l, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_OFF);
+  lua_sethook(l, timer_budget_hook, LUA_MASKCALL | LUA_MASKCOUNT, 3000000);
+  int rc = lua_pcall(l, 0, 0, 0);
+  lua_sethook(l, hook, mask, count);
+  luaJIT_setmode(l, 0, LUAJIT_MODE_ENGINE |
+                           (enabled ? LUAJIT_MODE_ON : LUAJIT_MODE_OFF));
+  return rc;
+}
+
 Ui &ui(lua_State *l) {
   return *static_cast<Ui *>(lua_touserdata(l, lua_upvalueindex(1)));
 }
@@ -2140,6 +2180,10 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
   if (!L)
     throw std::runtime_error("Lua allocation failed");
   luaL_openlibs(L);
+  lua_getglobal(L, "jit");
+  lua_getfield(L, -1, "status");
+  lua_setfield(L, LUA_REGISTRYINDEX, "side2.jit_status");
+  lua_pop(L, 1);
   lua_newtable(L);
   table(L, this, "terminal",
         {{"visible_lines", VisibleLines},
@@ -2329,7 +2373,7 @@ int Ui::tick_timers() {
   for (int ref : ready) {
     lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
     luaL_unref(L, LUA_REGISTRYINDEX, ref);
-    if (lua_pcall(L, 0, 0, 0)) {
+    if (call_timer(L)) {
       error = lua_tostring(L, -1) ? lua_tostring(L, -1) : "Lua timer failed";
       lua_pop(L, 1);
       std::fprintf(stderr, "Lua timer: %s\n", error.c_str());
@@ -2358,9 +2402,7 @@ bool Ui::call(int ref, const char *name, int args, bool *handled) {
   lua_insert(L, base + 1);
   lua_rawgeti(L, LUA_REGISTRYINDEX, state);
   lua_insert(L, base + 2);
-  lua_sethook(L, ui_budget_hook, LUA_MASKCOUNT, 3000000);
-  int rc = lua_pcall(L, args + 1, handled ? 1 : 0, 0);
-  lua_sethook(L, nullptr, 0, 0);
+  int rc = call_ui(L, args + 1, handled ? 1 : 0);
   if (!rc) {
     if (handled) {
       *handled = lua_toboolean(L, -1);
@@ -2380,9 +2422,7 @@ void Ui::reload() {
     std::fprintf(stderr, "Lua: %s\n", error.c_str());
     return;
   }
-  lua_sethook(L, ui_budget_hook, LUA_MASKCOUNT, 3000000);
-  int rc = lua_pcall(L, 0, 1, 0);
-  lua_sethook(L, nullptr, 0, 0);
+  int rc = call_ui(L, 0, 1);
   if (rc) {
     error = lua_tostring(L, -1) ? lua_tostring(L, -1) : "Lua load failed";
     lua_pop(L, 1);

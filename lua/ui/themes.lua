@@ -311,12 +311,11 @@ end
 
 -- Load one user theme file. Returns raw table or nil, err.
 local function load_file(path)
-    local chunk, err = loadfile(path)
-    if not chunk then return nil, err end
-    local ok, t = pcall(chunk)
-    if not ok then return nil, tostring(t) end
-    if type(t) ~= "table" then return nil, "theme file must return a table" end
-    return t
+    local file, err = io.open(path, "rb")
+    if not file then return nil, err end
+    local src = file:read("*a")
+    file:close()
+    return ui.load("config_sync.lua").load_table(src, "@" .. path)
 end
 
 -- Rescan the user theme directory. Returns number of themes loaded.
