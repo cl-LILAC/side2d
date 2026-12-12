@@ -525,9 +525,13 @@ function M.draw(s, d, r, tab, i, root_state)
     s.name, s.key, s.host = name, key_of(tab.nodes[i]), host()
     s.tab, s.leaf, s.root_state = tab, i, root_state
     if name == "inbox" or name == "task_review" then s.inner.open = true end
-    if name == "results" and ui.state("results") then
-        local dock = ui.state("results")
-        s.inner.search_items, s.inner.query = dock.search_items, dock.query
+    if name == "results" then
+        s.inner.open = true
+        if ui.state("results") then
+            local dock = ui.state("results")
+            s.inner.search_items, s.inner.query = dock.search_items, dock.query
+        end
+        s.inner.on_close = function() s.inner.open = false end
     end
     if name == "timeline" then
         local _, line = d.measure_text("M")

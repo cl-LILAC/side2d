@@ -21,6 +21,7 @@ end
 
 local function pulse_enabled(s, id)
     if s.pane_focus_pulse ~= nil then return s.pane_focus_pulse end
+    if side2._settings and side2._settings.pane_focus_pulse then return true end
     return preset(s, id) == "focus_pulse"
 end
 

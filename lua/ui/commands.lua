@@ -401,13 +401,28 @@ local function query_sequences(prefix, focus, allow_space_chord)
                         local nxt = sb.steps[#prefix + 1]
                         if not next_map[nxt] then
                             local is_group = (#sb.steps > #prefix + 1)
-                            local title = is_group and ("+" .. nxt .. " prefix")
-                                or (type(sb.target) == "string" and cmds[sb.target] and cmds[sb.target].title or tostring(sb.target))
-                            next_map[nxt] = {key = nxt, title = title, is_group = is_group, count = 1}
+                            local cmd_title = type(sb.target) == "string" and cmds[sb.target] and cmds[sb.target].title or tostring(sb.target)
+                            local title = is_group and ("+" .. cmd_title) or cmd_title
+                            next_map[nxt] = {
+                                key = nxt,
+                                title = title,
+                                is_group = is_group,
+                                count = 1,
+                                samples = is_group and {cmd_title} or nil,
+                            }
                         else
-                            next_map[nxt].is_group = true
-                            next_map[nxt].count = next_map[nxt].count + 1
-                            next_map[nxt].title = ("+%d commands"):format(next_map[nxt].count)
+                            local entry = next_map[nxt]
+                            entry.is_group = true
+                            entry.count = entry.count + 1
+                            local cmd_title = type(sb.target) == "string" and cmds[sb.target] and cmds[sb.target].title or tostring(sb.target)
+                            entry.samples = entry.samples or {entry.title:gsub("^%+", "")}
+                            if #entry.samples < 2 then
+                                local dup = false
+                                for _, ex in ipairs(entry.samples) do if ex == cmd_title then dup = true; break end end
+                                if not dup then entry.samples[#entry.samples + 1] = cmd_title end
+                            end
+                            local preview = table.concat(entry.samples, ", ")
+                            entry.title = ("+%d (%s%s)"):format(entry.count, preview, entry.count > #entry.samples and ", …" or "")
                         end
                     end
                 end
@@ -472,15 +487,104 @@ function keys.dispatch_space_chord(ev, root_state)
     return false
 end
 
-function keys.pending_info()
+local MOD_ORDER = {"ctrl", "alt", "shift", "super"}
+local MOD_LABELS = {ctrl = "Ctrl", alt = "Alt", shift = "Shift", super = "Super"}
+
+local function parse_step_mods(step)
+    local mods = {}
+    local base = step or ""
+    while true do
+        local m, rest = base:match("^(%a+)%+(.+)$")
+        if m and MOD_LABELS[m] then
+            mods[m] = true
+            base = rest
+        else
+            break
+        end
+    end
+    return mods, base
+end
+
+local function pretty_step(step, strip_mods)
+    local mods, base = parse_step_mods(step)
+    local parts = {}
+    for _, m in ipairs(MOD_ORDER) do
+        if mods[m] and not (strip_mods and strip_mods[m]) then
+            parts[#parts + 1] = MOD_LABELS[m]
+        end
+    end
+    local key_lbl = base
+    if #key_lbl == 1 and key_lbl:match("%l") then
+        key_lbl = (mods.shift or (strip_mods and strip_mods.shift)) and key_lbl:upper() or key_lbl
+    elseif key_lbl == "space" then
+        key_lbl = "Space"
+    elseif key_lbl == "return" then
+        key_lbl = "Ret"
+    elseif key_lbl == "escape" then
+        key_lbl = "Esc"
+    elseif key_lbl == "backspace" then
+        key_lbl = "Bksp"
+    elseif key_lbl == "left" or key_lbl == "right" or key_lbl == "up" or key_lbl == "down" then
+        key_lbl = key_lbl:sub(1, 1):upper() .. key_lbl:sub(2)
+    end
+    parts[#parts + 1] = key_lbl
+    return table.concat(parts, "+")
+end
+
+function keys.held_modifiers()
+    if keys._test_modifiers then return keys._test_modifiers end
+    if side2.system and type(side2.system.modifiers) == "function" then
+        local ok, m = pcall(side2.system.modifiers)
+        if ok and type(m) == "table" then return m end
+    end
+    return {ctrl = false, shift = false, alt = false, super = false}
+end
+
+function keys.pending_info(mods_override)
     if #pending_steps == 0 then return nil end
     local focus = pending_when or (side2.state and side2.state.focus() or "editor")
     local _, _, next_map = query_sequences(pending_steps, focus, pending_space_chord)
-    local items = {}
-    for _, v in pairs(next_map) do items[#items + 1] = v end
-    table.sort(items, function(a, b) return a.key < b.key end)
+    local held = mods_override or keys.held_modifiers() or {}
+    local active_mods, held_parts = {}, {}
+    for _, m in ipairs(MOD_ORDER) do
+        if held[m] then
+            active_mods[m] = true
+            held_parts[#held_parts + 1] = MOD_LABELS[m]
+        end
+    end
+    local filtered = #held_parts > 0
+    local all_items, items = {}, {}
+    for _, v in pairs(next_map) do
+        all_items[#all_items + 1] = v
+        local smods = parse_step_mods(v.key)
+        local matches = true
+        if filtered then
+            for m in pairs(active_mods) do
+                if not smods[m] then matches = false; break end
+            end
+        end
+        if matches then
+            items[#items + 1] = {
+                key = v.key,
+                display_key = pretty_step(v.key, filtered and active_mods or nil),
+                title = v.title,
+                is_group = v.is_group,
+                count = v.count,
+            }
+        end
+    end
+    table.sort(items, function(a, b)
+        if a.is_group ~= b.is_group then return a.is_group end
+        return a.key < b.key
+    end)
+    local pretty_prefix = {}
+    for i, st in ipairs(pending_steps) do pretty_prefix[i] = pretty_step(st) end
     return {
         prefix = table.concat(pending_steps, " "),
+        display_prefix = table.concat(pretty_prefix, " "),
+        held_prefix = filtered and (table.concat(held_parts, "+") .. "+") or "",
+        filtered = filtered,
+        total_count = #all_items,
         items = items,
     }
 end

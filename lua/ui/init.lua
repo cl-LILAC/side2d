@@ -205,9 +205,8 @@ local function register_shell_commands(s)
     C.register("view.sidebar_toggle", {
         title = "Toggle Spaces Sidebar",
         category = "View",
-        shortcut = "Ctrl+B",
-        when = "editor",
-        chords = {"Alt+Space b s"},
+        shortcut = "Ctrl+Shift+B",
+        chords = {{"Ctrl+B", when = "editor"}, "Space b s", "Space f Shift+B", "Alt+Space b s"},
         run = function() s.sidebar_open = not s.sidebar_open end,
     })
     C.register("view.explorer_toggle", {
@@ -686,10 +685,13 @@ return {
         s.buf = api.buffer(select_id(api.buffers(), tonumber(buf)))
         api.focus(focus == "terminal" and "terminal" or "editor")
         s.sidebar_open = true
+        s.sidebar_w = (side2._settings and tonumber(side2._settings.sidebar_width)) or 220
+        s.drag_sidebar = false
         s.explorer_open = false
         s.zoomed = false
         s.drag_split = nil
         s._persist = function() persist_windows(s) end
+        side2._root_state = s
 
         local primary = side2.window.list()[1]
         local has_saved_windows = not os.getenv("SIDE2_NO_USER_CONFIG")
@@ -771,6 +773,21 @@ return {
             local mod = ui.load("panes/sidebar.lua")
             if mod.on_event(sb, ev) then return true end
         end
+        if s.drag_sidebar then
+            if ev.kind == "move" then
+                local max_w = math.min(420, math.max(220, math.floor((s._win_w or 1200) * 0.45)))
+                s.sidebar_w = math.max(150, math.min(max_w, math.floor(ev.x + 0.5)))
+                return true
+            elseif ev.kind == "up" then
+                s.drag_sidebar = false
+                ui.release_capture()
+                pcall(function()
+                    local smod = ui.load("panes/settings.lua")
+                    if smod and smod.set_behavior then smod.set_behavior("sidebar_width", s.sidebar_w) end
+                end)
+                return true
+            end
+        end
         if s.drag_split then
             local ds = s.drag_split
             if ev.kind == "move" then
@@ -806,6 +823,8 @@ return {
     end,
 
     draw = function(s, w, h, win_id)
+        side2._root_state = s
+        s._win_w = w
         local th = T.theme
         if s.crt then d.push_shader("shaders/effects/crt.frag") end
         if CS and CS.poll then pcall(CS.poll, s) end
@@ -832,7 +851,9 @@ return {
         local lh = info.ui_line or info.line
         local footer_h = math.ceil(lh) + 12
         local tabbar_h = math.ceil(lh) + 18
-        local sidebar_w = s.sidebar_open and math.max(190, math.min(240, math.floor(w * 0.22))) or 0
+        local max_sb_w = math.min(420, math.max(220, math.floor(w * 0.45)))
+        local pref_sb_w = tonumber(s.sidebar_w) or (side2._settings and tonumber(side2._settings.sidebar_width)) or math.max(190, math.min(240, math.floor(w * 0.22)))
+        local sidebar_w = s.sidebar_open and math.max(150, math.min(max_sb_w, math.floor(pref_sb_w))) or 0
         local explorer_w = s.explorer_open and math.max(180, math.min(230, math.floor(w * 0.20))) or 0
 
         d.rect(0, 0, w, h, th.terminal_bg)
@@ -844,6 +865,21 @@ return {
         if s.sidebar_open and sidebar_w > 0 then
             local sb = ui.mount("sidebar", {x = 0, y = 0, w = sidebar_w, h = body_h})
             if sb then sb.explorer_open = s.explorer_open end
+            local sb_div = ui.hit("sidebar_resize_div", sidebar_w - 3, 0, 6, body_h)
+            if sb_div.hovered or s.drag_sidebar then
+                if ui.set_cursor then ui.set_cursor("ew-resize") end
+                d.rect(sidebar_w - 1, 0, 2, body_h, th.accent)
+            end
+            if sb_div.double_clicked then
+                s.sidebar_w = 220
+                pcall(function()
+                    local smod = ui.load("panes/settings.lua")
+                    if smod and smod.set_behavior then smod.set_behavior("sidebar_width", 220) end
+                end)
+            elseif sb_div.pressed and not s.drag_sidebar then
+                s.drag_sidebar = true
+                ui.capture("sidebar_resize_div")
+            end
         end
         if s.explorer_open and explorer_w > 0 then
             local ex = ui.mount("explorer", {x = sidebar_w, y = 0, w = explorer_w, h = body_h})
@@ -890,9 +926,11 @@ return {
         end
 
         -- Top Tab Bar
+        local prev_tb = ui.state("tabbar")
+        if prev_tb then prev_tb.sidebar_open = s.sidebar_open end
         local tb = ui.mount("tabbar", {x = main_x, y = 0, w = main_w, h = tabbar_h})
         if Z and Z.sync then Z.sync(s, active_tab) end
-        if tb then tb.zoomed = s.zoomed end
+        if tb then tb.zoomed = s.zoomed; tb.sidebar_open = s.sidebar_open end
 
         -- Active Space / Tab SplitTree Body (+ optional docked Project Results panel)
         local results_h = s.results_open and math.max(140, math.min(260, math.floor(body_h * 0.30))) or 0
@@ -969,13 +1007,16 @@ return {
 
         -- Mount docked Project Results panel when open
         if s.results_open and results_h > 0 then
+            local close_results = function() s.results_open = false end
+            local prev_rs = ui.state("results")
+            if prev_rs then prev_rs.on_close = close_results end
             local rs = ui.mount("results", {
                 x = main_x,
                 y = tabbar_h + content_r.h,
                 w = main_w,
                 h = results_h,
             })
-            if rs then rs.on_close = function() s.results_open = false end end
+            if rs then rs.on_close = close_results end
         end
 
         -- Mount LSP popup over first visible editor pane

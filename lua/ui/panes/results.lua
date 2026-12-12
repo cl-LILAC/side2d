@@ -78,10 +78,14 @@ return {
         if s.list_rect and T.scroll_wheel(s, s.list_rect, s.content_h, ev) then
             return true
         end
+        if (ev.kind == "down" or ev.kind == "up") and s.rect and T.inside(s.rect, ev.x, ev.y) then
+            return true
+        end
         return false
     end,
 
     draw = function(s, d, r)
+        s.rect = r
         local th = T.theme
         local _, lh = d.measure_text("M")
         d.rect(r.x, r.y, r.w, r.h, 0x11171dff)
@@ -128,8 +132,14 @@ return {
             local items = collect_items(s)
             if #items > 0 then s.index = (s.index % #items) + 1; jump_item(items[s.index]) end
         end
-        if T.button("res_close", {x = r.x + r.w - 32, y = r.y + 3, w = 24, h = hdr_h - 6}, "✕", {fg = th.muted}).clicked then
-            if s.on_close then s.on_close() end
+        if T.button("res_close", {x = r.x + r.w - 30, y = r.y + 2, w = 26, h = hdr_h - 4}, "✕", {
+            fg = th.muted, hover_bg = th.hover_bg,
+        }).clicked then
+            if s.on_close then
+                s.on_close()
+            elseif side2.commands and side2.commands.run then
+                side2.commands.run("view.results_toggle")
+            end
             return
         end
 
