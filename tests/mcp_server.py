@@ -33,6 +33,15 @@ def run(daemon):
         script.write_text("return {")
         n.call("DaemonReload",expect="ErrorResponse")
         assert m.tool("echo",value="still live")["structuredContent"]["echo"]=="still live"
+        # Finding #14: LuaJIT must not bypass the 2M instruction budget on tight loops.
+        script.write_text(old+'\nside2.mcp.register_tool({name="spin"},function() local s=0 for i=1,20000000 do s=s+i end return {s=s} end)\n')
+        n.call("DaemonReload")
+        spun=m.tool("spin")
+        assert spun["isError"] and "budget" in spun["structuredContent"]["message"].lower(),spun
+        script.write_text(old+'\nlocal s=0 for i=1,20000000 do s=s+i end\n')
+        n.call("DaemonReload",expect="ErrorResponse")
+        script.write_text(old+'\nside2.mcp.register_tool({name="echo"},function(a) return {echo=a.value} end)\n')
+        n.call("DaemonReload")
         seq=m.ask()
         stamp=n.prompt()
         assert n.answer(stamp,"stale",1,stamp[3]+1)[0]=="already_resolved"

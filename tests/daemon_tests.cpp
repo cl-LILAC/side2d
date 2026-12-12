@@ -263,6 +263,15 @@ void config_sync(Fixture &f) {
   peer.call<ConfigManifest>(
       ConfigManifestGet{}); // ordered barrier after all three puts
   check(peer.pushes.empty() && writer.pushes.empty(), "no-op never broadcasts");
+  // Equal-timestamp tie-break: higher SHA-256 ("def" = cb83... > "abc" = ba78...) wins.
+  put(key, time, "def");
+  auto tie_win = get(key);
+  check(tie_win.content == "def" && tie_win.mtime_ms == time,
+        "equal-timestamp higher hash wins tie-break");
+  auto tie_push = peer.push<ConfigChanged>([&](const ConfigChanged &e) {
+    return e.relpath == key && e.mtime_ms == time;
+  });
+  check(tie_push.relpath == key, "tie-break replacement broadcasts");
   const std::string binary("abc\0\xff", 5);
   put(key, time + 1, binary);
   char old[3]{};
@@ -532,6 +541,36 @@ void lsp(Fixture &f) {
   check(c.call<LspCompletions>(LspComplete{id, 1, 1}).items.at(0).insert_text ==
             "Result",
         "completion");
+
+  // Finding #15: killing the language server must recover with bounded backoff
+  // and re-sync open documents + serve new files without restarting side2d.
+  std::vector<pid_t> lsp_pids;
+  {
+    std::ifstream kids("/proc/" + std::to_string(f.pid) + "/task/" +
+                       std::to_string(f.pid) + "/children");
+    for (pid_t kid; kids >> kid;)
+      lsp_pids.push_back(kid);
+  }
+  check(!lsp_pids.empty(), "found spawned LSP child");
+  for (pid_t kid : lsp_pids)
+    kill(kid, SIGKILL);
+  auto cleared = c.push<BufferDiagnostics>(
+      [&](auto &d) { return d.buffer_id == id && d.items.empty(); });
+  check(cleared.items.empty(), "LSP crash cleared diagnostics");
+  auto path2 = f.root + "/second.cpp";
+  std::ofstream(path2) << "int recovered = 1;\n";
+  auto b2 = c.call<BufferSnapshot>(BufferOpen{path2});
+  // Wait past the initial 200ms restart backoff and verify both documents
+  // receive diagnostics and hover responses from the restarted LSP.
+  auto diag2 = c.push<BufferDiagnostics>(
+      [&](auto &d) { return d.buffer_id == b2.buffer_id && !d.items.empty(); });
+  check(diag2.items.front().message == "mock diagnostic",
+        "restarted LSP published diagnostics for second buffer");
+  check(c.call<LspHoverResult>(LspHover{b2.buffer_id, 1, 1}).markdown ==
+            "mock hover",
+        "restarted LSP hover on second buffer");
+  check(c.call<LspHoverResult>(LspHover{id, 1, 2}).markdown == "mock hover",
+        "restarted LSP hover on original buffer");
 }
 void proposals_and_disk(Fixture &f) {
   Client c(f.socket);
@@ -1685,8 +1724,39 @@ void holder_auto_reconnect(Fixture &f) {
   c.call<Ack>(TerminalInputBytes{sid, "echo RECONN_ALIVE\n"});
   see(c, "RECONN_ALIVE");
 
+  // Finding #8: oversized resize on held terminal must be rejected without
+  // optimistically corrupting summary dimensions.
+  auto bad_resize = c.request(TerminalResize{sid, 400, 100, 8, 16});
+  check(std::holds_alternative<ErrorResponse>(bad_resize),
+        "held terminal rejects oversized resize");
+  {
+    auto terms = c.call<TerminalListing>(TerminalList{}).terminals;
+    check(terms.size() == 1 && terms[0].cols == 80 && terms[0].rows == 14,
+          "rejected resize kept actual dimensions");
+  }
+
+  // Finding #9 (daemon half): pausing one holder during scrollback read must
+  // not stall unrelated clients on the daemon event loop.
+  check(kill(holder_pid, SIGSTOP) == 0, "pause holder process");
+  send_packet(c.fd.fd, {{++c.seq}, TerminalScrollbackRead{sid, 0, 32}});
+  uint64_t scroll_seq = c.seq;
+  std::this_thread::sleep_for(30ms);
+  Client other(f.socket);
+  auto t0 = std::chrono::steady_clock::now();
+  (void)other.call<BufferListing>(BufferList{});
+  auto elapsed = std::chrono::steady_clock::now() - t0;
+  check(kill(holder_pid, SIGCONT) == 0, "resume holder process");
+  check(elapsed < 100ms, "paused holder did not stall unrelated client");
+  Packet scroll_resp;
+  do {
+    scroll_resp = receive_packet(c.fd.fd);
+  } while (scroll_resp.request_id.value != scroll_seq);
+  check(std::holds_alternative<ScrollbackRows>(scroll_resp.message),
+        "paused holder scrollback completed after resume");
+
   // 2. Kill the holder process itself; side2d must transition the session to
-  // exited instead of reporting it alive with failing holder RPCs.
+  // exited instead of reporting it alive with failing holder RPCs, and reject
+  // input on the exited terminal.
   check(kill(holder_pid, SIGKILL) == 0, "kill holder process");
   c.push<TerminalExited>([&](const TerminalExited &e) {
     return e.session_id == sid;
@@ -1694,7 +1764,12 @@ void holder_auto_reconnect(Fixture &f) {
   auto terms = c.call<TerminalListing>(TerminalList{}).terminals;
   check(terms.size() == 1 && terms[0].session_id == sid && !terms[0].alive,
         "dead holder marked exited");
+  auto dead_input = c.request(TerminalInputBytes{sid, "nope\n"});
+  check(std::holds_alternative<ErrorResponse>(dead_input),
+        "input rejected on exited held terminal");
   c.call<Ack>(TerminalClose{sid, 0});
+  check(c.call<TerminalListing>(TerminalList{}).terminals.empty(),
+        "dead holder removed after TerminalClose");
 }
 int pty_fixture(const char *expected_cwd) {
   if (fs::current_path() != expected_cwd || !getenv("SIDE2_SESSION_ID") ||

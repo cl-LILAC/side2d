@@ -1,7 +1,10 @@
 #include "daemon/lua_daemon.hpp"
-#include <iostream>
 #include <cmath>
+#include <iostream>
 #include <lua.hpp>
+extern "C" {
+#include <luajit.h>
+}
 #include <map>
 namespace side2 {
 namespace {
@@ -100,6 +103,12 @@ struct DaemonLua::Vm {
     if (!l)
       throw std::bad_alloc();
     luaL_openlibs(l);
+    // Disable LuaJIT compilation in the daemon VM so LUA_MASKCOUNT instruction
+    // budgets fire reliably even on tight numeric loops, and hide `jit` so
+    // daemon scripts cannot re-enable compilation.
+    luaJIT_setmode(l, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_OFF);
+    lua_pushnil(l);
+    lua_setglobal(l, "jit");
     lua_newtable(l);
     lua_newtable(l);
     bind("register_tool");

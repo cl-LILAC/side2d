@@ -452,12 +452,23 @@ HeldTerminal::HeldTerminal(std::unique_ptr<Terminal> local)
   fd = Fd(local_->master.fd);
 }
 
+namespace {
+constexpr size_t kHolderOutLimit = 16 * 1024 * 1024;
+void validate_dimensions(uint16_t cols, uint16_t rows) {
+  if (!cols || !rows || cols > 512 || rows > 512 ||
+      uint32_t(cols) * rows > 32768)
+    throw Problem(ErrorCode::Limit, "invalid terminal dimensions");
+}
+} // namespace
+
 void HeldTerminal::init_connected_holder(Fd conn) {
   fd = std::move(conn);
   incoming_.clear();
   outgoing_.clear();
   out_offset_ = 0;
+  out_bytes_ = 0;
   pushes_.clear();
+  deferred_replies_.clear();
 
   // Initial sync handshake (still blocking or poll-assisted)
   auto listing = std::get<TerminalListing>(sync_rpc(TerminalList{}));
@@ -493,7 +504,9 @@ bool HeldTerminal::reconnect(bool *gone) {
   incoming_.clear();
   outgoing_.clear();
   out_offset_ = 0;
+  out_bytes_ = 0;
   pushes_.clear();
+  deferred_replies_.clear();
 
   auto addr = address(sock_path_);
   Fd s(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
@@ -517,7 +530,9 @@ bool HeldTerminal::reconnect(bool *gone) {
     incoming_.clear();
     outgoing_.clear();
     out_offset_ = 0;
+    out_bytes_ = 0;
     pushes_.clear();
+    deferred_replies_.clear();
     return false;
   }
 }
@@ -619,10 +634,14 @@ HeldTerminal::reconnect_held(SessionId id, const std::string &sock_path) {
 }
 
 Message HeldTerminal::sync_rpc(const Message &req) {
+  if (fd.fd < 0)
+    throw Problem(ErrorCode::Io, "holder disconnected");
   // Flush any pending async outgoing writes first so ordering is preserved!
   while (!outgoing_.empty()) {
     auto &b = outgoing_.front();
-    write_all_blocking(fd.fd, {b.data() + out_offset_, b.size() - out_offset_});
+    size_t rem = b.size() - out_offset_;
+    write_all_blocking(fd.fd, {b.data() + out_offset_, rem});
+    out_bytes_ = out_bytes_ >= rem ? out_bytes_ - rem : 0;
     out_offset_ = 0;
     outgoing_.pop_front();
   }
@@ -675,14 +694,99 @@ Message HeldTerminal::sync_rpc(const Message &req) {
         throw Problem(err->code, err->message);
       return std::move(pkt.message);
     }
+    deferred_replies_.push_back(std::move(pkt));
   }
 }
 
-void HeldTerminal::enqueue_async(const Message &m) {
+void HeldTerminal::enqueue_frame(Bytes encoded) {
   if (fd.fd < 0)
+    throw Problem(ErrorCode::Io, "holder disconnected");
+  if (encoded.size() > kHolderOutLimit - out_bytes_)
+    throw Problem(ErrorCode::Limit, "holder output queue full");
+  out_bytes_ += encoded.size();
+  outgoing_.push_back(std::move(encoded));
+  if (!pump_write())
+    throw Problem(ErrorCode::Io, "holder write failed");
+}
+
+void HeldTerminal::enqueue_async(const Message &m) {
+  enqueue_frame(encode({{}, m}));
+}
+
+void HeldTerminal::start_rpc(Message req, uint64_t due_ms, RpcReply reply) {
+  if (fd.fd < 0)
+    throw Problem(ErrorCode::Io, "holder disconnected");
+  if (pending_rpcs_.size() >= 128)
+    throw Problem(ErrorCode::Limit, "too many pending holder requests");
+  RequestId rid{next_req_++};
+  auto encoded = encode({rid, req});
+  pending_rpcs_.emplace(
+      rid.value, PendingRpc{due_ms, std::move(reply), true, std::move(req)});
+  try {
+    enqueue_frame(std::move(encoded));
+  } catch (...) {
+    pending_rpcs_.erase(rid.value);
+    throw;
+  }
+}
+
+void HeldTerminal::fail_pending_rpcs(ErrorCode code, const std::string &msg) {
+  auto doomed = std::exchange(pending_rpcs_, {});
+  for (auto &[_, p] : doomed)
+    if (p.reply)
+      p.reply(ErrorResponse{code, msg});
+}
+
+void HeldTerminal::expire_rpcs(uint64_t now_ms) {
+  std::vector<RpcReply> timed_out;
+  for (auto it = pending_rpcs_.begin(); it != pending_rpcs_.end();) {
+    if (it->second.due_ms <= now_ms) {
+      timed_out.push_back(std::move(it->second.reply));
+      it = pending_rpcs_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto &reply : timed_out)
+    if (reply)
+      reply(ErrorResponse{ErrorCode::Io, "holder rpc timeout"});
+}
+
+void HeldTerminal::replay_pending_rpcs(uint64_t now_ms) {
+  if (pending_rpcs_.empty())
     return;
-  outgoing_.push_back(encode({{}, m}));
-  (void)pump_write();
+  auto old = std::exchange(pending_rpcs_, {});
+  for (auto &[_, p] : old) {
+    if (p.due_ms <= now_ms) {
+      if (p.reply)
+        p.reply(ErrorResponse{ErrorCode::Io, "holder rpc timeout"});
+      continue;
+    }
+    if (!p.retry_on_io || fd.fd < 0) {
+      if (p.reply)
+        p.reply(ErrorResponse{ErrorCode::Io, "holder disconnected"});
+      continue;
+    }
+    RequestId rid{next_req_++};
+    auto encoded = encode({rid, p.req});
+    p.retry_on_io = false;
+    auto [it, inserted] = pending_rpcs_.emplace(rid.value, std::move(p));
+    try {
+      enqueue_frame(std::move(encoded));
+    } catch (const Problem &e) {
+      auto reply = std::move(it->second.reply);
+      pending_rpcs_.erase(it);
+      if (reply)
+        reply(ErrorResponse{e.code, e.what()});
+    }
+  }
+}
+
+uint64_t HeldTerminal::next_rpc_deadline_ms() const {
+  uint64_t soonest = UINT64_MAX;
+  for (const auto &[_, p] : pending_rpcs_)
+    soonest = std::min(soonest, p.due_ms);
+  return soonest;
 }
 
 void HeldTerminal::ingest_push(Message m, std::vector<TerminalSignal> &sigs,
@@ -766,8 +870,9 @@ bool HeldTerminal::resize(const TerminalResize &req) {
     summary = local_->summary;
     return changed;
   }
-  summary.cols = req.cols;
-  summary.rows = req.rows;
+  validate_dimensions(req.cols, req.rows);
+  if (!summary.alive)
+    throw Problem(ErrorCode::Invalid, "terminal closed");
   enqueue_async(req);
   return false;
 }
@@ -778,6 +883,10 @@ void HeldTerminal::queue(std::string_view bytes) {
     local_->flush();
     return;
   }
+  if (!summary.alive)
+    throw Problem(ErrorCode::Invalid, "terminal closed");
+  if (bytes.size() > 1024 * 1024)
+    throw Problem(ErrorCode::Limit, "terminal input queue full");
   enqueue_async(TerminalInputBytes{summary.session_id, std::string(bytes)});
 }
 
@@ -787,6 +896,12 @@ void HeldTerminal::paste(std::string utf8) {
     local_->flush();
     return;
   }
+  if (!summary.alive)
+    throw Problem(ErrorCode::Invalid, "terminal closed");
+  if (utf8.empty())
+    return;
+  if (utf8.size() > 1024 * 1024 || !valid_utf8(utf8))
+    throw Problem(ErrorCode::Invalid, "invalid paste text");
   enqueue_async(TerminalPaste{summary.session_id, std::move(utf8)});
 }
 
@@ -796,6 +911,11 @@ void HeldTerminal::key(const TerminalKeyEvent &ev) {
     local_->flush();
     return;
   }
+  if (!summary.alive)
+    throw Problem(ErrorCode::Invalid, "terminal closed");
+  if (ev.key > GHOSTTY_KEY_PASTE || ev.action > 2 || !valid_utf8(ev.utf8) ||
+      ev.utf8.size() > 4096)
+    throw Problem(ErrorCode::Invalid, "invalid key event");
   enqueue_async(ev);
 }
 
@@ -808,15 +928,18 @@ void HeldTerminal::send_signal(int sig) {
 }
 
 void HeldTerminal::close_holder() {
+  fail_pending_rpcs(ErrorCode::Io, "terminal closed");
   if (local_)
     return;
   if (fd.fd >= 0) {
-    try {
-      (void)sync_rpc(TerminalClose{summary.session_id, -1});
-    } catch (...) {
-    }
+    auto encoded = encode({{}, TerminalClose{summary.session_id, -1}});
+    (void)send(fd.fd, encoded.data(), encoded.size(),
+               MSG_NOSIGNAL | MSG_DONTWAIT);
     fd = Fd{};
   }
+  outgoing_.clear();
+  out_offset_ = 0;
+  out_bytes_ = 0;
   if (!sock_path_.empty())
     unlink(sock_path_.c_str());
 }
@@ -852,10 +975,27 @@ HeldTerminal::PumpResult HeldTerminal::drain_pushes() {
   PumpResult res;
   if (local_)
     return res;
+  auto deliver_reply = [&](Packet &&pkt) {
+    auto it = pending_rpcs_.find(pkt.request_id.value);
+    if (it == pending_rpcs_.end())
+      return;
+    auto reply = std::move(it->second.reply);
+    pending_rpcs_.erase(it);
+    if (auto *ag = std::get_if<AgentStatusUpdate>(&pkt.message)) {
+      agent_status_ = *ag;
+      res.agent_updated = true;
+    }
+    if (reply)
+      res.rpc_replies.emplace_back(std::move(reply), std::move(pkt.message));
+  };
   while (!pushes_.empty()) {
     ingest_push(std::move(pushes_.front()), res.signals, res.exited,
                 res.frame_updated, res.agent_updated);
     pushes_.pop_front();
+  }
+  while (!deferred_replies_.empty()) {
+    deliver_reply(std::move(deferred_replies_.front()));
+    deferred_replies_.pop_front();
   }
   size_t offset = 0;
   while (incoming_.size() - offset >= 4) {
@@ -867,6 +1007,8 @@ HeldTerminal::PumpResult HeldTerminal::drain_pushes() {
     if (pkt.request_id.value == 0) {
       ingest_push(std::move(pkt.message), res.signals, res.exited,
                   res.frame_updated, res.agent_updated);
+    } else {
+      deliver_reply(std::move(pkt));
     }
   }
   if (offset)
@@ -932,9 +1074,13 @@ bool HeldTerminal::pump_write() {
       break;
     if (n <= 0) {
       fd = Fd{};
+      outgoing_.clear();
+      out_offset_ = 0;
+      out_bytes_ = 0;
       return false;
     }
     out_offset_ += size_t(n);
+    out_bytes_ = out_bytes_ >= size_t(n) ? out_bytes_ - size_t(n) : 0;
     if (out_offset_ == b.size()) {
       out_offset_ = 0;
       outgoing_.pop_front();

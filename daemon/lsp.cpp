@@ -126,6 +126,9 @@ struct Process {
   std::map<uint64_t, Pending> pending;
   uint64_t seq{1};
   Clock::time_point started = Clock::now();
+  int failures{};
+  Clock::time_point next_retry{};
+  Clock::time_point last_ready{};
 };
 } // namespace
 struct Lsp::Impl {
@@ -156,23 +159,58 @@ struct Lsp::Impl {
     p.tx += bytes;
     watch(p.in.fd, EPOLLOUT, EPOLL_CTL_MOD);
   }
+  void schedule_retry(Process &p) {
+    p.failures = std::min(p.failures + 1, 6);
+    auto delay = std::min<std::chrono::milliseconds>(
+        10000ms, 200ms * (1 << (p.failures - 1)));
+    p.next_retry = Clock::now() + delay;
+  }
   void fail(Process &p, std::string reason) {
     if (!p.alive)
       return;
     p.alive = false;
+    p.ready = false;
     fds.erase(p.in.fd);
     fds.erase(p.out.fd);
     p.in = {};
     p.out = {};
+    p.rx.clear();
+    p.tx.clear();
     if (p.pid > 0)
       kill(p.pid, SIGKILL);
-    for (auto &[id, r] : p.pending)
-      r.reply(ErrorResponse{ErrorCode::Io, reason});
+    auto pending = std::move(p.pending);
     p.pending.clear();
-    for (auto &[id, _] : p.docs) {
+    for (auto &[id, r] : pending)
+      r.reply(ErrorResponse{ErrorCode::Io, reason});
+    for (auto &[id, doc] : p.docs) {
+      doc.second = {};
       reports.erase(id);
       publish({id, {}});
     }
+    schedule_retry(p);
+  }
+  bool maybe_restart(Process &p) {
+    if (p.alive)
+      return true;
+    if (p.docs.empty())
+      return false;
+    auto cit = commands.find(p.lang);
+    if (cit == commands.end() || cit->second.empty())
+      return false;
+    if (Clock::now() < p.next_retry)
+      return false;
+    p.alive = true;
+    p.ready = false;
+    p.rx.clear();
+    p.tx.clear();
+    p.seq = 1;
+    p.started = Clock::now();
+    for (auto &[_, doc] : p.docs)
+      doc.second = {};
+    start(p, cit->second);
+    if (!p.alive)
+      schedule_retry(p);
+    return p.alive;
   }
   void start(Process &p, const std::string &cmd) {
     int a[2], b[2];
@@ -273,6 +311,8 @@ struct Lsp::Impl {
     if (auto it = owners.find(id); it != owners.end()) {
       auto &p = *it->second;
       if (p.lang == lang && p.docs[id].first == uri(b.path)) {
+        if (!p.alive)
+          maybe_restart(p);
         if (p.alive)
           document(p, id, save);
         return;
@@ -284,15 +324,20 @@ struct Lsp::Impl {
     auto root = workspace(b.path);
     auto [it, newp] = pool.try_emplace({root, lang});
     auto &p = it->second;
+    owners[id] = &p;
+    p.docs[id].first = uri(b.path);
     if (newp) {
       p.root = root;
       p.lang = lang;
+      p.started = Clock::now();
       start(p, commands.at(lang));
+      if (!p.alive)
+        schedule_retry(p);
+    } else if (!p.alive) {
+      maybe_restart(p);
     }
     if (!p.alive)
       return;
-    owners[id] = &p;
-    p.docs[id].first = uri(b.path);
     document(p, id, save);
   }
   Json pos(const BufferSnapshot &b, uint32_t line, uint32_t col) {
@@ -344,9 +389,20 @@ struct Lsp::Impl {
       if (!j.contains("result"))
         throw std::runtime_error("LSP initialize rejected");
       p.ready = true;
+      p.last_ready = Clock::now();
       send(p, {{"method", "initialized"}, {"params", Json::object()}});
+      std::vector<BufferId> open_docs;
+      open_docs.reserve(p.docs.size());
       for (auto &[doc, _] : p.docs)
-        document(p, doc, false);
+        open_docs.push_back(doc);
+      for (auto doc : open_docs) {
+        try {
+          document(p, doc, false);
+        } catch (const Problem &) {
+          p.docs.erase(doc);
+          owners.erase(doc);
+        }
+      }
       for (auto &[_, req] : p.pending) {
         send(p, req.msg);
         req.sent = true;
@@ -492,6 +548,8 @@ bool Lsp::request(const Message &m, Reply reply) {
   auto &b = impl->store.get(id);
   if (!impl->owners.contains(id))
     impl->sync(id, false);
+  if (impl->owners.contains(id) && !impl->owners[id]->alive)
+    impl->maybe_restart(*impl->owners[id]);
   if (!impl->owners.contains(id) || !impl->owners[id]->alive)
     throw Problem(ErrorCode::Missing, "language server unavailable");
   auto &p = *impl->owners[id];
@@ -529,16 +587,30 @@ void Lsp::reaped(pid_t pid) {
       p.pid = -1;
 }
 int Lsp::timeout() const {
-  for (auto &[_, p] : impl->pool)
+  int wait = -1;
+  auto now = Clock::now();
+  for (auto &[_, p] : impl->pool) {
     if (p.alive && (!p.ready || !p.pending.empty()))
-      return 100;
-  return -1;
+      wait = wait < 0 ? 100 : std::min(wait, 100);
+    else if (!p.alive && !p.docs.empty()) {
+      auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     p.next_retry - now)
+                     .count();
+      int ms = rem <= 0 ? 10 : int(std::min<int64_t>(rem, 1000));
+      wait = wait < 0 ? ms : std::min(wait, ms);
+    }
+  }
+  return wait;
 }
 void Lsp::tick() {
   auto now = Clock::now();
   for (auto &[_, p] : impl->pool) {
-    if (!p.alive)
+    if (!p.alive) {
+      impl->maybe_restart(p);
       continue;
+    }
+    if (p.ready && p.failures > 0 && now - p.last_ready > 10s)
+      p.failures = 0;
     if (!p.ready && now - p.started > 5s) {
       impl->fail(p, "language server initialization timed out");
       continue;

@@ -3,8 +3,11 @@
 #include "shared/io.hpp"
 #include "shared/protocol.hpp"
 #include <deque>
+#include <functional>
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace side2 {
@@ -15,13 +18,27 @@ int side2_hold_main(int argc, char **argv);
 // Daemon-side proxy representing either an in-process Terminal (--no-holders)
 // or a detached `side2d hold` process (default, survives SIGTERM & SIGKILL).
 class HeldTerminal {
+public:
+  using RpcReply = std::function<void(Message)>;
+
+private:
+  struct PendingRpc {
+    uint64_t due_ms{};
+    RpcReply reply;
+    bool retry_on_io{true};
+    Message req;
+  };
+
   std::unique_ptr<Terminal> local_; // non-null when running in-process
   std::string sock_path_;
   Bytes incoming_;
   std::deque<Bytes> outgoing_;
   size_t out_offset_{};
+  size_t out_bytes_{};
   uint64_t next_req_{1};
   std::deque<Message> pushes_;
+  std::deque<Packet> deferred_replies_;
+  std::map<uint64_t, PendingRpc> pending_rpcs_;
 
   TerminalFrame screen_;
   std::deque<TerminalFrame> ring_;
@@ -29,6 +46,7 @@ class HeldTerminal {
 
   void init_connected_holder(Fd conn);
   Message sync_rpc(const Message &req);
+  void enqueue_frame(Bytes encoded);
   void enqueue_async(const Message &m);
   void ingest_push(Message m, std::vector<TerminalSignal> &sigs,
                    std::optional<TerminalExited> &exited,
@@ -65,6 +83,12 @@ public:
   TerminalFrame attach(Generation seen) const;
   TerminalBlocks blocks(uint32_t limit);
   ScrollbackRows history(const TerminalScrollbackRead &req);
+  void start_rpc(Message req, uint64_t due_ms, RpcReply reply);
+  void fail_pending_rpcs(ErrorCode code, const std::string &msg);
+  void expire_rpcs(uint64_t now_ms);
+  void replay_pending_rpcs(uint64_t now_ms);
+  uint64_t next_rpc_deadline_ms() const;
+  bool has_pending_rpcs() const { return !pending_rpcs_.empty(); }
   bool resize(const TerminalResize &req);
   void queue(std::string_view bytes);
   void paste(std::string utf8);
@@ -83,10 +107,11 @@ public:
     bool eof{};
     std::vector<TerminalSignal> signals;
     std::optional<TerminalExited> exited;
+    std::vector<std::pair<RpcReply, Message>> rpc_replies;
   };
   PumpResult pump_read();
   bool has_pending_pushes() const {
-    return !pushes_.empty() || !incoming_.empty();
+    return !pushes_.empty() || !deferred_replies_.empty() || !incoming_.empty();
   }
   PumpResult drain_pushes();
   bool pump_write();

@@ -284,9 +284,13 @@ bool put_config(const ConfigFilePut &m) {
   // root.
   if (flock(dir.fd, LOCK_EX) < 0)
     config_error("lock config directory");
+  auto new_sha = config_sha256(m.content);
   try {
     auto old = read_config(dir.fd, name, m.relpath);
-    if (old.mtime_ms >= m.mtime_ms || old.sha256 == config_sha256(m.content))
+    if (old.sha256 == new_sha)
+      return false;
+    if (old.mtime_ms > m.mtime_ms ||
+        (old.mtime_ms == m.mtime_ms && old.sha256 > new_sha))
       return false;
   } catch (const Problem &e) {
     if (e.code != ErrorCode::Missing)
@@ -923,6 +927,9 @@ class Server {
     if (status_changed)
       emit(TerminalStatusUpdate{sid, t.attention, t.unread, t.summary.alive,
                                 t.summary.exit_status});
+    for (auto &[reply, msg] : res.rpc_replies)
+      if (reply)
+        reply(std::move(msg));
   }
   void mark_holder_gone(HeldTerminal &t) {
     auto sid = t.summary.session_id;
@@ -931,6 +938,7 @@ class Server {
       masters.erase(t.fd.fd);
       t.fd = Fd{};
     }
+    t.fail_pending_rpcs(ErrorCode::Io, "holder disconnected");
     if (!t.summary.alive)
       return;
     t.summary.alive = false;
@@ -950,6 +958,8 @@ class Server {
     if (!t.reconnect(&gone)) {
       if (gone)
         mark_holder_gone(t);
+      else
+        t.fail_pending_rpcs(ErrorCode::Io, "holder disconnected");
       return false;
     }
     int hfd = t.fd.fd;
@@ -961,6 +971,10 @@ class Server {
     if (!t.summary.alive)
       emit(TerminalStatusUpdate{t.summary.session_id, t.attention, t.unread,
                                 false, t.summary.exit_status});
+    if (t.has_pending_rpcs()) {
+      t.replay_pending_rpcs(now_ms());
+      arm(t);
+    }
     return true;
   }
   template <class F> auto with_holder_rpc(HeldTerminal &t, F &&fn) {
@@ -974,23 +988,96 @@ class Server {
       throw;
     }
   }
-  template <class F> bool with_holder_write(HeldTerminal &t, F &&fn) {
-    if (t.is_held() && t.fd.fd < 0)
-      try_reconnect_holder(t);
-    int before_fd = t.fd.fd;
-    fn();
+  template <class F> void with_holder_write(HeldTerminal &t, F &&fn) {
     if (t.is_held() && t.fd.fd < 0) {
-      if (before_fd >= 0)
+      if (!try_reconnect_holder(t))
+        throw Problem(ErrorCode::Io, "holder disconnected");
+    }
+    int before_fd = t.fd.fd;
+    try {
+      fn();
+    } catch (const Problem &e) {
+      if (t.is_held() && e.code == ErrorCode::Io) {
+        if (before_fd >= 0 && t.fd.fd < 0) {
+          epoll_ctl(loop.fd, EPOLL_CTL_DEL, before_fd, nullptr);
+          masters.erase(before_fd);
+        }
+        if (try_reconnect_holder(t)) {
+          fn();
+          arm(t);
+          return;
+        }
+      }
+      throw;
+    }
+    if (t.is_held() && t.fd.fd < 0) {
+      if (before_fd >= 0) {
+        epoll_ctl(loop.fd, EPOLL_CTL_DEL, before_fd, nullptr);
         masters.erase(before_fd);
+      }
       if (try_reconnect_holder(t)) {
         fn();
         arm(t);
-        return true;
+        return;
       }
-      return false;
+      throw Problem(ErrorCode::Io, "holder disconnected");
     }
     arm(t);
-    return true;
+  }
+  bool dispatch_async_holder(Message &message, HeldTerminal::RpcReply respond) {
+    auto start_on = [&](SessionId sid, Message req,
+                        HeldTerminal::RpcReply cb) -> bool {
+      auto &t = term(sid);
+      if (!t.is_held())
+        return false;
+      if (t.fd.fd < 0 && !try_reconnect_holder(t))
+        throw Problem(ErrorCode::Io, "holder disconnected");
+      int before_fd = t.fd.fd;
+      try {
+        t.start_rpc(req, now_ms() + 2500, cb);
+      } catch (const Problem &e) {
+        if (e.code == ErrorCode::Io) {
+          if (before_fd >= 0 && t.fd.fd < 0) {
+            epoll_ctl(loop.fd, EPOLL_CTL_DEL, before_fd, nullptr);
+            masters.erase(before_fd);
+          }
+          if (try_reconnect_holder(t)) {
+            t.start_rpc(std::move(req), now_ms() + 2500, std::move(cb));
+            arm(t);
+            return true;
+          }
+        }
+        throw;
+      }
+      arm(t);
+      return true;
+    };
+    if (auto *r = std::get_if<TerminalScrollbackRead>(&message))
+      return start_on(r->session_id, *r, std::move(respond));
+    if (auto *r = std::get_if<TerminalBlocksRead>(&message))
+      return start_on(r->session_id, *r, std::move(respond));
+    if (auto *r = std::get_if<AgentReport>(&message)) {
+      SessionId sid = r->session_id;
+      auto wrapped = [this, sid,
+                      respond = std::move(respond)](Message reply) mutable {
+        if (std::holds_alternative<AgentStatusUpdate>(reply)) {
+          if (auto it = terminals.find(sid); it != terminals.end()) {
+            auto &t = *it->second;
+            const auto ag = publish_agent(t);
+            if (ag.state == AgentState::Blocked && !t.attention) {
+              t.attention = true;
+              emit(TerminalStatusUpdate{sid, true, t.unread, t.summary.alive,
+                                        t.summary.exit_status});
+            }
+            respond(ag);
+            return;
+          }
+        }
+        respond(std::move(reply));
+      };
+      return start_on(sid, *r, std::move(wrapped));
+    }
+    return false;
   }
   void publish_proposals(BufferId id) {
     emit(ProposalsUpdated{store.listing(id)});
@@ -1147,10 +1234,19 @@ class Server {
             auto &t = term(m.session_id);
             if (m.signal < 0 || m.signal >= NSIG)
               throw Problem(ErrorCode::Invalid, "invalid signal");
+            if (t.is_held() && t.summary.alive && t.fd.fd < 0)
+              try_reconnect_holder(t);
             if (t.summary.alive) {
-              with_holder_write(
-                  t, [&] { t.send_signal(m.signal ? m.signal : SIGHUP); });
+              try {
+                with_holder_write(
+                    t, [&] { t.send_signal(m.signal ? m.signal : SIGHUP); });
+              } catch (const Problem &e) {
+                if (!t.summary.alive)
+                  goto remove_dead_terminal;
+                throw;
+              }
             } else {
+            remove_dead_terminal:
               if (t.fd.fd >= 0) {
                 epoll_ctl(loop.fd, EPOLL_CTL_DEL, t.fd.fd, nullptr);
                 masters.erase(t.fd.fd);
@@ -1321,10 +1417,15 @@ class Server {
             if (store.register_terminal_session(m))
               emit(WorkspaceStateUpdated{store.workspace()});
             if (auto it = terminals.find(m.session_id); it != terminals.end()) {
-              with_holder_write(*it->second, [&] {
-                it->second->set_agent_identity(m.harness,
-                                               m.external_session_id);
-              });
+              if (it->second->summary.alive) {
+                try {
+                  with_holder_write(*it->second, [&] {
+                    it->second->set_agent_identity(m.harness,
+                                                   m.external_session_id);
+                  });
+                } catch (const Problem &) {
+                }
+              }
               publish_agent(*it->second);
             }
             return Ack{};
@@ -1438,6 +1539,8 @@ class Server {
             continue;
           }
           if (c.ready && lsp->request(packet.message, respond))
+            continue;
+          if (c.ready && dispatch_async_holder(packet.message, respond))
             continue;
           packet.message = handle(c, packet.message);
         } catch (const Problem &e) {
@@ -1695,7 +1798,14 @@ public:
       int timeout = lsp->timeout();
       if (!terminals.empty()) {
         auto now = now_ms();
+        uint64_t rpc_soonest = UINT64_MAX;
         bool has_disconnected = false;
+        for (auto &[sid, t] : terminals) {
+          if (t->is_held() && t->has_pending_rpcs()) {
+            t->expire_rpcs(now);
+            rpc_soonest = std::min(rpc_soonest, t->next_rpc_deadline_ms());
+          }
+        }
         if (now >= identity_tick_ms) {
           identity_tick_ms = now + 1000;
           for (auto &[sid, t] : terminals) {
@@ -1721,6 +1831,12 @@ public:
         if (!clients.empty() || has_disconnected) {
           int wait = static_cast<int>(identity_tick_ms - now);
           timeout = timeout < 0 ? wait : std::min(timeout, wait);
+        }
+        if (rpc_soonest != UINT64_MAX) {
+          int wait_ms = rpc_soonest <= now
+                            ? 1
+                            : int(std::min<uint64_t>(rpc_soonest - now, 1000));
+          timeout = timeout < 0 ? wait_ms : std::min(timeout, wait_ms);
         }
       }
       if (any_pending)
