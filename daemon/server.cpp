@@ -655,8 +655,15 @@ struct Client {
   std::map<SessionId, Generation> last_sent;
   std::set<SessionId> pending_frames;
   uint64_t last_frame_ms{};
+  uint64_t capabilities{WireCapNone};
+  uint16_t min_frame_interval_ms{16};
+  uint32_t max_queued_bytes{1024 * 1024};
 };
 class Server {
+  static constexpr size_t max_event_ring = 512;
+  static constexpr uint64_t supported_wire_caps =
+      WireCapCompactFrames | WireCapEventReplay | WireCapTranscriptPush |
+      WireCapFleetMesh | WireCapHeartbeat;
   Store store;
   Search search;
   Watcher watcher;
@@ -669,6 +676,8 @@ class Server {
   std::unique_ptr<Lsp> lsp;
   std::unique_ptr<Mcp> mcp;
   uint64_t next_client{};
+  uint64_t next_event_seq{0};
+  std::deque<std::pair<uint64_t, Message>> event_ring;
   std::map<SessionId, std::unique_ptr<HeldTerminal>> terminals;
   struct IdentityProbe {
     ForegroundAgent process;
@@ -806,13 +815,43 @@ class Server {
     if (first)
       arm(c);
   }
+  static bool is_replayable_event(const Message &m) {
+    return std::holds_alternative<WorkspaceStateUpdated>(m) ||
+           std::holds_alternative<TerminalStatusUpdate>(m) ||
+           std::holds_alternative<AgentStatusUpdate>(m) ||
+           std::holds_alternative<PromptOpened>(m) ||
+           std::holds_alternative<PromptResult>(m) ||
+           std::holds_alternative<ConfigChanged>(m) ||
+           std::holds_alternative<TerminalExited>(m);
+  }
+  void replay_events(Client &c, uint64_t resume_event_seq) {
+    for (const auto &[seq, ev] : event_ring) {
+      if (seq <= resume_event_seq)
+        continue;
+      if (!c.config_capable && std::holds_alternative<ConfigChanged>(ev))
+        continue;
+      enqueue(c, std::make_shared<const Bytes>(encode({{}, ev})));
+      enqueue(c, std::make_shared<const Bytes>(
+                     encode({{}, EventSeqMarker{seq}})));
+      if (c.drop || c.closing)
+        break;
+    }
+  }
   void emit(const Message &m, std::optional<SessionId> session = {}) {
     if (auto *b = std::get_if<BufferUpdated>(&m);
         b && (b->end_byte > b->start_byte || !b->replacement_utf8.empty()))
       lsp->sync(b->buffer_id);
     if (mcp)
       mcp->event(m);
+    uint64_t seq = 0;
+    if (is_replayable_event(m)) {
+      seq = ++next_event_seq;
+      event_ring.emplace_back(seq, m);
+      while (event_ring.size() > max_event_ring)
+        event_ring.pop_front();
+    }
     std::shared_ptr<const Bytes> blob;
+    std::shared_ptr<const Bytes> seq_blob;
     for (auto &[fd, c] : clients)
       if (c.ready && !c.drop &&
           (c.config_capable || !std::holds_alternative<ConfigChanged>(m)) &&
@@ -821,6 +860,12 @@ class Server {
         if (!blob)
           blob = std::make_shared<const Bytes>(encode({{}, m}));
         enqueue(c, blob);
+        if (seq && (c.capabilities & WireCapEventReplay) != 0) {
+          if (!seq_blob)
+            seq_blob = std::make_shared<const Bytes>(
+                encode({{}, EventSeqMarker{seq}}));
+          enqueue(c, seq_blob);
+        }
       }
   }
   HeldTerminal &term(SessionId sid) {
@@ -996,15 +1041,18 @@ class Server {
     if (c.pending_frames.empty() || c.drop || c.closing || !c.ready)
       return;
     // Never overflow a slow client with terminal frames: hold pending until
-    // its send queue drains below 1 MiB, then catch up with a coalesced diff/snapshot!
-    if (c.queued >= 1024 * 1024)
+    // its send queue drains below max_queued_bytes, then catch up with a
+    // coalesced diff/snapshot!
+    if (c.queued >= c.max_queued_bytes)
       return;
     uint64_t now = now_ms();
-    if (!force && c.queued > 0 && now - c.last_frame_ms < 16)
+    if (!force && (c.queued > 0 || c.min_frame_interval_ms > 16) &&
+        c.last_frame_ms > 0 && now >= c.last_frame_ms &&
+        now - c.last_frame_ms < c.min_frame_interval_ms)
       return;
     auto todo = std::exchange(c.pending_frames, {});
     for (auto it_sid = todo.begin(); it_sid != todo.end(); ++it_sid) {
-      if (c.queued >= 1024 * 1024) {
+      if (c.queued >= c.max_queued_bytes) {
         c.pending_frames.insert(it_sid, todo.end());
         break;
       }
@@ -1016,8 +1064,18 @@ class Server {
       if (seen == it->second->summary.generation)
         continue;
       auto frame = it->second->attach(seen);
+      std::shared_ptr<const Bytes> blob;
+      if ((c.capabilities & WireCapCompactFrames) != 0)
+        blob = std::make_shared<const Bytes>(encode({{}, pack_frame(frame)}));
+      else
+        blob = std::make_shared<const Bytes>(encode({{}, frame}));
+      // Never drop a slow client due to terminal frames alone.
+      if (blob->size() > queue_limit - c.queued) {
+        c.pending_frames.insert(it_sid, todo.end());
+        break;
+      }
       c.last_sent[sid] = frame.generation;
-      enqueue(c, std::make_shared<const Bytes>(encode({{}, std::move(frame)})));
+      enqueue(c, std::move(blob));
     }
     c.last_frame_ms = now;
   }
@@ -1027,7 +1085,7 @@ class Server {
       if (c.ready && !c.drop && !c.bridge && c.attached.contains(sid)) {
         c.pending_frames.insert(sid);
         if (c.queued == 0)
-          flush_client_frames(c, true);
+          flush_client_frames(c, c.min_frame_interval_ms <= 16);
       }
     }
   }
@@ -1245,8 +1303,11 @@ class Server {
         }
   }
   Message handle(Client &c, Message &message) {
+    // INTEGRATOR_HOOK_FLEET
+    if (std::holds_alternative<FleetBind>(message))
+      return ErrorResponse{ErrorCode::Missing, "not wired"};
     if (auto *h = std::get_if<Hello>(&message)) {
-      if (h->version < protocol_version || h->version > config_server_revision)
+      if (h->version < protocol_version || h->version > wire_v5_server_revision)
         throw Problem(ErrorCode::Version, "unsupported protocol version");
       if (c.ready)
         throw Problem(ErrorCode::Invalid, "duplicate Hello");
@@ -1265,7 +1326,7 @@ class Server {
       }
       c.config_capable = h->version >= config_server_revision;
       c.ready = true;
-      return Welcome{id, config_server_revision, list(), store.list(),
+      return Welcome{id, wire_v5_server_revision, list(), store.list(),
                      store.layout()};
     }
     if (!c.ready)
@@ -1633,6 +1694,42 @@ class Server {
                                                   t->summary.exit_status}})));
             }
             return out;
+          } else if constexpr (std::is_same_v<T, ClientNegotiate>) {
+            c.capabilities = m.capabilities & supported_wire_caps;
+            c.min_frame_interval_ms =
+                m.min_frame_interval_ms == 0
+                    ? uint16_t{16}
+                    : std::min<uint16_t>(m.min_frame_interval_ms, 500);
+            c.max_queued_bytes =
+                m.max_queued_bytes == 0
+                    ? uint32_t{1024 * 1024}
+                    : std::clamp<uint32_t>(m.max_queued_bytes, 64 * 1024,
+                                           8 * 1024 * 1024);
+            uint64_t oldest_event_seq =
+                event_ring.empty() ? 0 : event_ring.front().first;
+            bool replay_gap = false;
+            if (m.resume_event_seq > 0 &&
+                (c.capabilities & WireCapEventReplay) != 0) {
+              if (m.resume_event_seq > next_event_seq ||
+                  (oldest_event_seq > 0 &&
+                   m.resume_event_seq < oldest_event_seq - 1)) {
+                replay_gap = true;
+              }
+            }
+            return ServerCapabilities{c.capabilities, next_event_seq,
+                                      oldest_event_seq, replay_gap};
+          } else if constexpr (std::is_same_v<T, Ping>) {
+            return Pong{m.nonce, m.sent_ms, now_ms(), next_event_seq};
+          } else if constexpr (std::is_same_v<T, TranscriptWatch> ||
+                               std::is_same_v<T, TranscriptUnwatch>) {
+            // INTEGRATOR_HOOK_TRANSCRIPT
+            return ErrorResponse{ErrorCode::Missing, "not wired"};
+          } else if constexpr (std::is_same_v<T, FleetPeersList> ||
+                               std::is_same_v<T, FleetPeerUpsert> ||
+                               std::is_same_v<T, FleetPeerRemove> ||
+                               std::is_same_v<T, FleetPeerReconnect>) {
+            // INTEGRATOR_HOOK_FLEET
+            return ErrorResponse{ErrorCode::Missing, "not wired"};
           } else if constexpr (std::is_same_v<T, TerminalClearFlags>) {
             auto &t = term(m.session_id);
             if (t.attention || t.unread) {
@@ -1671,6 +1768,9 @@ class Server {
           break;
         auto packet = decode(data.subspan(4, size));
         offset += 4 + size;
+        uint64_t replay_resume_seq = 0;
+        if (auto *neg = std::get_if<ClientNegotiate>(&packet.message))
+          replay_resume_seq = neg->resume_event_seq;
         try {
           if (!packet.request_id.value)
             throw Problem(ErrorCode::Invalid, "request ID zero reserved");
@@ -1699,6 +1799,13 @@ class Server {
           packet.message = ErrorResponse{ErrorCode::Io, e.what()};
         }
         enqueue(c, std::make_shared<const Bytes>(encode(packet)));
+        if (replay_resume_seq > 0 &&
+            (c.capabilities & WireCapEventReplay) != 0) {
+          if (auto *caps = std::get_if<ServerCapabilities>(&packet.message);
+              caps && !caps->replay_gap) {
+            replay_events(c, replay_resume_seq);
+          }
+        }
       }
     } catch (const Problem &e) {
       enqueue(c, std::make_shared<const Bytes>(
@@ -1731,7 +1838,7 @@ class Server {
     if (c.closing && c.outgoing.empty())
       c.drop = true;
     else {
-      if (!c.pending_frames.empty() && c.queued < 1024 * 1024)
+      if (!c.pending_frames.empty() && c.queued < c.max_queued_bytes / 2)
         flush_client_frames(c);
       arm(c);
     }
@@ -1954,11 +2061,23 @@ public:
     while (running) {
       drain_submit_queues();
       bool any_pending = false;
+      int pending_wait_ms = 50;
+      uint64_t loop_now = now_ms();
       for (auto &[fd, c] : clients) {
         if (!c.pending_frames.empty() && !c.drop && !c.closing) {
           flush_client_frames(c);
-          if (!c.pending_frames.empty())
+          if (!c.pending_frames.empty()) {
             any_pending = true;
+            if (c.queued < c.max_queued_bytes) {
+              uint64_t elapsed =
+                  loop_now >= c.last_frame_ms ? loop_now - c.last_frame_ms : 0;
+              uint64_t rem = elapsed < c.min_frame_interval_ms
+                                 ? c.min_frame_interval_ms - elapsed
+                                 : 1;
+              int delay = int(std::clamp<uint64_t>(rem, 1, 50));
+              pending_wait_ms = std::min(pending_wait_ms, delay);
+            }
+          }
         }
       }
       int timeout = lsp->timeout();
@@ -1995,7 +2114,8 @@ public:
         }
       }
       if (any_pending)
-        timeout = timeout < 0 ? 16 : std::min(timeout, 16);
+        timeout =
+            timeout < 0 ? pending_wait_ms : std::min(timeout, pending_wait_ms);
       if (!submit_queues.empty()) {
         uint64_t now = now_ms();
         uint64_t soonest = UINT64_MAX;
