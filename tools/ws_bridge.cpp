@@ -406,6 +406,24 @@ json frame_json(const TerminalFrame &f) {
           {"lines", std::move(lines)}};
 }
 
+TerminalFrame extract_terminal_frame(const Message &m) {
+  if (auto *cf = std::get_if<CompactTerminalFrame>(&m))
+    return unpack_frame(*cf);
+  return std::get<TerminalFrame>(m);
+}
+
+json transcript_update_json(const TranscriptUpdate &u,
+                            const std::string &host = {}) {
+  json out{{"path", u.path},
+           {"data", u.data},
+           {"next_offset", u.next_offset},
+           {"file_size", u.file_size},
+           {"truncated", u.truncated}};
+  if (!host.empty())
+    out["host"] = host;
+  return out;
+}
+
 json agent_json(const AgentStatusUpdate &a) {
   return {{"state", agent_state_name(a.state)},
           {"harness", a.harness},
@@ -598,6 +616,10 @@ constexpr size_t pause_daemon_at = 4u << 20;  // stop reading side2d above this
 constexpr size_t drop_client_at = 64u << 20;  // hard ceiling per phone
 constexpr size_t max_clients = 32;
 constexpr uint32_t max_tail_bytes = 1024 * 1024;
+constexpr uint32_t max_watch_bytes = 2 * 1024 * 1024;
+constexpr uint64_t phone_wire_caps =
+    WireCapCompactFrames | WireCapEventReplay | WireCapTranscriptPush |
+    WireCapHeartbeat;
 
 volatile sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
@@ -951,7 +973,8 @@ struct Upstream {
   std::vector<uint8_t> din, dout;
   uint64_t seq{};
   std::map<uint64_t, std::pair<std::shared_ptr<Job>, size_t>> pending;
-  bool ready{}, hello_retried{};
+  bool ready{};
+  uint64_t server_capabilities{};
   Welcome hello;
   WorkspaceState workspace;
   std::map<uint64_t, TerminalSummary> terminals;
@@ -959,6 +982,7 @@ struct Upstream {
   std::map<uint64_t, PromptOpened> prompts;
   std::map<uint64_t, std::pair<bool, bool>> flags;
   std::map<uint64_t, std::set<uint64_t>> attached_phones; // sid -> set<cid>
+  std::map<std::string, std::set<uint64_t>> watched_transcripts; // path -> set<cid>
   ~Upstream() {
     if (pid > 0) {
       kill(pid, SIGTERM);
@@ -995,11 +1019,13 @@ struct Conn {
   std::string msg;
   bool in_msg{};
   uint8_t msg_op{};
-  bool welcomed{}, hello_retried{}, waiting_welcome{};
+  bool welcomed{}, waiting_welcome{};
+  uint64_t server_capabilities{};
   uint64_t welcome_deadline_ms{}, drain_deadline_ms{};
   Welcome hello;
   std::map<uint64_t, std::string> policy;                          // single-host session -> sizing policy
   std::map<std::pair<std::string, uint64_t>, AttachedPolicy> fleet_policy;
+  std::set<std::string> watched_transcripts;                       // single-host transcript push subscriptions
   std::vector<std::shared_ptr<Answer>> recent_answers;
   std::map<uint64_t, PromptOpened> prompts;                        // open questions
   std::map<uint64_t, std::pair<bool, bool>> flags;                 // session -> attention, unread
@@ -1078,6 +1104,7 @@ private:
                                     std::vector<Message> parts,
                                     std::function<void(Job &)> done, bool soft = false);
   void send_upstream_hello(Upstream &u, uint16_t version);
+  void fetch_upstream_state(Upstream &u);
   Upstream *find_upstream(const std::string &name);
   json hosts_json() const;
   json upstream_terminals_json(const Upstream &u) const;
@@ -1107,6 +1134,7 @@ private:
                            std::vector<Message> parts,
                            std::function<void(Job &)> done, bool soft = false);
   void start_daemon(Conn &c);
+  void finish_daemon_startup(Conn &c);
   void send_hello(Conn &c, uint16_t version);
   void handle_json(Conn &c, std::string_view text);
   void create_item(Conn &c, Upstream *u, const std::string &type, const json &id, const json &j);
@@ -1415,18 +1443,35 @@ std::shared_ptr<Job> Server::job(Conn &c, std::string type, json id,
 }
 
 void Server::send_hello(Conn &c, uint16_t version) {
-  job(c, "", nullptr, {Hello{version, "side2-phone"}}, [this, &c](Job &j) {
-    if (auto *w = std::get_if<Welcome>(&j.parts[0])) {
-      c.hello = std::move(*w);
-      return;
-    }
-    if (j.err_code == "version" && !c.hello_retried) {
-      c.hello_retried = true; // pre-transcript daemon: fall back to rev 1
-      send_hello(c, protocol_version);
-      return;
-    }
-    ws_close(c, 1011, "side2d rejected the handshake: " + j.err_msg);
-  });
+  job(c, "", nullptr, {Hello{version, "side2-phone"}},
+      [this, &c, version](Job &j) {
+        if (auto *w = std::get_if<Welcome>(&j.parts[0])) {
+          c.hello = std::move(*w);
+          if (c.hello.version >= wire_v5_server_revision) {
+            job(c, "", nullptr,
+                {ClientNegotiate{phone_wire_caps, 50, 512 * 1024, 0}},
+                [&c](Job &nj) {
+                  if (!nj.failed[0])
+                    if (auto *sc = std::get_if<ServerCapabilities>(&nj.parts[0]))
+                      c.server_capabilities = sc->capabilities;
+                },
+                true);
+          }
+          finish_daemon_startup(c);
+          return;
+        }
+        if (j.err_code == "version") {
+          if (version > transcript_server_revision) {
+            send_hello(c, transcript_server_revision);
+            return;
+          }
+          if (version > protocol_version) {
+            send_hello(c, protocol_version);
+            return;
+          }
+        }
+        ws_close(c, 1011, "side2d rejected the handshake: " + j.err_msg);
+      });
 }
 
 json Server::inbox(Conn &c, Job &j, size_t ti, size_t ai, size_t pi, size_t wi) {
@@ -1479,7 +1524,12 @@ json Server::inbox(Conn &c, Job &j, size_t ti, size_t ai, size_t pi, size_t wi) 
 }
 
 void Server::start_daemon(Conn &c) {
-  send_hello(c, transcript_server_revision);
+  c.server_capabilities = 0;
+  send_hello(c, wire_v5_server_revision);
+  rearm(c);
+}
+
+void Server::finish_daemon_startup(Conn &c) {
   job(c, "", nullptr,
       {TerminalList{}, AgentStatusList{}, PromptsRead{}, WorkspaceGet{}},
       [this, &c](Job &j) {
@@ -1960,7 +2010,7 @@ void Server::handle_json(Conn &c, std::string_view text) {
           return;
         }
         c.policy[sid] = policy;
-        auto &f = std::get<TerminalFrame>(jb.parts[0]);
+        auto f = extract_terminal_frame(jb.parts[0]);
         respond(c, jb.request, jb.id,
                 {{"session_id", sid}, {"sizing_policy", policy},
                  {"generation", f.generation.value}, {"cols", f.cols}, {"rows", f.rows}});
@@ -2041,6 +2091,45 @@ void Server::handle_json(Conn &c, std::string_view text) {
                            {"file_size", ch.file_size},
                            {"truncated", ch.truncated}};
              });
+    } else if (type == "transcript.watch") {
+      std::string path = str("path");
+      if (path.empty()) {
+        fail(c, type, id, "bad_request", "path is required");
+        return;
+      }
+      if (c.hello.version < wire_v5_server_revision ||
+          !(c.server_capabilities & WireCapTranscriptPush)) {
+        fail(c, type, id, "version", "daemon does not support transcript push");
+        return;
+      }
+      uint64_t offset = u64("offset");
+      uint32_t max_bytes = uint32_t(
+          std::clamp<uint64_t>(u64("max_bytes", 262144), 4, max_watch_bytes));
+      job(c, type, id, {TranscriptWatch{path, offset, max_bytes}},
+          [this, &c, path](Job &jb) {
+            if (jb.failed[0]) {
+              fail(c, jb.request, jb.id, jb.err_code, jb.err_msg);
+              return;
+            }
+            auto &upd = std::get<TranscriptUpdate>(jb.parts[0]);
+            c.watched_transcripts.insert(upd.path);
+            if (upd.path != path)
+              c.watched_transcripts.insert(path);
+            respond(c, jb.request, jb.id, transcript_update_json(upd));
+          });
+    } else if (type == "transcript.unwatch") {
+      std::string path = str("path");
+      if (path.empty()) {
+        fail(c, type, id, "bad_request", "path is required");
+        return;
+      }
+      c.watched_transcripts.erase(path);
+      if (c.hello.version >= wire_v5_server_revision &&
+          (c.server_capabilities & WireCapTranscriptPush)) {
+        simple(TranscriptUnwatch{path}, ack);
+      } else {
+        respond(c, type, id, json::object());
+      }
     } else {
       fail(c, type, id, "unknown_type", "unsupported request type: " + type);
     }
@@ -2058,6 +2147,18 @@ void Server::handle_push(Conn &c, Message &m) {
         if constexpr (std::is_same_v<T, TerminalFrame>) {
           if (c.policy.contains(x.session_id.value))
             send_json(c, frame_json(x));
+        } else if constexpr (std::is_same_v<T, CompactTerminalFrame>) {
+          if (c.policy.contains(x.session_id.value))
+            send_json(c, frame_json(unpack_frame(x)));
+        } else if constexpr (std::is_same_v<T, EventSeqMarker> ||
+                             std::is_same_v<T, Pong>) {
+          // Protocol v5 control frames: ignored silently.
+        } else if constexpr (std::is_same_v<T, TranscriptUpdate>) {
+          if (c.watched_transcripts.contains(x.path)) {
+            json ev = transcript_update_json(x, host_name);
+            ev["type"] = "transcript.update";
+            send_json(c, ev);
+          }
         } else if constexpr (std::is_same_v<T, WorkspaceStateUpdated>) {
           auto w = workspace_json(x.state);
           w["type"] = "workspace.updated";
@@ -2389,62 +2490,44 @@ std::shared_ptr<Job> Server::upstream_job(Upstream &u, std::string type, json id
 void Server::send_upstream_hello(Upstream &u, uint16_t version) {
   std::string uname = u.spec.name;
   upstream_job(u, "", nullptr, {Hello{version, "side2-phone"}},
-               [this, uname](Job &j) {
+               [this, uname, version](Job &j) {
                  auto *up = find_upstream(uname);
                  if (!up || up->fd.fd < 0)
                    return;
                  if (auto *w = std::get_if<Welcome>(&j.parts[0])) {
                    up->hello = std::move(*w);
+                   if (up->hello.version >= wire_v5_server_revision) {
+                     upstream_job(
+                         *up, "", nullptr,
+                         {ClientNegotiate{phone_wire_caps, 50, 512 * 1024, 0}},
+                         [this, uname](Job &nj) {
+                           auto *u2 = find_upstream(uname);
+                           if (!u2 || u2->fd.fd < 0 || nj.failed[0])
+                             return;
+                           if (auto *sc =
+                                   std::get_if<ServerCapabilities>(&nj.parts[0]))
+                             u2->server_capabilities = sc->capabilities;
+                         },
+                         true);
+                   }
+                   fetch_upstream_state(*up);
                    return;
                  }
-                 if (j.err_code == "version" && !up->hello_retried) {
-                   up->hello_retried = true;
-                   send_upstream_hello(*up, protocol_version);
-                   return;
+                 if (j.err_code == "version") {
+                   if (version > transcript_server_revision) {
+                     send_upstream_hello(*up, transcript_server_revision);
+                     return;
+                   }
+                   if (version > protocol_version) {
+                     send_upstream_hello(*up, protocol_version);
+                     return;
+                   }
                  }
                  disconnect_upstream(*up, true);
                });
 }
 
-void Server::connect_upstream(Upstream &u) {
-  if (u.fd.fd >= 0)
-    return;
-  u.next_retry_ms = 0;
-  u.ready = false;
-  u.hello_retried = false;
-  u.din.clear();
-  u.dout.clear();
-  u.status = "connecting";
-  try {
-    if (!u.spec.socket_path.empty()) {
-      u.fd = connect_local(u.spec.socket_path);
-      set_nonblock(u.fd.fd);
-      u.active_target = u.spec.socket_path;
-      u.transport = u.is_local ? "local" : "unix";
-    } else if (!u.spec.ssh_targets.empty()) {
-      std::string target = u.spec.ssh_targets[u.target_idx % u.spec.ssh_targets.size()];
-      auto [sfd, pid] = spawn_ssh_connect(target);
-      u.fd = std::move(sfd);
-      u.pid = pid;
-      u.active_target = target;
-      u.transport = classify_peer_transport(target);
-    } else {
-      u.status = "offline";
-      return;
-    }
-  } catch (const std::exception &) {
-    u.status = "offline";
-    if (!u.spec.ssh_targets.empty())
-      u.target_idx++;
-    u.next_retry_ms = now_ms() + uint64_t(u.backoff_ms);
-    u.backoff_ms = std::min(15000, u.backoff_ms < 2000 ? 2000 : u.backoff_ms * 2);
-    return;
-  }
-
-  upstream_by_fd[u.fd.fd] = &u;
-  watch(u.fd.fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP, EPOLL_CTL_ADD);
-  send_upstream_hello(u, transcript_server_revision);
-
+void Server::fetch_upstream_state(Upstream &u) {
   std::string uname = u.spec.name;
   upstream_job(
       u, "", nullptr,
@@ -2495,6 +2578,48 @@ void Server::connect_upstream(Upstream &u) {
       true);
 }
 
+void Server::connect_upstream(Upstream &u) {
+  if (u.fd.fd >= 0)
+    return;
+  u.next_retry_ms = 0;
+  u.ready = false;
+  u.server_capabilities = 0;
+  u.hello = Welcome{};
+  u.din.clear();
+  u.dout.clear();
+  u.watched_transcripts.clear();
+  u.status = "connecting";
+  try {
+    if (!u.spec.socket_path.empty()) {
+      u.fd = connect_local(u.spec.socket_path);
+      set_nonblock(u.fd.fd);
+      u.active_target = u.spec.socket_path;
+      u.transport = u.is_local ? "local" : "unix";
+    } else if (!u.spec.ssh_targets.empty()) {
+      std::string target = u.spec.ssh_targets[u.target_idx % u.spec.ssh_targets.size()];
+      auto [sfd, pid] = spawn_ssh_connect(target);
+      u.fd = std::move(sfd);
+      u.pid = pid;
+      u.active_target = target;
+      u.transport = classify_peer_transport(target);
+    } else {
+      u.status = "offline";
+      return;
+    }
+  } catch (const std::exception &) {
+    u.status = "offline";
+    if (!u.spec.ssh_targets.empty())
+      u.target_idx++;
+    u.next_retry_ms = now_ms() + uint64_t(u.backoff_ms);
+    u.backoff_ms = std::min(15000, u.backoff_ms < 2000 ? 2000 : u.backoff_ms * 2);
+    return;
+  }
+
+  upstream_by_fd[u.fd.fd] = &u;
+  watch(u.fd.fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP, EPOLL_CTL_ADD);
+  send_upstream_hello(u, wire_v5_server_revision);
+}
+
 void Server::disconnect_upstream(Upstream &u, bool schedule_retry) {
   if (u.fd.fd >= 0) {
     epoll_ctl(ep.fd, EPOLL_CTL_DEL, u.fd.fd, nullptr);
@@ -2508,10 +2633,12 @@ void Server::disconnect_upstream(Upstream &u, bool schedule_retry) {
   }
   bool was_ready = u.ready;
   u.ready = false;
+  u.server_capabilities = 0;
   u.status = "offline";
   u.din.clear();
   u.dout.clear();
   u.attached_phones.clear();
+  u.watched_transcripts.clear();
   for (auto &[cid, conn] : conns)
     std::erase_if(conn->fleet_policy, [&](const auto &entry) {
       return entry.first.first == u.spec.name;
@@ -2634,18 +2761,37 @@ void Server::handle_upstream_packet(Upstream &u, Packet p) {
 
 void Server::handle_upstream_push(Upstream &u, Message &m) {
   const std::string &h = u.spec.name;
+  auto push_frame = [&](const TerminalFrame &tf) {
+    auto it = u.attached_phones.find(tf.session_id.value);
+    if (it == u.attached_phones.end() || it->second.empty())
+      return;
+    json fj = frame_json(tf);
+    fj["host"] = h;
+    for (uint64_t cid : it->second) {
+      if (auto cit = conns.find(cid);
+          cit != conns.end() && cit->second->welcomed && !cit->second->dead)
+        send_json(*cit->second, fj);
+    }
+  };
   std::visit(
       [&]<class T>(T &x) {
         if constexpr (std::is_same_v<T, TerminalFrame>) {
-          auto it = u.attached_phones.find(x.session_id.value);
-          if (it == u.attached_phones.end() || it->second.empty())
+          push_frame(x);
+        } else if constexpr (std::is_same_v<T, CompactTerminalFrame>) {
+          push_frame(unpack_frame(x));
+        } else if constexpr (std::is_same_v<T, EventSeqMarker> ||
+                             std::is_same_v<T, Pong>) {
+          // Protocol v5 control frames: ignored silently.
+        } else if constexpr (std::is_same_v<T, TranscriptUpdate>) {
+          auto it = u.watched_transcripts.find(x.path);
+          if (it == u.watched_transcripts.end() || it->second.empty())
             return;
-          json fj = frame_json(x);
-          fj["host"] = h;
+          json ev = transcript_update_json(x, h);
+          ev["type"] = "transcript.update";
           for (uint64_t cid : it->second) {
             if (auto cit = conns.find(cid);
                 cit != conns.end() && cit->second->welcomed && !cit->second->dead)
-              send_json(*cit->second, fj);
+              send_json(*cit->second, ev);
           }
         } else if constexpr (std::is_same_v<T, WorkspaceStateUpdated>) {
           u.workspace = x.state;
@@ -2855,6 +3001,21 @@ void Server::detach_phone_from_all(Conn &c) {
         ++it;
       }
     }
+    for (auto it = u->watched_transcripts.begin();
+         it != u->watched_transcripts.end();) {
+      it->second.erase(c.cid);
+      if (it->second.empty()) {
+        std::string path = it->first;
+        it = u->watched_transcripts.erase(it);
+        if (u->fd.fd >= 0 && u->ready &&
+            u->hello.version >= wire_v5_server_revision &&
+            (u->server_capabilities & WireCapTranscriptPush))
+          upstream_job(*u, "", nullptr, {TranscriptUnwatch{std::move(path)}},
+                       [](Job &) {}, true);
+      } else {
+        ++it;
+      }
+    }
   }
   c.fleet_policy.clear();
 }
@@ -3044,7 +3205,7 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
             }
             conn.fleet_policy[{uname, sid}] = {policy, daemon_id};
             up->attached_phones[sid].insert(cid);
-            auto &f = std::get<TerminalFrame>(jb.parts[0]);
+            auto f = extract_terminal_frame(jb.parts[0]);
             respond(conn, jb.request, jb.id,
                     {{"host", uname},
                      {"session_id", sid},
@@ -3160,6 +3321,78 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
                               {"file_size", ch.file_size},
                               {"truncated", ch.truncated}};
                 });
+    } else if (type == "transcript.watch") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      std::string path = str("path");
+      if (path.empty()) {
+        fail(c, type, id, "bad_request", "path is required");
+        return;
+      }
+      if (u->hello.version < wire_v5_server_revision ||
+          !(u->server_capabilities & WireCapTranscriptPush)) {
+        fail(c, type, id, "version", "daemon does not support transcript push");
+        return;
+      }
+      uint64_t offset = u64("offset");
+      uint32_t max_bytes = uint32_t(
+          std::clamp<uint64_t>(u64("max_bytes", 262144), 4, max_watch_bytes));
+      std::string uname = u->spec.name;
+      uint64_t daemon_id = u->hello.daemon_id.value;
+      upstream_job(
+          *u, type, id, {TranscriptWatch{path, offset, max_bytes}},
+          [this, cid, uname, daemon_id, path](Job &jb) {
+            auto cit = conns.find(cid);
+            auto *up = find_upstream(uname);
+            if (cit == conns.end() || cit->second->dead) {
+              if (!jb.failed[0] && up && up->fd.fd >= 0 && up->ready &&
+                  up->hello.daemon_id.value == daemon_id) {
+                auto &upd = std::get<TranscriptUpdate>(jb.parts[0]);
+                auto wit = up->watched_transcripts.find(upd.path);
+                if (wit == up->watched_transcripts.end() || wit->second.empty())
+                  upstream_job(*up, "", nullptr, {TranscriptUnwatch{upd.path}},
+                               [](Job &) {}, true);
+              }
+              return;
+            }
+            auto &conn = *cit->second;
+            if (jb.failed[0]) {
+              fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
+              return;
+            }
+            if (!up || !up->ready || up->hello.daemon_id.value != daemon_id) {
+              fail(conn, jb.request, jb.id, "io",
+                   "host disconnected during transcript.watch");
+              return;
+            }
+            auto &upd = std::get<TranscriptUpdate>(jb.parts[0]);
+            up->watched_transcripts[upd.path].insert(cid);
+            if (upd.path != path)
+              up->watched_transcripts[path].insert(cid);
+            respond(conn, jb.request, jb.id, transcript_update_json(upd, uname));
+          });
+    } else if (type == "transcript.unwatch") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      std::string path = str("path");
+      if (path.empty()) {
+        fail(c, type, id, "bad_request", "path is required");
+        return;
+      }
+      if (auto it = u->watched_transcripts.find(path);
+          it != u->watched_transcripts.end()) {
+        it->second.erase(cid);
+        if (it->second.empty()) {
+          u->watched_transcripts.erase(it);
+          if (u->hello.version >= wire_v5_server_revision &&
+              (u->server_capabilities & WireCapTranscriptPush))
+            upstream_job(*u, "", nullptr, {TranscriptUnwatch{path}},
+                         [](Job &) {}, true);
+        }
+      }
+      respond(c, type, id, json::object());
     } else {
       fail(c, type, id, "unknown_type", "unsupported request type: " + type);
     }
@@ -3271,6 +3504,14 @@ int Server::run() {
         by_fd.erase(c.tcp.fd);
         c.tcp = Fd{};
         c.out.clear();
+        if (!c.watched_transcripts.empty()) {
+          if (c.hello.version >= wire_v5_server_revision &&
+              (c.server_capabilities & WireCapTranscriptPush)) {
+            for (const auto &p : c.watched_transcripts)
+              job(c, "", nullptr, {TranscriptUnwatch{p}}, [](Job &) {}, true);
+          }
+          c.watched_transcripts.clear();
+        }
         c.dead = c.close_after_flush = c.daemon_paused = false;
         c.drain_deadline_ms = now_ms() + 30000;
       }

@@ -18,6 +18,16 @@ constexpr uint16_t protocol_version = 1;
 constexpr uint16_t fold_server_revision = 2;
 constexpr uint16_t transcript_server_revision = 3;
 constexpr uint16_t config_server_revision = 4;
+constexpr uint16_t wire_v5_server_revision = 5;
+
+enum WireCap : uint64_t {
+  WireCapNone = 0,
+  WireCapCompactFrames = 1ULL << 0,
+  WireCapEventReplay = 1ULL << 1,
+  WireCapTranscriptPush = 1ULL << 2,
+  WireCapFleetMesh = 1ULL << 3,
+  WireCapHeartbeat = 1ULL << 4,
+};
 constexpr size_t max_frame = 16 * 1024 * 1024;
 using Bytes = std::vector<uint8_t>;
 #define FIELDS(...)                                                            \
@@ -54,6 +64,7 @@ enum class ColorTag : uint8_t { Default, Palette, RGB };
 struct Color {
   ColorTag tag{};
   uint8_t index{}, r{}, g{}, b{};
+  bool operator==(const Color &) const = default;
   FIELDS(tag, index, r, g, b)
 };
 enum Attr : uint8_t {
@@ -68,17 +79,20 @@ struct Cell {
   Color fg, bg;
   uint8_t attrs{}, underline{},
       wide{}; // underline/wide use the pinned Ghostty enum values.
+  bool operator==(const Cell &) const = default;
   FIELDS(grapheme, fg, bg, attrs, underline, wide)
 };
 struct Row {
   uint32_t y{};
   std::vector<Cell> cells;
+  bool operator==(const Row &) const = default;
   FIELDS(y, cells)
 };
 struct Cursor {
   uint16_t x{}, y{};
   bool visible{};
   uint8_t style{};
+  bool operator==(const Cursor &) const = default;
   FIELDS(x, y, visible, style)
 };
 struct TerminalSummary {
@@ -829,6 +843,150 @@ struct ConfigChanged {
   uint64_t mtime_ms{};
   FIELDS(relpath, mtime_ms)
 };
+
+// --- Protocol Revision 5 additive extensions ---
+struct ClientNegotiate {
+  uint64_t capabilities{};
+  uint16_t min_frame_interval_ms{};
+  uint32_t max_queued_bytes{};
+  uint64_t resume_event_seq{};
+  FIELDS(capabilities, min_frame_interval_ms, max_queued_bytes,
+         resume_event_seq)
+};
+struct ServerCapabilities {
+  uint64_t capabilities{};
+  uint64_t current_event_seq{};
+  uint64_t oldest_event_seq{};
+  bool replay_gap{};
+  FIELDS(capabilities, current_event_seq, oldest_event_seq, replay_gap)
+};
+struct EventSeqMarker {
+  uint64_t seq{};
+  FIELDS(seq)
+};
+struct CellStyle {
+  Color fg, bg;
+  uint8_t attrs{}, underline{}, wide{};
+  bool operator==(const CellStyle &) const = default;
+  FIELDS(fg, bg, attrs, underline, wide)
+};
+// CompactRun.mode:
+//   0 = `count` empty-grapheme cells (`grapheme = {}`)
+//   1 = `count` ASCII space cells (`grapheme = {0x20}`)
+//   2 = UTF-8 run of `count` single-codepoint cells sharing `style_idx`
+//   3 = single multi-codepoint grapheme cluster in `utf8`, repeated `count` times
+struct CompactRun {
+  uint16_t style_idx{};
+  uint8_t mode{};
+  uint16_t count{1};
+  std::string utf8;
+  FIELDS(style_idx, mode, count, utf8)
+};
+struct CompactRow {
+  uint32_t y{};
+  std::vector<CompactRun> runs;
+  FIELDS(y, runs)
+};
+struct CompactTerminalFrame {
+  SessionId session_id;
+  Generation generation;
+  bool is_full_snapshot{};
+  uint16_t cols{}, rows{};
+  uint8_t active_screen{};
+  Cursor cursor;
+  std::vector<CellStyle> styles;
+  std::vector<CompactRow> changed;
+  FIELDS(session_id, generation, is_full_snapshot, cols, rows, active_screen,
+         cursor, styles, changed)
+};
+struct Ping {
+  uint64_t nonce{};
+  uint64_t sent_ms{};
+  FIELDS(nonce, sent_ms)
+};
+struct Pong {
+  uint64_t nonce{};
+  uint64_t sent_ms{};
+  uint64_t server_ms{};
+  uint64_t event_seq{};
+  FIELDS(nonce, sent_ms, server_ms, event_seq)
+};
+struct TranscriptWatch {
+  std::string path;
+  uint64_t offset{};
+  uint32_t max_bytes{262144};
+  FIELDS(path, offset, max_bytes)
+};
+struct TranscriptUnwatch {
+  std::string path;
+  FIELDS(path)
+};
+struct TranscriptUpdate {
+  std::string path;
+  std::string data;
+  uint64_t next_offset{}, file_size{};
+  bool truncated{};
+  FIELDS(path, data, next_offset, file_size, truncated)
+};
+struct FleetPeerSpec {
+  std::string id, label, ssh;
+  std::vector<std::string> ssh_fallbacks;
+  std::vector<std::string> cmd;
+  bool auto_connect{true};
+  FIELDS(id, label, ssh, ssh_fallbacks, cmd, auto_connect)
+};
+enum class FleetPeerState : uint8_t {
+  Disconnected = 0,
+  Connecting = 1,
+  Connected = 2,
+  Reconnecting = 3
+};
+struct FleetPeerInfo {
+  std::string id, label, ssh;
+  std::vector<std::string> ssh_fallbacks;
+  FleetPeerState state{FleetPeerState::Disconnected};
+  std::string error, active_target, transport;
+  uint32_t rtt_ms{};
+  uint64_t last_seen_ms{};
+  DaemonId daemon_id;
+  uint16_t protocol_version{};
+  uint64_t capabilities{};
+  WorkspaceState workspace;
+  std::vector<TerminalSummary> terminals;
+  std::vector<TerminalStatusUpdate> statuses;
+  std::vector<AgentStatusUpdate> agent_statuses;
+  std::vector<PromptOpened> prompts;
+  FIELDS(id, label, ssh, ssh_fallbacks, state, error, active_target, transport,
+         rtt_ms, last_seen_ms, daemon_id, protocol_version, capabilities,
+         workspace, terminals, statuses, agent_statuses, prompts)
+};
+struct FleetPeersList {
+  FIELDS()
+};
+struct FleetPeersListing {
+  std::vector<FleetPeerInfo> peers;
+  FIELDS(peers)
+};
+struct FleetPeerUpsert {
+  FleetPeerSpec spec;
+  FIELDS(spec)
+};
+struct FleetPeerRemove {
+  std::string id;
+  FIELDS(id)
+};
+struct FleetPeerReconnect {
+  std::string id;
+  FIELDS(id)
+};
+struct FleetPeerUpdated {
+  FleetPeerInfo peer;
+  FIELDS(peer)
+};
+struct FleetBind {
+  std::string peer_id;
+  FIELDS(peer_id)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -857,7 +1015,10 @@ using Message = std::variant<
     BufferFoldsRead, BufferFolds, TranscriptFind, TranscriptPath,
     TranscriptTail, TranscriptChunk, ConfigFileMeta, ConfigManifestGet,
     ConfigManifest, ConfigFileGet, ConfigFileData, ConfigFilePut,
-    ConfigChanged>;
+    ConfigChanged, ClientNegotiate, ServerCapabilities, EventSeqMarker,
+    CompactTerminalFrame, Ping, Pong, TranscriptWatch, TranscriptUnwatch,
+    TranscriptUpdate, FleetPeersList, FleetPeersListing, FleetPeerUpsert,
+    FleetPeerRemove, FleetPeerReconnect, FleetPeerUpdated, FleetBind>;
 struct Packet {
   RequestId request_id;
   Message message;
@@ -868,4 +1029,6 @@ Bytes encode(
 Packet decode(std::span<const uint8_t> payload); // Excludes prefix.
 uint32_t payload_size(std::span<const uint8_t> prefix);
 bool valid_utf8(std::string_view);
+CompactTerminalFrame pack_frame(const TerminalFrame &frame);
+TerminalFrame unpack_frame(const CompactTerminalFrame &frame);
 } // namespace side2

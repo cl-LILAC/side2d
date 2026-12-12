@@ -5,6 +5,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <stop_token>
@@ -67,9 +68,20 @@ public:
   WorkspaceState space_state;
   std::vector<TerminalSummary> sessions();
   std::vector<ConfigChanged> pending_config_changes;
+  uint64_t server_capabilities{WireCapNone};
+  uint64_t last_event_seq{};
+  uint32_t rtt_ms{};
+  bool replay_gap{};
+  std::string local_socket_path;
   ConfigManifest config_manifest();
   ConfigFileData config_get(std::string relpath);
   void config_put(std::string relpath, uint64_t mtime_ms, std::string content);
+  std::vector<TranscriptUpdate> drain_transcript_updates();
+  void send_ping();
+  static std::unique_ptr<Workspace>
+  connect_fleet_peer(const std::string &local_socket_path,
+                     const std::string &peer_id, std::function<void()> wake,
+                     std::stop_token stop = {});
   Welcome welcome;
   TerminalFrame screen;
   BufferSnapshot buffer;
@@ -128,5 +140,7 @@ private:
   };
   uint16_t last_cw{}, last_ch{};
   std::map<SessionId, SentResize> last_sent_resize;
+  std::vector<TranscriptUpdate> pending_transcript_updates;
+  uint64_t ping_nonce{};
 };
 } // namespace side2::ui

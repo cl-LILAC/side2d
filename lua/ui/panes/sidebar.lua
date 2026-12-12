@@ -239,6 +239,11 @@ return {
                 tag = info.is_remote and "REMOTE" or "LOCAL"
                 local route = identity.transport_tag(info)
                 if route and info.is_remote then tag = tag .. " · " .. route end
+                if info.is_remote and host.status == "connected" and host.rtt_ms and host.rtt_ms > 0 then
+                    tag = tag .. " · " .. tostring(math.floor(host.rtt_ms)) .. "ms"
+                end
+            elseif host.id ~= "local" and host.status == "connected" and host.rtt_ms and host.rtt_ms > 0 then
+                tag = tostring(math.floor(host.rtt_ms)) .. "ms"
             end
             local tw = tag ~= "" and d.measure_text(tag) + 8 or 0
             d.text(list_r.x + 26, y + 5, T.truncate(hlabel, list_r.w - 40 - tw), host.active and th.ink or th.muted)

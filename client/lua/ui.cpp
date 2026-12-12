@@ -198,6 +198,9 @@ enum Op {
   TermStatus,
   FindTranscript,
   TailTranscript,
+  WatchTranscript,
+  UnwatchTranscript,
+  DrainTranscript,
   HostConfigManifest,
   HostConfigGet,
   HostConfigPut,
@@ -449,6 +452,19 @@ void push_workspace(lua_State *l, const WorkspaceState &st) {
     lua_rawseti(l, -2, int(i + 1));
   }
   lua_setfield(l, -2, "tabs");
+}
+void push_transcript_update(lua_State *l, const TranscriptUpdate &upd) {
+  lua_createtable(l, 0, 5);
+  push(l, upd.path);
+  lua_setfield(l, -2, "path");
+  push(l, upd.data);
+  lua_setfield(l, -2, "data");
+  lua_pushnumber(l, upd.next_offset);
+  lua_setfield(l, -2, "next_offset");
+  lua_pushnumber(l, upd.file_size);
+  lua_setfield(l, -2, "file_size");
+  lua_pushboolean(l, upd.truncated);
+  lua_setfield(l, -2, "truncated");
 }
 void push_row(lua_State *l, const Row &row, uint32_t y) {
   lua_newtable(l);
@@ -853,7 +869,8 @@ int binding(lua_State *l) {
       auto push_host_entry = [&](int idx, const std::string &id,
                                  const std::string &label,
                                  const char *status_str, bool active,
-                                 Workspace *wptr, const std::string &error) {
+                                 Workspace *wptr, const std::string &error,
+                                 uint32_t rtt_ms) {
         lua_newtable(l);
         push(l, error);
         lua_setfield(l, -2, "error");
@@ -865,6 +882,8 @@ int binding(lua_State *l) {
         lua_setfield(l, -2, "status");
         lua_pushboolean(l, active);
         lua_setfield(l, -2, "active");
+        lua_pushinteger(l, lua_Integer(rtt_ms));
+        lua_setfield(l, -2, "rtt_ms");
         if (wptr) {
           push_workspace(l, wptr->space_state);
           lua_setfield(l, -2, "workspace");
@@ -902,7 +921,7 @@ int binding(lua_State *l) {
         lua_rawseti(l, -2, idx);
       };
       if (!u.hosts) {
-        push_host_entry(1, "local", u.standalone_host_label, "connected", true, &ws, "");
+        push_host_entry(1, "local", u.standalone_host_label, "connected", true, &ws, "", 0);
         return 1;
       }
       int idx = 0;
@@ -912,7 +931,7 @@ int binding(lua_State *l) {
                          : h.status == HostStatus::Reconnecting ? "reconnecting"
                                                                 : "disconnected";
         push_host_entry(++idx, h.id, h.label, st, h.active,
-                        u.hosts->workspace_for(h.id), h.error);
+                        u.hosts->workspace_for(h.id), h.error, h.rtt_ms);
       }
       return 1;
     }
@@ -1675,6 +1694,40 @@ int binding(lua_State *l) {
       lua_setfield(l, -2, "truncated");
       return 1;
     }
+    case WatchTranscript: {
+      if (ws.welcome.version < wire_v5_server_revision ||
+          !(ws.server_capabilities & WireCapTranscriptPush))
+        throw Problem(ErrorCode::Version,
+                      "daemon does not support transcript push");
+      auto offset = luaL_optnumber(l, 2, 0);
+      auto size = luaL_optnumber(l, 3, 262144);
+      if (!std::isfinite(offset) || offset < 0 || offset >= 0x1p64 ||
+          offset != std::floor(offset))
+        throw Problem(ErrorCode::Invalid, "invalid transcript offset");
+      if (!std::isfinite(size))
+        throw Problem(ErrorCode::Invalid, "invalid transcript read size");
+      auto result = std::get<TranscriptUpdate>(ws.request(TranscriptWatch{
+          str(l, 1), uint64_t(offset),
+          uint32_t(std::clamp<double>(size, 4, 2 * 1024 * 1024))}));
+      push_transcript_update(l, result);
+      return 1;
+    }
+    case UnwatchTranscript: {
+      if (ws.welcome.version >= wire_v5_server_revision &&
+          (ws.server_capabilities & WireCapTranscriptPush))
+        ws.request(TranscriptUnwatch{str(l, 1)});
+      lua_pushboolean(l, true);
+      return 1;
+    }
+    case DrainTranscript: {
+      auto updates = ws.drain_transcript_updates();
+      lua_createtable(l, int(updates.size()), 0);
+      for (size_t i = 0; i < updates.size(); ++i) {
+        push_transcript_update(l, updates[i]);
+        lua_rawseti(l, -2, int(i + 1));
+      }
+      return 1;
+    }
     case TermStatus: {
       SessionId sid{uint64_t(luaL_checkinteger(l, 1))};
       auto it = ws.statuses.find(sid);
@@ -1807,6 +1860,8 @@ int binding(lua_State *l) {
         lua_setfield(l, -2, "status");
         lua_pushboolean(l, true);
         lua_setfield(l, -2, "active");
+        lua_pushinteger(l, 0);
+        lua_setfield(l, -2, "rtt_ms");
         lua_rawseti(l, -2, 1);
         return 1;
       }
@@ -1841,6 +1896,8 @@ int binding(lua_State *l) {
         lua_setfield(l, -2, "active_target");
         push(l, h.transport);
         lua_setfield(l, -2, "transport");
+        lua_pushinteger(l, lua_Integer(h.rtt_ms));
+        lua_setfield(l, -2, "rtt_ms");
         lua_rawseti(l, -2, ++idx);
       }
       return 1;
@@ -2178,10 +2235,12 @@ int binding(lua_State *l) {
     if (u.hosts && u.hosts->active_id() != "local" &&
         !u.panes->ws().healthy()) {
       u.hosts->notify_disconnect(u.hosts->active_id(), e.what());
-      if (op != FindTranscript && op != TailTranscript)
+      if (op != FindTranscript && op != TailTranscript &&
+          op != WatchTranscript && op != UnwatchTranscript)
         return 0;
     }
-    if (op == FindTranscript || op == TailTranscript) {
+    if (op == FindTranscript || op == TailTranscript ||
+        op == WatchTranscript || op == UnwatchTranscript) {
       lua_pushnil(l);
       lua_pushstring(l, e.what());
       return 2;
@@ -2340,6 +2399,9 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"summaries", Summary},
          {"transcript_find", FindTranscript},
          {"transcript_tail", TailTranscript},
+         {"transcript_watch", WatchTranscript},
+         {"transcript_unwatch", UnwatchTranscript},
+         {"transcript_drain", DrainTranscript},
          {"buffers", Buffers},
          {"terminal", Attach},
          {"terminal_create", TermCreate},

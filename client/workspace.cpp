@@ -1,5 +1,6 @@
 #include "client/workspace.hpp"
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <csignal>
 #include <iterator>
@@ -11,10 +12,17 @@ namespace {
 // Both request types use the same ordered socket. Tag asynchronous reads so
 // their replies wake the UI even while it is idle between input events.
 constexpr uint64_t scroll_request_bit = uint64_t{1} << 63;
+constexpr uint64_t ping_request_bit = uint64_t{1} << 62;
 constexpr uint32_t scroll_chunk = 512, scroll_limit = 4096,
                    prefetch_margin = 64;
 using Clock = std::chrono::steady_clock;
 constexpr auto rpc_timeout = std::chrono::seconds(6);
+
+uint64_t now_ms() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                      Clock::now().time_since_epoch())
+                      .count());
+}
 
 // A full Unix listener backlog can block connect() before we have a reader.
 Fd connect_workspace(const std::string &path) {
@@ -30,6 +38,70 @@ Fd connect_workspace(const std::string &path) {
     throw Problem(ErrorCode::Invalid, "unexpected daemon uid");
   return fd;
 }
+
+void send_raw_until(int fd, const Packet &packet, Clock::time_point deadline) {
+  auto bytes = encode(packet);
+  size_t sent = 0;
+  while (sent < bytes.size()) {
+    auto remaining = deadline - Clock::now();
+    if (remaining <= Clock::duration::zero())
+      throw std::runtime_error("workspace send timed out");
+    auto n = send(fd, bytes.data() + sent, bytes.size() - sent,
+                  MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n > 0) {
+      sent += size_t(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      pollfd pfd{fd, POLLOUT, 0};
+      auto ms = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+      if (poll(&pfd, 1, int(std::min<int64_t>(ms.count(), INT_MAX))) >= 0 ||
+          errno == EINTR)
+        continue;
+    }
+    throw std::runtime_error("workspace send failed");
+  }
+}
+
+void recv_exact_until(int fd, uint8_t *dst, size_t n,
+                      Clock::time_point deadline) {
+  size_t got = 0;
+  while (got < n) {
+    auto remaining = deadline - Clock::now();
+    if (remaining <= Clock::duration::zero())
+      throw std::runtime_error("fleet bind timed out");
+    pollfd pfd{fd, POLLIN, 0};
+    auto ms = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+    int rc = poll(&pfd, 1, int(std::min<int64_t>(ms.count(), INT_MAX)));
+    if (rc < 0 && errno == EINTR)
+      continue;
+    if (rc == 0)
+      throw std::runtime_error("fleet bind timed out");
+    if (rc < 0)
+      throw std::runtime_error("fleet bind poll failed");
+    auto r = recv(fd, dst + got, n - got, MSG_DONTWAIT);
+    if (r > 0) {
+      got += size_t(r);
+      continue;
+    }
+    if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+      continue;
+    if (r == 0)
+      throw std::runtime_error("fleet bind closed");
+    throw std::runtime_error("fleet bind read failed");
+  }
+}
+
+Packet receive_raw_until(int fd, Clock::time_point deadline) {
+  uint8_t prefix[4];
+  recv_exact_until(fd, prefix, 4, deadline);
+  uint32_t size = payload_size(prefix);
+  Bytes payload(size);
+  recv_exact_until(fd, payload.data(), size, deadline);
+  return decode(payload);
+}
 } // namespace
 void Workspace::init_connection(std::stop_token stop) {
   try {
@@ -42,11 +114,27 @@ void Workspace::init_connection(std::stop_token stop) {
       return std::get<Welcome>(request_sync(Hello{revision, "side2"}));
     };
     try {
-      welcome = hello(config_server_revision);
+      welcome = hello(wire_v5_server_revision);
     } catch (const Problem &e) {
       if (e.code != ErrorCode::Version)
         throw;
-      welcome = hello(protocol_version);
+      try {
+        welcome = hello(config_server_revision);
+      } catch (const Problem &e2) {
+        if (e2.code != ErrorCode::Version)
+          throw;
+        welcome = hello(protocol_version);
+      }
+    }
+    if (welcome.version >= wire_v5_server_revision) {
+      constexpr uint64_t want_caps =
+          WireCapCompactFrames | WireCapEventReplay | WireCapTranscriptPush |
+          WireCapFleetMesh | WireCapHeartbeat;
+      auto caps = std::get<ServerCapabilities>(
+          request_sync(ClientNegotiate{want_caps, 16, 1024 * 1024, 0}));
+      server_capabilities = caps.capabilities;
+      last_event_seq = caps.current_event_seq;
+      replay_gap = caps.replay_gap;
     }
     layout = welcome.layout;
     for (const auto &t : welcome.terminals) {
@@ -76,7 +164,8 @@ void Workspace::init_connection(std::stop_token stop) {
   }
 }
 Workspace::Workspace(const std::string &path, std::function<void()> wake)
-    : socket(connect_workspace(path)), wake_ui(std::move(wake)) {
+    : socket(connect_workspace(path)), wake_ui(std::move(wake)),
+      local_socket_path(path) {
   init_connection();
 }
 Workspace::Workspace(Fd connected_fd, std::function<void()> wake,
@@ -84,6 +173,30 @@ Workspace::Workspace(Fd connected_fd, std::function<void()> wake,
     : socket(std::move(connected_fd)), bridge_pid(child_pid),
       wake_ui(std::move(wake)) {
   init_connection(stop);
+}
+std::unique_ptr<Workspace>
+Workspace::connect_fleet_peer(const std::string &local_socket_path,
+                              const std::string &peer_id,
+                              std::function<void()> wake,
+                              std::stop_token stop) {
+  if (stop.stop_requested())
+    throw std::runtime_error("workspace interrupted");
+  Fd fd = connect_workspace(local_socket_path);
+  {
+    std::stop_callback cancel(stop, [&] { shutdown(fd.fd, SHUT_RDWR); });
+    auto deadline = Clock::now() + rpc_timeout;
+    send_raw_until(fd.fd, Packet{{1}, FleetBind{peer_id}}, deadline);
+    auto reply = receive_raw_until(fd.fd, deadline);
+    if (reply.request_id.value != 1)
+      throw Problem(ErrorCode::Invalid, "unexpected fleet bind reply ID");
+    if (auto *err = std::get_if<ErrorResponse>(&reply.message))
+      throw Problem(err->code, err->message);
+    if (!std::holds_alternative<Ack>(reply.message))
+      throw Problem(ErrorCode::Invalid, "expected Ack for FleetBind");
+  }
+  if (stop.stop_requested())
+    throw std::runtime_error("workspace interrupted");
+  return std::make_unique<Workspace>(std::move(fd), std::move(wake), -1, stop);
 }
 Workspace::~Workspace() { close_transport(); }
 
@@ -136,7 +249,8 @@ void Workspace::read_loop() {
       if (!failure.empty())
         return;
       bool notify =
-          (!p.request_id.value || (p.request_id.value & scroll_request_bit)) &&
+          (!p.request_id.value ||
+           (p.request_id.value & (scroll_request_bit | ping_request_bit))) &&
           !wake_pending;
       wake_pending |= notify;
       packets.push_back(std::move(p));
@@ -240,6 +354,10 @@ Message Workspace::request_sync(Message m) {
       receive_scroll(p);
       continue;
     }
+    if (p.request_id.value & ping_request_bit) {
+      apply(p.message);
+      continue;
+    }
     if (p.request_id != id)
       throw std::runtime_error("unexpected reply ID");
     if (auto *err = std::get_if<ErrorResponse>(&p.message))
@@ -332,6 +450,16 @@ void Workspace::config_put(std::string relpath, uint64_t mtime_ms,
   std::get<Ack>(config_request(
       ConfigFilePut{std::move(relpath), mtime_ms, std::move(content)}));
 }
+std::vector<TranscriptUpdate> Workspace::drain_transcript_updates() {
+  return std::exchange(pending_transcript_updates, {});
+}
+void Workspace::send_ping() {
+  if (!(server_capabilities & WireCapHeartbeat))
+    return;
+  RequestId id{ping_request_bit | ++serial};
+  uint64_t nonce = ++ping_nonce;
+  send_until({id, Ping{nonce, now_ms()}}, Clock::now() + rpc_timeout);
+}
 Message Workspace::config_request(Message m) {
   if (welcome.version < config_server_revision)
     throw Problem(ErrorCode::Version, "daemon does not support config sync");
@@ -378,6 +506,17 @@ void Workspace::apply(Message &m) {
       proposals = std::move(p->listing);
   } else if (auto f = std::get_if<TerminalFrame>(&m)) {
     frame(std::move(*f));
+  } else if (auto cf = std::get_if<CompactTerminalFrame>(&m)) {
+    frame(unpack_frame(*cf));
+  } else if (auto ev = std::get_if<EventSeqMarker>(&m)) {
+    last_event_seq = ev->seq;
+  } else if (auto pong = std::get_if<Pong>(&m)) {
+    uint64_t now = now_ms();
+    rtt_ms = now >= pong->sent_ms
+                 ? uint32_t(std::min<uint64_t>(now - pong->sent_ms, UINT32_MAX))
+                 : 0;
+  } else if (auto tu = std::get_if<TranscriptUpdate>(&m)) {
+    pending_transcript_updates.push_back(std::move(*tu));
   } else if (auto s = std::get_if<TerminalSignal>(&m)) {
     block_cache.erase(s->session_id);
     if (s->session_id != screen.session_id) {

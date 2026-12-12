@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
+#include <chrono>
 #include <csignal>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -187,9 +189,17 @@ HostManager::HostManager(Workspace &local, std::function<void()> wake,
       on_active_changed(std::move(on_switch)),
       reaper([this](std::stop_token stop) { reap(stop); }) {
   set_local_label({});
+  if ((local_ws.server_capabilities & WireCapFleetMesh) != 0 &&
+      !local_ws.local_socket_path.empty()) {
+    fleet_watcher =
+        std::jthread([this](std::stop_token stop) { watch_fleet(stop); });
+  }
 }
 
 HostManager::~HostManager() {
+  fleet_watcher.request_stop();
+  if (fleet_watcher.joinable())
+    fleet_watcher.join();
   for (auto &r : remotes) {
     r->cancel();
     retire(std::move(r));
@@ -197,6 +207,96 @@ HostManager::~HostManager() {
   // Drain and join while the wake callback and local workspace are still live.
   reaper.request_stop();
   reaper.join();
+}
+
+bool HostManager::use_fleet_mesh(const HostSpec &spec) const {
+  return (local_ws.server_capabilities & WireCapFleetMesh) != 0 &&
+         !local_ws.local_socket_path.empty() && spec.cmd.empty();
+}
+
+void HostManager::watch_fleet(std::stop_token stop) {
+  const std::string sock_path = local_ws.local_socket_path;
+  auto wake = wake_ui;
+  auto sleep_cancel = [&](int total_ms) {
+    for (int elapsed = 0; elapsed < total_ms && !stop.stop_requested();
+         elapsed += 100) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  };
+
+  while (!stop.stop_requested()) {
+    try {
+      Fd sock = connect_local(sock_path);
+      std::stop_callback stop_cb(
+          stop, [fd = sock.fd] { shutdown(fd, SHUT_RDWR); });
+      uint64_t seq = 0;
+      auto send_req = [&](Message m) {
+        uint64_t id = ++seq;
+        send_packet(sock.fd, {{id}, std::move(m)});
+        return id;
+      };
+      auto apply_peer = [&](const FleetPeerInfo &p) {
+        {
+          std::lock_guard lock(fleet_mu);
+          fleet_peers[p.id] = p;
+        }
+        if (wake)
+          wake();
+      };
+      auto apply_listing = [&](const FleetPeersListing &listing) {
+        {
+          std::lock_guard lock(fleet_mu);
+          fleet_peers.clear();
+          for (const auto &p : listing.peers)
+            fleet_peers[p.id] = p;
+        }
+        if (wake)
+          wake();
+      };
+
+      uint64_t hello_id =
+          send_req(Hello{wire_v5_server_revision, "side2-fleet-watch"});
+      for (;;) {
+        auto pkt = receive_packet(sock.fd);
+        if (pkt.request_id.value == hello_id) {
+          if (std::holds_alternative<ErrorResponse>(pkt.message))
+            return; // daemon does not support v5
+          break;
+        }
+      }
+
+      send_req(FleetPeersList{});
+      while (!stop.stop_requested()) {
+        pollfd pfd{sock.fd, POLLIN, 0};
+        int rc = poll(&pfd, 1, 5000);
+        if (stop.stop_requested())
+          return;
+        if (rc < 0) {
+          if (errno == EINTR)
+            continue;
+          break;
+        }
+        if (rc == 0) {
+          send_req(FleetPeersList{});
+          continue;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+          break;
+        if (pfd.revents & POLLIN) {
+          auto pkt = receive_packet(sock.fd);
+          if (auto *u = std::get_if<FleetPeerUpdated>(&pkt.message)) {
+            apply_peer(u->peer);
+          } else if (auto *l = std::get_if<FleetPeersListing>(&pkt.message)) {
+            apply_listing(*l);
+          }
+        }
+      }
+    } catch (...) {
+      if (stop.stop_requested())
+        return;
+      sleep_cancel(1000);
+    }
+  }
 }
 
 HostManager::Remote *HostManager::find(const std::string &id) {
@@ -224,8 +324,146 @@ void HostManager::start_connect(Remote &r) {
     r.attempt_done = false;
     r.pending_ws.reset();
     r.pending_error.clear();
+    r.pending_target.clear();
+    r.pending_transport.clear();
+    r.pending_rtt_ms = 0;
   }
   HostSpec spec = r.spec;
+  bool fleet = use_fleet_mesh(spec);
+  std::string sock_path = fleet ? local_ws.local_socket_path : std::string{};
+  auto wake = wake_ui;
+
+  if (fleet) {
+    r.connector = std::jthread([&r, spec = std::move(spec),
+                                sock_path = std::move(sock_path),
+                                wake = std::move(wake)](std::stop_token stop) {
+      std::unique_ptr<Workspace> created;
+      std::string err, used, used_transport;
+      uint32_t used_rtt = 0;
+      std::string last_peer_err;
+      try {
+        bool ready_to_bind = false;
+        {
+          Fd probe = connect_local(sock_path);
+          std::stop_callback stop_probe(
+              stop, [fd = probe.fd] { shutdown(fd, SHUT_RDWR); });
+          uint64_t seq = 0;
+          auto call_probe = [&](Message m) -> Message {
+            uint64_t id = ++seq;
+            send_packet(probe.fd, {{id}, std::move(m)});
+            for (;;) {
+              auto pkt = receive_packet(probe.fd);
+              if (pkt.request_id.value != id)
+                continue;
+              if (auto *e = std::get_if<ErrorResponse>(&pkt.message))
+                throw Problem(e->code, e->message);
+              return std::move(pkt.message);
+            }
+          };
+          std::get<Welcome>(
+              call_probe(Hello{wire_v5_server_revision, "side2-fleet-connect"}));
+
+          bool upserted = false;
+          bool reconnected = false;
+          auto deadline =
+              std::chrono::steady_clock::now() + std::chrono::seconds(12);
+          while (!stop.stop_requested() &&
+                 std::chrono::steady_clock::now() < deadline) {
+            auto listing =
+                std::get<FleetPeersListing>(call_probe(FleetPeersList{}));
+            const FleetPeerInfo *found = nullptr;
+            for (const auto &p : listing.peers) {
+              if (p.id == spec.id) {
+                found = &p;
+                break;
+              }
+            }
+            if (!found) {
+              if (!upserted) {
+                upserted = true;
+                FleetPeerSpec fspec{spec.id, spec.label, spec.ssh,
+                                    spec.ssh_fallbacks, {}, true};
+                call_probe(FleetPeerUpsert{std::move(fspec)});
+                continue;
+              }
+              err = "fleet peer not registered";
+              break;
+            }
+            if (!found->error.empty())
+              last_peer_err = found->error;
+            if (found->state == FleetPeerState::Connected) {
+              used = found->active_target;
+              used_transport = found->transport;
+              used_rtt = found->rtt_ms;
+              ready_to_bind = true;
+              break;
+            }
+            if (found->state == FleetPeerState::Reconnecting &&
+                !found->error.empty()) {
+              err = found->error;
+              break;
+            }
+            if (found->state == FleetPeerState::Disconnected) {
+              if (!found->error.empty()) {
+                err = found->error;
+                break;
+              }
+              if (!reconnected) {
+                reconnected = true;
+                call_probe(FleetPeerReconnect{spec.id});
+                continue;
+              }
+              err = "peer disconnected";
+              break;
+            }
+
+            pollfd pfd{probe.fd, POLLIN, 0};
+            int rc = poll(&pfd, 1, 200);
+            if (rc > 0 && (pfd.revents & POLLIN)) {
+              // Drain push(es) so the next loop immediately sees the update.
+              auto pkt = receive_packet(probe.fd);
+              (void)pkt;
+            } else if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP))) {
+              err = "local daemon connection closed";
+              break;
+            }
+          }
+        }
+        if (ready_to_bind && !stop.stop_requested()) {
+          auto ws =
+              Workspace::connect_fleet_peer(sock_path, spec.id, wake, stop);
+          std::stop_callback cancel(
+              stop, [ptr = ws.get()] { ptr->interrupt(); });
+          ws->prompts =
+              std::get<PromptListing>(ws->request(PromptsRead{})).prompts;
+          created = std::move(ws);
+        }
+        if (!created && err.empty())
+          err = last_peer_err.empty() ? "timed out waiting for fleet peer"
+                                      : last_peer_err;
+      } catch (const std::exception &e) {
+        if (!stop.stop_requested())
+          err = e.what();
+      }
+      if (created)
+        err.clear();
+      {
+        std::lock_guard lock(r.pending_mu);
+        if (stop.stop_requested())
+          return;
+        r.pending_ws = std::move(created);
+        r.pending_error = std::move(err);
+        r.pending_target = std::move(used);
+        r.pending_transport = std::move(used_transport);
+        r.pending_rtt_ms = used_rtt;
+        r.attempt_done = true;
+      }
+      if (wake)
+        wake();
+    });
+    return;
+  }
+
   // One attempt tries the primary and then every fallback before backing
   // off, so a laptop off the home LAN reaches the host over Tailscale within
   // seconds, and returns to the LAN path on the next reconnect once home.
@@ -243,7 +481,6 @@ void HostManager::start_connect(Remote &r) {
   } else {
     targets.push_back({}); // direct bridge command
   }
-  auto wake = wake_ui;
   r.connector = std::jthread([&r, spec = std::move(spec), targets = std::move(targets),
                               wake = std::move(wake)](std::stop_token stop) {
     std::unique_ptr<Workspace> created;
@@ -295,6 +532,16 @@ void HostManager::add(HostSpec spec) {
     return;
   if (spec.label.empty())
     spec.label = spec.id;
+  auto mirror_upsert = [&](const HostSpec &s) {
+    if (!use_fleet_mesh(s))
+      return;
+    try {
+      FleetPeerSpec fspec{s.id, s.label, s.ssh, s.ssh_fallbacks, {},
+                          s.auto_connect};
+      local_ws.request(FleetPeerUpsert{std::move(fspec)});
+    } catch (...) {
+    }
+  };
   if (auto *existing = find(spec.id)) {
     if (existing->spec.ssh != spec.ssh || existing->spec.cmd != spec.cmd) {
       remove(spec.id);
@@ -302,6 +549,7 @@ void HostManager::add(HostSpec spec) {
       return;
     }
     existing->spec = std::move(spec);
+    mirror_upsert(existing->spec);
     if (existing->spec.auto_connect && existing->status == HostStatus::Disconnected)
       start_connect(*existing);
     return;
@@ -310,6 +558,7 @@ void HostManager::add(HostSpec spec) {
   r->spec = std::move(spec);
   auto *ptr = r.get();
   remotes.push_back(std::move(r));
+  mirror_upsert(ptr->spec);
   if (ptr->spec.auto_connect)
     start_connect(*ptr);
 }
@@ -323,6 +572,12 @@ void HostManager::remove(const std::string &id) {
     return;
   auto removed = std::move(*it);
   remotes.erase(it);
+  if (use_fleet_mesh(removed->spec)) {
+    try {
+      local_ws.request(FleetPeerRemove{id});
+    } catch (...) {
+    }
+  }
   removed->cancel();
   if (current_id == id) {
     current_id = "local";
@@ -367,6 +622,12 @@ void HostManager::reconnect(const std::string &id) {
     // the old workspace before the connector can replace it.
     notify_disconnect(id, r->ws->error_text());
   }
+  if (use_fleet_mesh(r->spec)) {
+    try {
+      local_ws.request(FleetPeerReconnect{id});
+    } catch (...) {
+    }
+  }
   r->backoff_ms = 1000;
   r->next_retry_ns = 0;
   if (!r->connector.joinable())
@@ -383,6 +644,7 @@ void HostManager::notify_disconnect(const std::string &id,
   r->ws->interrupt();
   auto old = std::move(r->ws);
   r->stderr_fd = Fd{};
+  r->rtt_ms = 0;
   r->status = HostStatus::Reconnecting;
   r->backoff_ms = 1000;
   r->next_retry_ns = now + uint64_t(r->backoff_ms) * 1000000ull;
@@ -414,13 +676,16 @@ int HostManager::tick() {
     if (done) {
       retire(std::move(r.connector));
       std::unique_ptr<Workspace> ws;
-      std::string err, target;
+      std::string err, target, transport;
+      uint32_t rtt_ms = 0;
       Fd errors;
       {
         std::lock_guard lock(r.pending_mu);
         ws = std::move(r.pending_ws);
         err = std::move(r.pending_error);
         target = std::move(r.pending_target);
+        transport = std::move(r.pending_transport);
+        rtt_ms = r.pending_rtt_ms;
         errors = std::move(r.pending_stderr);
         r.attempt_done = false;
       }
@@ -428,16 +693,44 @@ int HostManager::tick() {
         r.ws = std::move(ws);
         r.stderr_fd = std::move(errors);
         r.active_target = target;
-        r.transport = r.spec.cmd.empty() ? classify_transport(target) : "custom";
+        r.transport = !transport.empty()
+                          ? transport
+                          : (r.spec.cmd.empty() ? classify_transport(target)
+                                                : "custom");
+        r.rtt_ms = rtt_ms;
         r.status = HostStatus::Connected;
         r.error.clear();
         r.backoff_ms = 1000;
         r.next_retry_ns = 0;
       } else {
         r.error = err.empty() ? "connection failed" : err;
+        r.rtt_ms = 0;
         r.status = HostStatus::Reconnecting;
         r.next_retry_ns = now + uint64_t(r.backoff_ms) * 1000000ull;
         r.backoff_ms = next_backoff(r.backoff_ms);
+      }
+    }
+
+    // 1b. Refresh RTT / transport / active target from daemon FleetMesh mirror
+    if (use_fleet_mesh(r.spec)) {
+      std::optional<FleetPeerInfo> snap;
+      {
+        std::lock_guard lock(fleet_mu);
+        if (auto it = fleet_peers.find(r.spec.id); it != fleet_peers.end())
+          snap = it->second;
+      }
+      if (snap) {
+        if (r.status == HostStatus::Connected) {
+          r.rtt_ms = snap->rtt_ms;
+          if (!snap->active_target.empty())
+            r.active_target = snap->active_target;
+          if (!snap->transport.empty())
+            r.transport = snap->transport;
+        } else if (r.status == HostStatus::Reconnecting &&
+                   !r.connector.joinable() &&
+                   snap->state == FleetPeerState::Connected) {
+          r.next_retry_ns = now;
+        }
       }
     }
 
@@ -494,14 +787,14 @@ std::vector<HostInfo> HostManager::list() const {
   std::vector<HostInfo> out;
   out.push_back({"local", local_label, "", "", HostStatus::Connected,
                  current_id == "local", local_ws.space_state.spaces.size(), {},
-                 "", "local"});
+                 "", "local", 0});
   for (const auto &r : remotes) {
     bool live = r->status == HostStatus::Connected && r->ws;
     out.push_back({r->spec.id, r->spec.label, r->spec.ssh, r->error, r->status,
                    current_id == r->spec.id,
                    r->ws ? r->ws->space_state.spaces.size() : 0,
                    r->spec.ssh_fallbacks, live ? r->active_target : "",
-                   live ? r->transport : ""});
+                   live ? r->transport : "", live ? r->rtt_ms : 0});
   }
   return out;
 }

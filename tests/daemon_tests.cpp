@@ -182,14 +182,381 @@ void codec(Fixture &f) {
             ErrorCode::Limit,
         "oversized frame");
   Client fresh(f.socket);
-  check(fresh.welcome.version == config_server_revision,
+  check(fresh.welcome.version == wire_v5_server_revision,
         "v1 client receives advertised extension revision");
   for (auto revision : {fold_server_revision, transcript_server_revision,
-                        config_server_revision}) {
+                        config_server_revision, wire_v5_server_revision}) {
     Client extended(f.socket, revision);
-    check(extended.welcome.version == config_server_revision,
+    check(extended.welcome.version == wire_v5_server_revision,
           "Hello accepts each additive revision");
   }
+
+  // Thorough pack_frame / unpack_frame codec coverage.
+  {
+    Color def{};
+    Color pal{ColorTag::Palette, 202, 0, 0, 0};
+    Color rgb_fg{ColorTag::RGB, 0, 120, 220, 90};
+    Color rgb_bg{ColorTag::RGB, 0, 18, 22, 30};
+
+    TerminalFrame orig;
+    orig.session_id = SessionId{7};
+    orig.generation = Generation{42};
+    orig.is_full_snapshot = true;
+    orig.cols = 20;
+    orig.rows = 2;
+    orig.active_screen = 1;
+    orig.cursor = Cursor{5, 1, true, 2};
+
+    Row r0{0, {}};
+    // Mode 0: empty cells run
+    for (int i = 0; i < 3; ++i)
+      r0.cells.push_back(Cell{{}, def, rgb_bg, 0, 0, 0});
+    // Mode 1: ASCII space run
+    for (int i = 0; i < 4; ++i)
+      r0.cells.push_back(Cell{{0x20}, rgb_fg, rgb_bg, Bold, 0, 0});
+    // Mode 2: ASCII run + UTF-8 multibyte
+    for (uint32_t cp : {uint32_t('H'), uint32_t('i'), uint32_t('!'),
+                        uint32_t(0xe9), uint32_t(0x2500)})
+      r0.cells.push_back(Cell{{cp}, rgb_fg, def, Italic, 1, 0});
+    // CJK wide lead + continuation cell
+    r0.cells.push_back(Cell{{0x754c}, pal, def, 0, 0, 1});
+    r0.cells.push_back(Cell{{}, pal, def, 0, 0, 2});
+    // Mode 3: combining grapheme cluster + repeated multi-codepoint emoji ZWJ
+    r0.cells.push_back(Cell{{0x65, 0x0301}, def, def, 0, 0, 0});
+    r0.cells.push_back(
+        Cell{{0x1f468, 0x200d, 0x1f4bb}, def, def, Inverse | Strike, 0, 1});
+    r0.cells.push_back(
+        Cell{{0x1f468, 0x200d, 0x1f4bb}, def, def, Inverse | Strike, 0, 1});
+    r0.cells.push_back(Cell{{}, def, def, 0, 0, 2});
+    r0.cells.push_back(Cell{{0x20}, def, def, Faint, 0, 0});
+
+    Row r1{1, {}};
+    for (int i = 0; i < 20; ++i) {
+      if (i < 8)
+        r1.cells.push_back(
+            Cell{{uint32_t('a' + i)}, rgb_fg, rgb_bg, Bold | Italic, 2, 0});
+      else if (i < 14)
+        r1.cells.push_back(Cell{{0x20}, pal, rgb_bg, Inverse, 0, 0});
+      else
+        r1.cells.push_back(Cell{{}, def, def, 0, 0, 0});
+    }
+    orig.changed = {r0, r1};
+
+    auto packed = pack_frame(orig);
+    auto packed_wire = encode({{}, packed});
+    auto decoded = decode(std::span(packed_wire).subspan(4));
+    auto unpacked = unpack_frame(std::get<CompactTerminalFrame>(decoded.message));
+    check(unpacked.session_id == orig.session_id &&
+              unpacked.generation == orig.generation &&
+              unpacked.is_full_snapshot == orig.is_full_snapshot &&
+              unpacked.cols == orig.cols && unpacked.rows == orig.rows &&
+              unpacked.active_screen == orig.active_screen &&
+              unpacked.cursor == orig.cursor &&
+              unpacked.changed == orig.changed,
+          "pack_frame/unpack_frame bit-for-bit equality");
+
+    // Realistic 160x48 screen compression ratio check (>= 5x smaller than raw).
+    TerminalFrame screen160;
+    screen160.session_id = SessionId{11};
+    screen160.generation = Generation{100};
+    screen160.is_full_snapshot = true;
+    screen160.cols = 160;
+    screen160.rows = 48;
+    screen160.cursor = Cursor{12, 46, true, 1};
+    screen160.changed.reserve(48);
+    for (uint32_t y = 0; y < 48; ++y) {
+      Row row{y, {}};
+      row.cells.reserve(160);
+      if (y == 47) {
+        std::string status =
+            " NORMAL | daemon/server.cpp | utf-8 | 160x48 | wire v5 ";
+        for (uint16_t x = 0; x < 160; ++x) {
+          uint32_t cp = x < status.size() ? uint8_t(status[x]) : 0x20;
+          row.cells.push_back(Cell{{cp}, pal, rgb_bg, Inverse, 0, 0});
+        }
+      } else {
+        std::string line =
+            "  [" + std::to_string(y) + "] side2d: compact frame test line";
+        for (uint16_t x = 0; x < 160; ++x) {
+          if (x < 8 && x < line.size())
+            row.cells.push_back(
+                Cell{{uint8_t(line[x])}, rgb_fg, def, Bold, 0, 0});
+          else if (x < line.size())
+            row.cells.push_back(Cell{{uint8_t(line[x])}, def, def, 0, 0, 0});
+          else if (x < 100)
+            row.cells.push_back(Cell{{0x20}, def, def, 0, 0, 0});
+          else
+            row.cells.push_back(Cell{{}, def, def, 0, 0, 0});
+        }
+      }
+      screen160.changed.push_back(std::move(row));
+    }
+    auto compact160 = pack_frame(screen160);
+    auto unpacked160 = unpack_frame(compact160);
+    check(unpacked160.changed == screen160.changed,
+          "160x48 pack_frame/unpack_frame exact match");
+    auto raw_bytes = encode({{}, screen160});
+    auto compact_bytes = encode({{}, compact160});
+    check(raw_bytes.size() >= compact_bytes.size() * 5,
+          "compact 160x48 frame is at least 5x smaller than raw TerminalFrame");
+  }
+}
+
+void wire_v5(Fixture &f, const std::string &daemon_exe) {
+  Client a(f.socket, wire_v5_server_revision);
+  check(a.welcome.version == wire_v5_server_revision,
+        "wire_v5 welcome advertises revision 5");
+
+  constexpr uint64_t core_caps =
+      WireCapCompactFrames | WireCapEventReplay | WireCapHeartbeat;
+  auto caps = a.call<ServerCapabilities>(
+      ClientNegotiate{core_caps | (uint64_t{1} << 60), 0, 0, 0});
+  check((caps.capabilities & core_caps) == core_caps,
+        "negotiated core v5 capabilities");
+  check((caps.capabilities & (uint64_t{1} << 60)) == 0,
+        "unknown capability bits masked out");
+  check(!caps.replay_gap, "initial negotiate has no replay gap");
+
+  // Attached client with WireCapCompactFrames receives CompactTerminalFrame.
+  auto created = a.call<TerminalCreated>(TerminalCreate{
+      80,
+      24,
+      f.root,
+      {"/bin/sh", "-c",
+       "stty -echo; printf 'V5_READY\\n'; read line; printf "
+       "'COMPACT_V5:%s\\n' \"$line\"; read line"}});
+  auto sid = created.session_id;
+  if (!contains(created.frame, "V5_READY")) {
+    a.push<CompactTerminalFrame>([&](const CompactTerminalFrame &c) {
+      return c.session_id == sid && contains(unpack_frame(c), "V5_READY");
+    });
+  }
+  a.call<Ack>(TerminalInputBytes{sid, "hello\n"});
+  auto cf = a.push<CompactTerminalFrame>([&](const CompactTerminalFrame &c) {
+    if (c.session_id != sid)
+      return false;
+    auto tf = unpack_frame(c);
+    return contains(tf, "COMPACT_V5:hello");
+  });
+  auto unpacked = unpack_frame(cf);
+  check(unpacked.session_id == sid && unpacked.cols == 80 &&
+            unpacked.rows == 24 && contains(unpacked, "COMPACT_V5:hello"),
+        "CompactTerminalFrame unpacked expected output");
+
+  // Ping -> Pong returns matching nonce and valid event_seq.
+  auto pong = a.call<Pong>(Ping{0x123456789abcULL, 987654ULL});
+  check(pong.nonce == 0x123456789abcULL && pong.sent_ms == 987654ULL &&
+            pong.server_ms > 0 && pong.event_seq >= caps.current_event_seq,
+        "Ping/Pong nonce, timestamp and event_seq");
+
+  // Event replay: emit a workspace change after old_seq and resume from Client B.
+  uint64_t old_seq = pong.event_seq;
+  auto sp = a.call<SpaceState>(SpaceCreate{"replay-space", f.root, {}, ""});
+  auto marker = a.push<EventSeqMarker>(
+      [&](const EventSeqMarker &m) { return m.seq > old_seq; });
+  check(marker.seq > old_seq, "live EventSeqMarker advances after SpaceCreate");
+
+  {
+    Client b(f.socket, wire_v5_server_revision);
+    auto b_caps = b.call<ServerCapabilities>(
+        ClientNegotiate{core_caps, 16, 1024 * 1024, old_seq});
+    check(!b_caps.replay_gap && b_caps.current_event_seq >= marker.seq,
+          "Client B resumes cleanly without replay gap");
+    auto ws_ev =
+        b.push<WorkspaceStateUpdated>([&](const WorkspaceStateUpdated &ev) {
+          for (const auto &s : ev.state.spaces)
+            if (s.space_id == sp.space_id && s.name == "replay-space")
+              return true;
+          return false;
+        });
+    check(!ws_ev.state.spaces.empty(), "replayed WorkspaceStateUpdated");
+    auto b_marker = b.push<EventSeqMarker>(
+        [&](const EventSeqMarker &m) { return m.seq >= b_caps.current_event_seq; });
+    check(b_marker.seq == b_caps.current_event_seq,
+          "replayed EventSeqMarker reaches current_event_seq");
+  }
+
+  // Overflow the 512-entry replay ring and verify replay_gap == true for stale seq.
+  uint64_t stale_seq = old_seq;
+  for (uint64_t i = 1; i <= 520; ++i) {
+    a.call<AgentStatusUpdate>(AgentReport{
+        sid, AgentState::Working, "hook", "tick", "claude", "sess-v5", i});
+    a.pushes.clear();
+  }
+  {
+    Client c(f.socket, wire_v5_server_revision);
+    auto c_caps = c.call<ServerCapabilities>(
+        ClientNegotiate{core_caps, 16, 1024 * 1024, stale_seq});
+    check(c_caps.replay_gap, "stale resume_event_seq after >512 events sets replay_gap");
+    check(c_caps.oldest_event_seq > stale_seq + 1 &&
+              c_caps.current_event_seq >= stale_seq + 520,
+          "ring bounds advanced past stale_seq");
+
+    // Boundary check: oldest_event_seq - 1 is still exact-resumable (no gap).
+    Client d(f.socket, wire_v5_server_revision);
+    auto d_caps = d.call<ServerCapabilities>(ClientNegotiate{
+        core_caps, 16, 1024 * 1024, c_caps.oldest_event_seq - 1});
+    check(!d_caps.replay_gap, "oldest_event_seq - 1 resumes without gap");
+
+    // Future sequence number reports replay_gap.
+    Client e(f.socket, wire_v5_server_revision);
+    auto e_caps = e.call<ServerCapabilities>(ClientNegotiate{
+        core_caps, 16, 1024 * 1024, c_caps.current_event_seq + 1});
+    check(e_caps.replay_gap, "future resume_event_seq sets replay_gap");
+  }
+
+  // Wired TranscriptWatch push via inotify + path allowlist enforcement.
+  {
+    auto bad_tw = a.request(TranscriptWatch{"/tmp/nonexistent", 0, 1024});
+    auto *tw_err = std::get_if<ErrorResponse>(&bad_tw);
+    check(tw_err && tw_err->code == ErrorCode::Invalid,
+          "TranscriptWatch rejects paths outside allowlist");
+
+    fs::path tdir = fs::path(f.root) / ".claude/projects/demo";
+    fs::create_directories(tdir);
+    fs::path tfile = tdir / "sess.jsonl";
+    {
+      std::ofstream out(tfile);
+      out << "{\"msg\":\"one\"}\n";
+    }
+    Client twc(f.socket, wire_v5_server_revision);
+    (void)twc.call<ServerCapabilities>(ClientNegotiate{
+        WireCapTranscriptPush | WireCapHeartbeat, 16, 1024 * 1024, 0});
+    auto init_upd = twc.call<TranscriptUpdate>(
+        TranscriptWatch{tfile.string(), 0, 65536});
+    check(init_upd.data == "{\"msg\":\"one\"}\n" &&
+              init_upd.next_offset == init_upd.data.size(),
+          "TranscriptWatch returns initial data");
+    {
+      std::ofstream out(tfile, std::ios::app);
+      out << "{\"msg\":\"two\"}\n";
+    }
+    auto pushed = twc.push<TranscriptUpdate>([&](const TranscriptUpdate &u) {
+      return u.path == tfile.string() && u.data.find("\"two\"") != std::string::npos;
+    });
+    check(pushed.data == "{\"msg\":\"two\"}\n" &&
+              pushed.next_offset == init_upd.next_offset + pushed.data.size(),
+          "TranscriptWatch pushes appended bytes via inotify");
+    twc.call<Ack>(TranscriptUnwatch{tfile.string()});
+  }
+
+  // Wired FleetMesh + FleetBind multiplexer between two real daemons.
+  Fixture peer_f(daemon_exe, false, true);
+  Client peer_direct(peer_f.socket, wire_v5_server_revision);
+  auto peer_space = peer_direct.call<SpaceState>(
+      SpaceCreate{"remote-space", "/tmp", {}, ""});
+  {
+    Client fc(f.socket, wire_v5_server_revision);
+    auto fcaps = fc.call<ServerCapabilities>(ClientNegotiate{
+        WireCapFleetMesh | WireCapCompactFrames | WireCapHeartbeat, 16,
+        1024 * 1024, 0});
+    check((fcaps.capabilities & WireCapFleetMesh) != 0,
+          "FleetMesh capability negotiated");
+    check(fc.call<FleetPeersListing>(FleetPeersList{}).peers.empty(),
+          "initial fleet peer list is empty");
+    FleetPeerSpec spec;
+    spec.id = "peer1";
+    spec.label = "Peer One";
+    spec.cmd = {daemon_exe, "ctl", "--socket", peer_f.socket, "connect"};
+    spec.auto_connect = true;
+    fc.call<Ack>(FleetPeerUpsert{spec});
+
+    bool connected = false;
+    for (int i = 0; i < 80; ++i) {
+      auto listing = fc.call<FleetPeersListing>(FleetPeersList{});
+      for (const auto &p : listing.peers) {
+        if (p.id == "peer1" && p.state == FleetPeerState::Connected &&
+            p.daemon_id == peer_direct.welcome.daemon_id) {
+          connected = true;
+          break;
+        }
+      }
+      if (connected)
+        break;
+      std::this_thread::sleep_for(50ms);
+    }
+    check(connected, "FleetMesh connected to peer1 via shared pipe");
+
+    // Two independent FleetBind local clients share the single upstream peer pipe.
+    auto open_bound = [&]() {
+      Fd fd = connect_local(f.socket);
+      send_packet(fd.fd, {{1}, FleetBind{"peer1"}});
+      auto ack = receive_packet(fd.fd);
+      check(ack.request_id.value == 1 &&
+                std::holds_alternative<Ack>(ack.message),
+            "FleetBind succeeds");
+      send_packet(fd.fd, {{2}, Hello{wire_v5_server_revision, "bound-test"}});
+      auto wel = receive_packet(fd.fd);
+      check(wel.request_id.value == 2 &&
+                std::holds_alternative<Welcome>(wel.message),
+            "FleetBind synthesizes peer Welcome");
+      auto &w = std::get<Welcome>(wel.message);
+      check(w.daemon_id == peer_direct.welcome.daemon_id,
+            "FleetBind Welcome carries remote daemon_id");
+      return fd;
+    };
+    Fd b1 = open_bound();
+    Fd b2 = open_bound();
+    send_packet(b1.fd, {{3}, WorkspaceGet{}});
+    send_packet(b2.fd, {{4}, WorkspaceGet{}});
+    auto r1 = receive_packet(b1.fd);
+    auto r2 = receive_packet(b2.fd);
+    check(r1.request_id.value == 3 &&
+              std::holds_alternative<WorkspaceState>(r1.message),
+          "FleetBind client 1 gets remote WorkspaceState");
+    check(r2.request_id.value == 4 &&
+              std::holds_alternative<WorkspaceState>(r2.message),
+          "FleetBind client 2 gets remote WorkspaceState");
+    bool saw_remote_space = false;
+    for (const auto &sp : std::get<WorkspaceState>(r1.message).spaces)
+      if (sp.space_id == peer_space.space_id && sp.name == "remote-space")
+        saw_remote_space = true;
+    check(saw_remote_space, "FleetBind exposes remote daemon spaces");
+
+#ifdef SIDE2_TEST_DESKTOP
+    {
+      auto fws = ui::Workspace::connect_fleet_peer(f.socket, "peer1", [] {});
+      check(fws && fws->healthy() &&
+                fws->welcome.daemon_id == peer_direct.welcome.daemon_id,
+            "ui::Workspace::connect_fleet_peer binds cleanly to peer1");
+    }
+#endif
+    fc.call<Ack>(FleetPeerRemove{"peer1"});
+    check(fc.call<FleetPeersListing>(FleetPeersList{}).peers.empty(),
+          "FleetPeerRemove cleans up peer1");
+  }
+
+#ifdef SIDE2_TEST_DESKTOP
+  {
+    ui::Workspace ws(f.socket, [] {});
+    check(ws.local_socket_path == f.socket, "Workspace records local_socket_path");
+    check(ws.welcome.version == wire_v5_server_revision,
+          "Workspace negotiates v5");
+    check((ws.server_capabilities & core_caps) == core_caps,
+          "Workspace records negotiated server_capabilities");
+    check(!ws.replay_gap && ws.last_event_seq >= stale_seq + 520,
+          "Workspace records initial event_seq and replay_gap");
+    ws.rtt_ms = 999999;
+    ws.send_ping();
+    ws.request(TerminalList{});
+    check(ws.rtt_ms < 5000, "Workspace send_ping updates rtt_ms");
+    check(ws.drain_transcript_updates().empty(),
+          "Workspace drain_transcript_updates initially empty");
+    bool fleet_missing = false;
+    try {
+      (void)ui::Workspace::connect_fleet_peer(f.socket, "unknown-peer", [] {});
+    } catch (const Problem &p) {
+      fleet_missing = p.code == ErrorCode::Missing;
+    }
+    check(fleet_missing, "connect_fleet_peer surfaces unknown peer Missing");
+  }
+#endif
+
+  a.call<Ack>(TerminalInputBytes{sid, "\n"});
+  check(a.push<TerminalExited>([&](const TerminalExited &e) {
+           return e.session_id == sid;
+         }).exit_code == 0,
+        "wire_v5 shell exited cleanly");
 }
 
 void config_sync(Fixture &f) {
@@ -2013,7 +2380,7 @@ int main(int argc, char **argv) {
                   suite == "holder_self_rebuild" ||
                   suite == "holder_auto_reconnect",
               suite == "config_sync" || suite == "codec" ||
-                  suite == "indicators_and_resume");
+                  suite == "indicators_and_resume" || suite == "wire_v5");
     if (suite == "lsp")
       lsp(f);
     else if (suite == "proposals_and_disk")
@@ -2023,7 +2390,9 @@ int main(int argc, char **argv) {
     else if (suite == "codec") {
       codec(f);
       config_sync(f);
-    } else if (suite == "config_sync")
+    } else if (suite == "wire_v5")
+      wire_v5(f, daemon_exe);
+    else if (suite == "config_sync")
       config_sync(f);
     else if (suite == "terminal")
       terminal(f, fs::canonical("/proc/self/exe"));

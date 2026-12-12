@@ -41,6 +41,7 @@ local SELF_PATH = (SIDE2_UI_DIR or "lua/ui") .. "/panes/harness_view.lua"
 local POLL_MS = 300          -- local transcript polls
 local REMOTE_IDLE_MS = 350   -- daemon (transcript_tail) polls while the agent is idle
 local REMOTE_BUSY_MS = 150   -- ... while it is working or catching up
+local PUSH_FALLBACK_MS = 5000 -- slow safety fallback / re-watch check when push-watched
 local RERESOLVE_S = 5
 local REMOTE_RERESOLVE_S = 10
 
@@ -48,6 +49,7 @@ local shared = side2._harness_ui or {}
 side2._harness_ui = shared
 shared.views = shared.views or {}       -- sid -> {mode = "chat" | "raw"}
 shared.readers = shared.readers or {}   -- sid -> {key, harness, path, how, reader, tried}
+shared.watched = shared.watched or {}   -- "host\0path" -> refcount of active push watches
 shared.overrides = shared.overrides or {} -- sid -> transcript path (tests / manual)
 shared.seen = shared.seen or {}         -- sids drawn since the last poll tick
 shared.pill_rects = shared.pill_rects or {} -- sid -> raw-mode Chat/Terminal pill rect
@@ -148,6 +150,9 @@ local function state_fn(name)
 end
 
 local function has_remote_tail() return state_fn("transcript_tail") ~= nil end
+local function has_transcript_push()
+    return state_fn("transcript_watch") ~= nil and state_fn("transcript_drain") ~= nil
+end
 
 -- Status line feedback (keymap bar) + remembered for tests.
 local function notify(msg)
@@ -270,10 +275,13 @@ function M.is_active(sid, node, summary)
     return shared.forced[sid] == true or M.should_offer(node, summary)
 end
 
+local unwatch_rs -- forward declared for mode/picker/override cleanup
+
 -- Inline picker / manual choice.
 function M.pick(sid, harness)
     harness = HT.canonical(harness)
     shared.picked[sid] = harness
+    if unwatch_rs then unwatch_rs(shared.readers[sid]) end
     shared.readers[sid] = nil
     if harness then
         shared.forced[sid] = nil
@@ -283,8 +291,10 @@ function M.pick(sid, harness)
 end
 
 function M.set_mode(sid, mode)
-    view(sid).mode = mode == "chat" and "chat" or "raw"
-    return view(sid).mode
+    local next_mode = mode == "chat" and "chat" or "raw"
+    view(sid).mode = next_mode
+    if next_mode ~= "chat" and unwatch_rs then unwatch_rs(shared.readers[sid]) end
+    return next_mode
 end
 
 function M.mode(sid) return view(sid).mode end
@@ -292,12 +302,23 @@ function M.mode(sid) return view(sid).mode end
 function M.toggle(sid)
     local v = view(sid)
     v.mode = v.mode == "chat" and "raw" or "chat"
+    if v.mode ~= "chat" and unwatch_rs then unwatch_rs(shared.readers[sid]) end
     return v.mode
 end
 
 -- Test / manual hooks.
-function M.set_override(sid, path) shared.overrides[sid] = path; shared.readers[sid] = nil end
-function M.set_home(path) shared.home = path; shared.readers = {} end
+function M.set_override(sid, path)
+    if unwatch_rs then unwatch_rs(shared.readers[sid]) end
+    shared.overrides[sid] = path
+    shared.readers[sid] = nil
+end
+function M.set_home(path)
+    if unwatch_rs then
+        for _, rs in pairs(shared.readers) do unwatch_rs(rs) end
+    end
+    shared.home = path
+    shared.readers = {}
+end
 M.shared = shared
 
 ---------------------------------------------------------------------------
@@ -347,9 +368,126 @@ local function remote_reader(h, path)
     })
 end
 
+-- Feed a daemon-pushed TranscriptUpdate into an existing reader.
+-- Returns (changed, needs_resync).
+local function apply_push_update(reader, upd)
+    if not reader or type(upd) ~= "table" then return false, false end
+    reader.changed = false
+    reader.missing = false
+    local data = type(upd.data) == "string" and upd.data or ""
+    local size = tonumber(upd.file_size) or 0
+    local nexto = tonumber(upd.next_offset) or (reader.offset + #data)
+    local start = nexto - #data
+    if upd.truncated or size < reader.offset or start < reader.offset then
+        reader:reset()
+        reader.changed = true
+        if start == 0 and size <= HT.BACKFILL_BYTES then
+            reader.sized = true
+            reader.offset = nexto
+            reader.size = size
+            reader.pending_bytes = math.max(0, size - nexto)
+            reader.bytes_read = reader.bytes_read + #data
+            if #data > 0 then reader:feed(data) end
+        else
+            reader.size = size
+            reader.pending_bytes = size
+            if reader.changed then reader.rev = reader.rev + 1 end
+            return true, true
+        end
+    else
+        reader.sized = true
+        if start > reader.offset then
+            reader.partial, reader.skip_partial, reader.truncated_head = "", true, true
+        end
+        reader.offset = nexto
+        reader.size = size
+        reader.pending_bytes = math.max(0, size - nexto)
+        reader.bytes_read = reader.bytes_read + #data
+        if #data > 0 then reader:feed(data) end
+    end
+    if reader.changed then reader.rev = reader.rev + 1 end
+    return reader.changed, false
+end
+
+unwatch_rs = function(rs)
+    if not rs or not rs.watched or not rs.watch_path then return end
+    local wpath, whost = rs.watch_path, rs.watch_host
+    rs.watched, rs.watch_path, rs.watch_host = false, nil, nil
+    local key = (whost or "") .. "\0" .. wpath
+    local n = (shared.watched[key] or 1) - 1
+    if n <= 0 then
+        shared.watched[key] = nil
+        local unwatch_fn = state_fn("transcript_unwatch")
+        if unwatch_fn and whost == host_name() then
+            pcall(unwatch_fn, wpath)
+        end
+    else
+        shared.watched[key] = n
+    end
+end
+
+local function try_watch(rs, force)
+    if not rs or not rs.reader or not rs.path or rs.reader.missing then return false end
+    if not has_transcript_push() then return false end
+    if not rs.reader.remote and rs.how == "override" then return false end
+    local cur_host = host_name()
+    if rs.watched and not force and rs.watch_host == cur_host and rs.watch_path == rs.path then
+        return true
+    end
+    local watch_fn = state_fn("transcript_watch")
+    local ok, res = pcall(watch_fn, rs.path, rs.reader.offset, HT.REMOTE_POLL_BYTES)
+    rs.watch_tried_at = now()
+    if not ok or type(res) ~= "table" then
+        if rs.watched then unwatch_rs(rs) end
+        return false
+    end
+    if rs.watched and (rs.watch_host ~= cur_host or rs.watch_path ~= rs.path) then
+        unwatch_rs(rs)
+    end
+    if not rs.watched then
+        local key = cur_host .. "\0" .. rs.path
+        shared.watched[key] = (shared.watched[key] or 0) + 1
+        rs.watched = true
+        rs.watch_host = cur_host
+        rs.watch_path = rs.path
+    end
+    local _, needs_resync = apply_push_update(rs.reader, res)
+    if needs_resync then
+        rs.reader:poll()
+        pcall(watch_fn, rs.path, rs.reader.offset, HT.REMOTE_POLL_BYTES)
+    end
+    return true
+end
+
+local function drain_pushes()
+    local drain = state_fn("transcript_drain")
+    if not drain then return 0 end
+    local ok, updates = pcall(drain)
+    if not ok or type(updates) ~= "table" or #updates == 0 then return 0 end
+    local cur_host = host_name()
+    for _, upd in ipairs(updates) do
+        if type(upd) == "table" and type(upd.path) == "string" then
+            for _, rs in pairs(shared.readers) do
+                if rs.reader and rs.path == upd.path
+                    and (not rs.watch_host or rs.watch_host == cur_host) then
+                    local _, needs_resync = apply_push_update(rs.reader, upd)
+                    if needs_resync then
+                        rs.reader:poll()
+                        try_watch(rs, true)
+                    elseif not rs.reader:caught_up() then
+                        rs.next_at = shared.clock
+                    end
+                end
+            end
+        end
+    end
+    return #updates
+end
+M.drain_pushes = drain_pushes
+
 -- Returns the reader slot for a leaf, resolving / re-resolving its path.
 -- Local host: the CLI's files on disk (HT.resolve_path), else transcript_find.
--- Remote host: transcript_find + transcript_tail through the daemon.
+-- Remote host: transcript_find + transcript_watch (or transcript_tail) through the daemon.
 function M.reader_for(sid, node, summary)
     local status = status_of(sid)
     local hq = detect(node, summary, status, sid)
@@ -366,7 +504,14 @@ function M.reader_for(sid, node, summary)
         local every = remote and REMOTE_RERESOLVE_S or RERESOLVE_S
         local stale = (not rs.reader and now() - rs.tried >= 3)
             or ((rs.how == "cwd" or (rs.how == "find" and ext == "")) and now() - rs.tried >= every)
-        if not stale then return rs end
+        if not stale then
+            if rs.reader and not rs.reader.missing and not rs.watched and has_transcript_push()
+                and (rs.reader.remote or rs.how ~= "override")
+                and (now() - (rs.watch_tried_at or 0) >= 5) then
+                if try_watch(rs) then rs.next_at = shared.clock + PUSH_FALLBACK_MS - 20 end
+            end
+            return rs
+        end
     end
     local h, path, how, ext_found = hq, nil, nil, nil
     if override and override ~= "" then
@@ -386,14 +531,21 @@ function M.reader_for(sid, node, summary)
         h = f and f.harness
     end
     if not h then
+        unwatch_rs(rs)
         rs = {key = key, tried = now(), cwd = cwd, ext = ext, remote = remote}
         shared.readers[sid] = rs
         return rs
     end
     if rs and rs.key == key and rs.path == path and rs.reader then
         rs.tried = now()
+        if not rs.reader.missing and not rs.watched and has_transcript_push()
+            and (rs.reader.remote or rs.how ~= "override")
+            and (now() - (rs.watch_tried_at or 0) >= 5) then
+            if try_watch(rs) then rs.next_at = shared.clock + PUSH_FALLBACK_MS - 20 end
+        end
         return rs
     end
+    unwatch_rs(rs)
     rs = {key = key, harness = h, path = path, how = how, tried = now(), cwd = cwd, remote = remote,
         ext = (ext ~= "" and ext) or ext_found or ""}
     if path then
@@ -409,36 +561,56 @@ function M.reader_for(sid, node, summary)
             rs.reader = remote_reader(h, path)
             rs.reader:poll()
         end
+        if not rs.reader.missing and try_watch(rs) then
+            rs.next_at = shared.clock + PUSH_FALLBACK_MS - 20
+        end
     end
     shared.readers[sid] = rs
     return rs
 end
 
--- Poll cadence per reader: local files every POLL_MS; daemon streams gently,
+-- Poll cadence per reader: push-watched readers use a slow safety fallback;
+-- otherwise local files poll every POLL_MS and daemon streams gently,
 -- faster while the agent works or the backfill is still catching up.
 local function interval(rs, sid)
     local r = rs.reader
+    if rs.watched and r:caught_up() then return PUSH_FALLBACK_MS end
     if not r.remote then return POLL_MS end
     local busy = status_of(sid).agent_state == "working" or r.meta.status_hint == "working" or not r:caught_up()
     return busy and REMOTE_BUSY_MS or REMOTE_IDLE_MS
 end
 M._interval = interval
 
--- One loop tick: advance the virtual clock by dt, poll readers that are due,
--- and return the delay until the next tick.
+-- One loop tick: drain pushed updates, advance the virtual clock by dt, poll
+-- readers that are due, unwatch closed panes, and return the delay until next tick.
 local function poll_all(dt)
     shared.clock = shared.clock + (dt or POLL_MS)
+    drain_pushes()
     local delay
     for sid, args in pairs(shared.seen) do
         local rs = M.reader_for(sid, args[1], args[2])
         if rs and rs.reader then
+            rs.unseen_ticks = 0
             local iv = interval(rs, sid)
             if shared.clock >= (rs.next_at or 0) then
-                rs.reader:poll()
-                rs.next_at = shared.clock + iv - 20
+                if rs.watched and rs.reader:caught_up() then
+                    if not try_watch(rs, true) then rs.reader:poll() end
+                else
+                    rs.reader:poll()
+                    if not rs.reader.missing and rs.reader:caught_up() then
+                        try_watch(rs, rs.watched)
+                    end
+                end
                 iv = interval(rs, sid)
+                rs.next_at = shared.clock + iv - 20
             end
             delay = math.min(delay or iv, iv)
+        end
+    end
+    for sid, rs in pairs(shared.readers) do
+        if not shared.seen[sid] and rs.watched then
+            rs.unseen_ticks = (rs.unseen_ticks or 0) + 1
+            if rs.unseen_ticks >= 2 then unwatch_rs(rs) end
         end
     end
     shared.seen = {}
@@ -451,7 +623,13 @@ local function ensure_loop()
     shared.loop = true
     local function tick(dt)
         if shared.gen ~= GEN then return end
-        if next(shared.seen) == nil then shared.loop = false; return end
+        if next(shared.seen) == nil then
+            for _, rs in pairs(shared.readers) do
+                if rs.watched then unwatch_rs(rs) end
+            end
+            shared.loop = false
+            return
+        end
         local delay = poll_all(dt)
         after(delay, function() tick(delay) end)
     end
@@ -2008,6 +2186,8 @@ function M.draw(st, dd, r, sid, node, summary, info)
     st.sid, st.rect = sid, r
     shared.seen[sid] = {node, summary}
     local rs = M.reader_for(sid, node, summary)
+    if rs then rs.unseen_ticks = 0 end
+    drain_pushes()
     ensure_loop()
     local reader = rs and rs.reader
     st.cwd = reader and reader.meta.cwd or rs and rs.cwd
@@ -2346,6 +2526,7 @@ function M.toggle_focused()
         -- not detected yet: ask the daemon on demand, else show the picker
         local f = find_transcript(sid, nil, leaf_cwd(node, nil), ext_session_id(node, nil, status_of(sid)))
         if f and f.harness then
+            unwatch_rs(shared.readers[sid])
             shared.readers[sid] = nil
             notify("Chat view: found " .. (HT.LABELS[f.harness] or f.harness) .. " session")
         else

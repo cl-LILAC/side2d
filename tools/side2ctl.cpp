@@ -152,6 +152,7 @@ void usage() {
       "  mcp-install <claude|codex|agy> [--dry-run] [--config-path PATH]\n"
       "  register-session <session_id> --harness <name> --external-id <id> "
       "[--cwd DIR]\n"
+      "  fleet [list [--json] | reconnect <id>]\n"
       "  ws-serve [--listen ADDR:PORT] [--token TOK | --token-file PATH] "
       "[--socket SOCK] [--print-token]\n"
       "           Phone Protocol v1 WebSocket bridge (docs/PHONE_PROTOCOL.md)");
@@ -390,6 +391,19 @@ int install_harness_hooks(const std::string &harness, bool dry_run,
             << "\n";
   return 0;
 }
+const char *fleet_state_name(FleetPeerState s) {
+  switch (s) {
+  case FleetPeerState::Disconnected:
+    return "disconnected";
+  case FleetPeerState::Connecting:
+    return "connecting";
+  case FleetPeerState::Connected:
+    return "connected";
+  case FleetPeerState::Reconnecting:
+    return "reconnecting";
+  }
+  return "unknown";
+}
 } // namespace
 
 #ifdef SIDE2_UNIFIED_BINARY
@@ -475,7 +489,9 @@ int main(int argc, char **argv) {
         }
       }
     }
-    auto w = std::get<Welcome>(call(Hello{protocol_version, client_name}));
+    uint16_t hello_ver =
+        (cmd == "fleet") ? wire_v5_server_revision : protocol_version;
+    auto w = std::get<Welcome>(call(Hello{hello_ver, client_name}));
     if (cmd == "mcp")
       return mcp_bridge(sock.fd);
 
@@ -893,6 +909,111 @@ int main(int argc, char **argv) {
         throw std::runtime_error(
             "register-session requires --harness and --external-id");
       call(req);
+    } else if (cmd == "fleet") {
+      std::string sub = "list";
+      bool json_out = false;
+      if (i < argc) {
+        std::string_view first(argv[i]);
+        if (first == "--json") {
+          json_out = true;
+          ++i;
+        } else {
+          sub = argv[i++];
+        }
+      }
+      if (sub == "list" || sub == "ls") {
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--json")
+            json_out = true;
+          else
+            throw std::runtime_error("unknown fleet option: " + a);
+        }
+        auto listing = std::get<FleetPeersListing>(call(FleetPeersList{}));
+        if (json_out) {
+          nlohmann::json arr = nlohmann::json::array();
+          for (const auto &p : listing.peers) {
+            arr.push_back(nlohmann::json{
+                {"id", p.id},
+                {"label", p.label},
+                {"state", fleet_state_name(p.state)},
+                {"transport", p.transport},
+                {"rtt_ms", p.rtt_ms},
+                {"spaces", p.workspace.spaces.size()},
+                {"terminals", p.terminals.size()},
+                {"active_target", p.active_target},
+                {"ssh", p.ssh},
+                {"error", p.error},
+                {"protocol_version", p.protocol_version},
+                {"capabilities", p.capabilities},
+            });
+          }
+          std::cout << arr.dump(2) << '\n';
+        } else if (listing.peers.empty()) {
+          std::cout << "no fleet peers\n";
+        } else {
+          struct RowCols {
+            std::string id, state, transport, rtt, spaces, terminals, target,
+                error;
+          };
+          std::vector<RowCols> rows;
+          rows.push_back({"ID", "STATE", "TRANSPORT", "RTT", "SPACES",
+                          "TERMINALS", "TARGET", "ERROR"});
+          for (const auto &p : listing.peers) {
+            rows.push_back(
+                {p.id, fleet_state_name(p.state),
+                 p.transport.empty() ? "-" : p.transport,
+                 p.rtt_ms > 0 ? std::to_string(p.rtt_ms) + "ms" : "-",
+                 std::to_string(p.workspace.spaces.size()),
+                 std::to_string(p.terminals.size()),
+                 p.active_target.empty() ? "-" : p.active_target, p.error});
+          }
+          std::array<size_t, 7> col_w{};
+          auto bump = [&](size_t col, const std::string &s) {
+            col_w[col] = std::max(col_w[col], s.size());
+          };
+          for (const auto &r : rows) {
+            bump(0, r.id);
+            bump(1, r.state);
+            bump(2, r.transport);
+            bump(3, r.rtt);
+            bump(4, r.spaces);
+            bump(5, r.terminals);
+            bump(6, r.target);
+          }
+          auto pad = [](const std::string &s, size_t width) {
+            std::cout << s;
+            if (s.size() < width)
+              std::cout << std::string(width - s.size(), ' ');
+            std::cout << "  ";
+          };
+          for (const auto &r : rows) {
+            pad(r.id, col_w[0]);
+            pad(r.state, col_w[1]);
+            pad(r.transport, col_w[2]);
+            pad(r.rtt, col_w[3]);
+            pad(r.spaces, col_w[4]);
+            pad(r.terminals, col_w[5]);
+            if (r.error.empty()) {
+              std::cout << r.target << '\n';
+            } else {
+              pad(r.target, col_w[6]);
+              std::cout << r.error << '\n';
+            }
+          }
+        }
+      } else if (sub == "reconnect") {
+        if (i >= argc)
+          throw std::runtime_error("fleet reconnect requires <id>");
+        std::string peer_id = argv[i++];
+        if (i < argc)
+          throw std::runtime_error(std::string("unknown fleet option: ") +
+                                   argv[i]);
+        call(FleetPeerReconnect{peer_id});
+        std::cout << "reconnecting " << peer_id << '\n';
+      } else {
+        usage();
+      }
     } else {
       usage();
     }
