@@ -2,7 +2,7 @@
 #include "daemon/self_exe.hpp"
 #include "shared/io.hpp"
 #ifdef SIDE2_TEST_DESKTOP
-#include "client/workspace.hpp"
+#include "client/panes.hpp"
 #endif
 #include <cctype>
 #include <chrono>
@@ -1004,6 +1004,30 @@ void terminal_scroll_cache(Fixture &f) {
   check(!ws.scroll && ws.history.empty(),
         "late reply cannot reopen a canceled scroll");
 }
+void terminal_selection_grid() {
+  TerminalFrame frame;
+  frame.cols = 80;
+  frame.rows = 2;
+  frame.changed.resize(4);
+  std::vector<Row> history(1);
+  // Lower-right split after growing the pane, before the dimensions catch up.
+  ui::TerminalGrid grid(frame, history, {200, 100, 50, 50}, 5, 10);
+  check(grid.size() == 5 && &grid[0] == &history[0] && &grid[4] == &frame.changed[3],
+        "visible history and screen rows include the resized bottom line");
+  check(grid.cell_at(205, 111) == std::pair{1, 1} &&
+            grid.cell_at(270, 165) == std::pair{9, 4},
+        "hit testing uses the clicked pane and clamps a drag past its bottom");
+  // A shorter duplicate view clips a partially visible row at its own bounds.
+  frame.rows = 24;
+  ui::TerminalGrid smaller(frame, history, {0, 0, 80, 25}, 5, 10);
+  check(smaller.size() == 3 && &smaller[2] == &frame.changed[1] &&
+            smaller.cell_at(-5, 40) == std::pair{0, 2},
+        "a smaller terminal view cannot select hidden rows");
+  ui::TerminalGrid sparse(frame, {}, {0, 0, 400, 240}, 5, 10);
+  check(sparse.size() == 4 && sparse.cell_at(400, 239) == std::pair{79, 3},
+        "selection ends on the last supplied row of a sparse frame");
+}
+
 void multi_client_resize_no_pingpong(Fixture &f) {
   ui::Workspace a(f.socket, [] {});
   ui::Workspace b(f.socket, [] {});
@@ -2018,6 +2042,7 @@ int main(int argc, char **argv) {
       rapid_editor_input(f);
       terminal_kill(f);
       terminal_scroll_cache(f);
+      terminal_selection_grid();
       multi_client_resize_no_pingpong(f);
     }
 #endif

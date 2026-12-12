@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -128,7 +129,7 @@ class WsClient:
     def close(self):
         with contextlib.suppress(OSError):
             self.send_frame(0x8, struct.pack(">H", 1000))
-            self.sock.close()
+        self.sock.close()
 
 
 def http_status(port, headers=(), path="/v1"):
@@ -167,16 +168,21 @@ def frames_text(msg):
     return "\n".join(l.get("text", "") for l in msg.get("lines", []))
 
 
+@patch.dict(os.environ, {"SIDE2_NO_HOLDERS": "1", "SIDE2_FLEET_FILE": "", "SHELL": "/bin/sh"})
 def run(daemon):
     from mcp_test_client import instance
 
     daemon = Path(daemon).resolve()
-    saved_home = os.environ.get("HOME")
     home = Path(os.path.abspath(f".s2-phone-home-{os.getpid()}"))
     (home / ".claude/projects/-work").mkdir(parents=True, exist_ok=True)
     transcript = home / ".claude/projects/-work/s1.jsonl"
     transcript.write_bytes("abcéxyz\n".encode())  # 61 62 63 c3 a9 78 79 7a 0a
     os.environ["HOME"] = str(home)  # the daemon only tails under its own HOME
+    # Exercise agent templates using a local stand-in on the fixture daemon's PATH.
+    (home / "bin").mkdir()
+    (home / "bin/codex").symlink_to("/bin/sh")
+    os.environ["PATH"] = str(home / "bin") + os.pathsep + os.environ["PATH"]
+    os.environ["XDG_CONFIG_HOME"] = str(home / ".config")
     try:
         with instance(daemon) as (root, sock, ctl, m, n, script):
             tok = root / "phone_token"
@@ -190,23 +196,115 @@ def run(daemon):
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
+            single_peer, single_port = start_bridge(ctl, sock, tok, extra=("--fleet",))
+            try:
+                with contextlib.closing(WsClient(single_port)) as phone:
+                    welcome = phone.wait(lambda msg: msg["type"] == "welcome")
+                    assert len(welcome["hosts"]) == 1, welcome
+                    for rid, method in enumerate(("space.create", "tab.create")):
+                        r = phone.request(rid, method, name="Test", space_id=1)
+                        assert not r["ok"] and r["error"]["code"] == "bad_request", r
+            finally:
+                single_peer.terminate()
+                single_peer.wait(timeout=5)
             # Fleet aggregator mode: hop from local daemon into a second peer daemon
             with instance(daemon) as (root2, sock2, ctl2, m2, _, _):
                 sid2 = int(subprocess.check_output([ctl2, "--socket", sock2, "term-new", "/bin/sh"], text=True).strip())
                 subprocess.check_output([ctl2, "--socket", sock2, "space", "new", "alpha-space", "--cwd", str(root2)])
                 fproc, fport = start_bridge(ctl, sock, tok, extra=("--peer", f"alpha=unix:{sock2}"))
                 try:
-                    check_fleet(fport, sid, sid2, m2)
+                    check_fleet(fport, sid, sid2, m2, root2)
                 finally:
                     fproc.terminate()
                     fproc.wait(timeout=5)
     finally:
-        if saved_home is None:
-            os.environ.pop("HOME", None)
-        else:
-            os.environ["HOME"] = saved_home
         subprocess.run(["rm", "-rf", str(home)])
-    print("phone protocol v1: auth, welcome, inbox, questions, terminal attach/input/key/resize, transcripts, and fleet aggregation verified")
+    print("phone protocol v1: auth, welcome, inbox, questions, terminal attach/input/key/resize, transcripts, workspace creation, and fleet aggregation verified")
+
+
+def check_creation(port, ws, root, host=None):
+    route = {"host": host} if host else {}
+
+    def request(rid, method, **fields):
+        reply = ws.request(rid, method, **route, **fields)
+        assert reply["ok"], reply
+        return reply["result"]
+
+    empty = request(201, "space.create", name="  Project  ", cwd=str(root))
+    assert set(empty) == {"space"} and empty["space"]["name"] == "Project", empty
+    space = empty["space"]
+    assert space["tab_order"] == [] and space["cwd"] == str(root), space
+
+    starter = request(202, "space.create", name="Starter", template="codex", cwd=str(root))
+    first = starter["tab"]
+    assert first["title"] == "Codex" and first["labels"]["template"] == "codex", first
+    assert starter["space"]["tab_order"] == [first["tab_id"]], starter
+    assert starter["space"]["active_tab_id"] == first["tab_id"], starter
+    assert first["space_id"] == starter["space"]["space_id"], starter
+    assert first["panes"] == [dict(kind="terminal", harness="codex", cwd=str(root),
+                                   session_id=starter["session_id"])], first
+
+    shell = request(203, "tab.create", space_id=space["space_id"])
+    tab = shell["tab"]
+    assert tab["title"] == "Shell" and tab["labels"]["template"] == "shell", tab
+    assert tab["space_id"] == space["space_id"], tab
+    assert tab["panes"] == [dict(kind="terminal", cwd=str(root), session_id=shell["session_id"])], tab
+    custom = request(204, "tab.create", space_id=space["space_id"], cwd=str(root.parent), title="Build")
+    assert custom["tab"]["title"] == "Build" and custom["tab"]["panes"][0]["cwd"] == str(root.parent), custom
+    if host:
+        assert all(item["host"] == host for item in (space, starter["space"], first, shell, tab, custom)), shell
+
+    # Check the welcome cache before a listing request has a chance to refresh it.
+    with contextlib.closing(WsClient(port)) as observer:
+        welcome = observer.wait(lambda msg: msg["type"] == "welcome")
+    assert first in welcome["tabs"] and tab in welcome["tabs"], welcome
+    for created in (starter, shell, custom):
+        summary = next(t for t in welcome["terminals"] if t.get("host") == host
+                       and t["session_id"] == created["session_id"])
+        assert (summary["cols"], summary["rows"], summary["tab_id"]) == (80, 24, created["tab"]["tab_id"]), summary
+
+    assert any(e.get("type") == "workspace.updated" and e.get("host") == host
+               and any(t["tab_id"] == tab["tab_id"] for t in e["tabs"]) for e in ws.events)
+    assert any(e.get("type") == "terminal.summary" and e.get("host") == host
+               and e.get("session_id") == shell["session_id"] for e in ws.events)
+
+    before = request(205, "workspace.get")
+    assert first in before["tabs"] and tab in before["tabs"], before
+    before_sessions = {t["session_id"] for t in request(206, "inbox.list")["terminals"]}
+    invalid = [
+        ("space.create", {}), ("space.create", {"name": "  "}),
+        ("space.create", {"name": "é" * 65}), ("space.create", {"name": 12}),
+        ("space.create", {"name": "x", "cwd": "x" * 4097}),
+        ("space.create", {"name": "x", "template": "other"}),
+        ("tab.create", {}), ("tab.create", {"space_id": "1"}),
+        ("tab.create", {"space_id": space["space_id"], "template": "none"}),
+        ("tab.create", {"space_id": space["space_id"], "title": 7}),
+    ]
+    for rid, (method, fields) in enumerate(invalid, 210):
+        reply = ws.request(rid, method, **route, **fields)
+        assert not reply["ok"] and reply["error"]["code"] == "bad_request", reply
+    missing = ws.request(230, "tab.create", space_id=2**64 - 1, cwd=str(root), **route)
+    assert not missing["ok"] and missing["error"]["code"] == "missing", missing
+    assert request(231, "workspace.get") == before
+    assert {t["session_id"] for t in request(232, "inbox.list")["terminals"]} == before_sessions
+
+    # Close the requesting WebSocket while the daemon creates a starter. Another
+    # phone must see the committed tab even if the original one never reads it.
+    with contextlib.closing(WsClient(port)) as leaving:
+        leaving.wait(lambda msg: msg["type"] == "welcome")
+        leaving.send(dict(type="space.create", id=240, name="Disconnect", template="shell", **route))
+        leaving.send_frame(0x8, struct.pack(">H", 1000))
+        try:
+            leaving.wait(lambda _: False, what="WebSocket close")
+        except EOFError:
+            pass
+
+    def has_starter(msg):
+        if msg.get("type") != "workspace.updated" or msg.get("host") != host:
+            return False
+        return any(s["name"] == "Disconnect" and s["tab_order"] for s in msg["spaces"])
+
+    ws.wait(has_starter, what="starter tab after phone disconnect")
 
 
 def check_bridge(port, sid, m, transcript, root, ctl, sock):
@@ -317,9 +415,14 @@ def check_bridge(port, sid, m, transcript, root, ctl, sock):
         raise AssertionError("expected close")
     except EOFError as e:
         assert "1003" in str(e), e
+    ws.sock.close()
+
+    with contextlib.closing(WsClient(port)) as creator:
+        creator.wait(lambda msg: msg["type"] == "welcome")
+        check_creation(port, creator, root)
 
 
-def check_fleet(port, local_sid, alpha_sid, m_alpha):
+def check_fleet(port, local_sid, alpha_sid, m_alpha, root):
     ws = WsClient(port)
     assert ws.status == 101, ws.status
     w = ws.wait(lambda x: x.get("type") == "welcome", what="fleet welcome")
@@ -343,7 +446,7 @@ def check_fleet(port, local_sid, alpha_sid, m_alpha):
     # A missing destination must never silently select the local host.
     targeted = ("terminal.attach", "terminal.detach", "terminal.input", "terminal.paste",
                 "terminal.key", "terminal.resize", "question.answer", "workspace.get",
-                "transcript.find", "transcript.tail")
+                "transcript.find", "transcript.tail", "space.create", "tab.create")
     for i, method in enumerate(targeted, 100):
         result = ws.request(i, method, session_id=alpha_sid)
         assert not result["ok"] and result["error"]["code"] == "bad_request", result
@@ -352,6 +455,10 @@ def check_fleet(port, local_sid, alpha_sid, m_alpha):
         result = ws.request(i, "terminal.detach", host=host, session_id=alpha_sid)
         code = "missing" if host == "alpha.old" else "bad_request"
         assert not result["ok"] and result["error"]["code"] == code, result
+
+    for rid, method in enumerate(("space.create", "tab.create"), 140):
+        reply = ws.request(rid, method, host="unknown", name="Test", space_id=1)
+        assert not reply["ok"] and reply["error"]["code"] == "bad_request", reply
 
     # Route terminal.attach + input specifically to hopped peer "alpha"
     r = ws.request(2, "terminal.attach", host="alpha", session_id=alpha_sid)
@@ -395,6 +502,7 @@ def check_fleet(port, local_sid, alpha_sid, m_alpha):
     conflict = ws.request(132, "question.answer", **answer, text="Stop")
     assert not conflict["ok"] and conflict["error"]["code"] == "bad_request", conflict
     assert ws.request(5, "terminal.detach", host="alpha", session_id=alpha_sid)["ok"]
+    check_creation(port, ws, root, host="alpha")
     ws.close()
 
 

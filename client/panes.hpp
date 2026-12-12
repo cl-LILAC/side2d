@@ -1,10 +1,39 @@
 #pragma once
 #include "client/gfx/font.hpp"
 #include "client/workspace.hpp"
-#include <SDL3/SDL.h>
 #include <set>
+struct SDL_KeyboardEvent;
 namespace side2::ui {
 std::string cell_text(const Cell &);
+// The same clipped grid drives terminal painting, hit testing and copying.
+// Rows borrow the current frame and scroll cache for the duration of an operation.
+class TerminalGrid {
+  Rect box;
+  float cell, line;
+  std::span<const Row> history, screen;
+
+public:
+  int cols;
+  TerminalGrid(const TerminalFrame &t, std::span<const Row> scrollback, Rect bounds,
+               float cell_width, float line_height)
+      : box(bounds), cell(std::max(1.f, cell_width)), line(std::max(1.f, line_height)),
+        cols(std::clamp(int(std::ceil(box.w / cell)), 0, int(t.cols))) {
+    float height = std::max(0.f, box.h) / line;
+    int budget = std::max<int>(t.rows, int(height)); // frame can lag a resize
+    size_t visible = std::min(budget, int(std::ceil(height)));
+    history = scrollback.first(std::min(scrollback.size(), visible));
+    screen = std::span(t.changed).first(std::min(t.changed.size(), visible - history.size()));
+  }
+  int size() const { return int(history.size() + screen.size()); }
+  const Row &operator[](size_t i) const {
+    return i < history.size() ? history[i] : screen[i - history.size()];
+  }
+  std::pair<int, int> cell_at(float x, float y) const {
+    return {std::clamp(int((x - box.x) / cell), 0, std::max(0, cols - 1)),
+            std::clamp(int((y - box.y) / line), 0, std::max(0, size() - 1))};
+  }
+};
+
 struct MountedView {
   PaneKind kind{PaneKind::Terminal};
   SessionId session_id;
@@ -69,6 +98,9 @@ struct Panes {
   size_t drag_anchor{};
   bool dragging_editor{}, dragging_terminal{};
   SessionId term_sel_session{};
+  Rect drag_term_box{};
+  float term_cell_width{1}, term_line_height{1};
+  TerminalGrid selection_grid() const;
   int term_sel_ax{}, term_sel_ay{}, term_sel_bx{}, term_sel_by{};
   bool term_sel_valid{};
   // A navigation request can land between two draws of the modal keymap.

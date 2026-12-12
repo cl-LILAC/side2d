@@ -1,5 +1,6 @@
 #include "client/panes.hpp"
 #include "client/theme.hpp"
+#include <SDL3/SDL.h>
 #include <cmath>
 #include <ghostty/vt/key/event.h>
 namespace side2::ui {
@@ -593,6 +594,11 @@ void Panes::editor(Scene &scene, Font &f, Rect box, BufferId id) {
   }
   scene.pop();
 }
+TerminalGrid Panes::selection_grid() const {
+  const auto &t = ws().screen;
+  return {t, ws().history_for(t.session_id), drag_term_box, term_cell_width, term_line_height};
+}
+
 void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id,
                      std::optional<bool> allow_resize) {
   auto &ws = *ws_ptr;
@@ -606,6 +612,11 @@ void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id,
         return m.kind == PaneKind::Terminal && m.session_id == t.session_id;
       });
   mounted.push_back({PaneKind::Terminal, t.session_id, {}, box});
+  if (term_sel_valid && t.session_id == term_sel_session && mounted.size() - 1 == drag_view) {
+    drag_term_box = box;
+    term_cell_width = f.cell;
+    term_line_height = f.line;
+  }
   if (active)
     terminal_box = box;
   scene.push(box);
@@ -638,16 +649,16 @@ void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id,
   const Tint term_sel = theme().terminal_selection;
   const Tint term_cur = theme().terminal_cursor;
   const float min_contrast = theme().min_contrast;
-  int out = 0;
-  auto draw = [&](const Row &row) {
-    int row_idx = out++;
+  TerminalGrid grid(t, ws.history_for(t.session_id), box, f.cell, f.line);
+  for (int row_idx = 0; row_idx < grid.size(); ++row_idx) {
+    const Row &row = grid[row_idx];
     float y = box.y + row_idx * f.line;
     float y0 = std::floor(y);
     float y1 = std::floor(box.y + (row_idx + 1) * f.line);
     float rh = std::max(1.0f, y1 - y0);
     // Merge contiguous horizontal runs of identical non-default cell backgrounds
     // with pixel-snapped edges so adjacent cells and rows tile with zero seams.
-    size_t ncells = row.cells.size();
+    size_t ncells = std::min(row.cells.size(), size_t(grid.cols));
     for (size_t i = 0; i < ncells;) {
       auto cell_bg = [&](size_t idx) -> Tint {
         const auto &c = row.cells[idx];
@@ -666,12 +677,12 @@ void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id,
       i = j;
     }
     if (has_sel && row_idx >= sy0 && row_idx <= sy1 && ncells > 0) {
-      int c0 = std::clamp(row_idx == sy0 ? sx0 : 0, 0, int(ncells) - 1);
-      int c1 = std::clamp(row_idx == sy1 ? sx1 : int(ncells) - 1, c0,
-                          int(ncells) - 1);
+      int c0 = std::clamp(row_idx == sy0 ? sx0 : 0, 0, int(ncells));
+      int c1 = std::clamp(row_idx == sy1 ? sx1 + 1 : int(ncells), c0, int(ncells));
       float x0 = std::floor(box.x + c0 * f.cell);
-      float x1 = std::floor(box.x + (c1 + 1) * f.cell);
-      scene.rect({x0, y0, std::max(1.0f, x1 - x0), rh}, term_sel);
+      float x1 = std::floor(box.x + c1 * f.cell);
+      if (c1 > c0)
+        scene.rect({x0, y0, std::max(1.0f, x1 - x0), rh}, term_sel);
     }
     for (size_t i = 0; i < ncells; ++i) {
       auto &c = row.cells[i];
@@ -697,13 +708,6 @@ void Panes::terminal(Scene &scene, Font &f, Rect box, SessionId id,
       if (c.attrs & Strike)
         scene.rect({x, y + f.ascent / 2, width, 1}, fg);
     }
-  };
-  for (const auto &r : ws.history_for(t.session_id))
-    draw(r);
-  for (auto &r : t.changed) {
-    if (out >= t.rows)
-      break;
-    draw(r);
   }
   const auto scroll = ws.scroll_for(t.session_id);
   if (scroll > 0 && box.w > 12 && box.h > 20) {
@@ -786,8 +790,11 @@ bool Panes::pointer_down(float x, float y, int clicks, Font &f) {
         ws.clear_flags(it->session_id);
       ws.claim_terminal_resize(it->session_id);
       ws.focus = "terminal";
-      int col = std::max(0, int((x - it->box.x) / std::max(1.f, f.cell)));
-      int row = std::max(0, int((y - it->box.y) / std::max(1.f, f.line)));
+      drag_view = size_t(std::distance(it, mounted.rend()) - 1);
+      drag_term_box = it->box;
+      term_cell_width = f.cell;
+      term_line_height = f.line;
+      auto [col, row] = selection_grid().cell_at(x, y);
       term_sel_session = it->session_id;
       term_sel_ax = term_sel_bx = col;
       term_sel_ay = term_sel_by = row;
@@ -820,8 +827,9 @@ bool Panes::pointer_move(float x, float y, Font &f) {
     return true;
   }
   if (dragging_terminal) {
-    int col = std::max(0, int((x - terminal_box.x) / std::max(1.f, f.cell)));
-    int row = std::max(0, int((y - terminal_box.y) / std::max(1.f, f.line)));
+    if (term_sel_session != ws.screen.session_id)
+      return false;
+    auto [col, row] = selection_grid().cell_at(x, y);
     term_sel_bx = col;
     term_sel_by = row;
     return true;
@@ -843,20 +851,15 @@ bool Panes::copy_selection() {
       std::swap(sx0, sx1);
       std::swap(sy0, sy1);
     }
-    std::vector<const Row *> vis;
-    for (auto &r : ws.history)
-      vis.push_back(&r);
-    for (auto &r : ws.screen.changed)
-      if (int(vis.size()) < ws.screen.rows)
-        vis.push_back(&r);
+    auto grid = selection_grid();
     std::string out;
-    for (int r = sy0; r <= sy1 && r < int(vis.size()); ++r) {
+    for (int r = sy0; r <= sy1 && r < grid.size(); ++r) {
       if (r > sy0)
         out += '\n';
-      const auto &cells = vis[r]->cells;
-      int c0 = std::clamp(r == sy0 ? sx0 : 0, 0, int(cells.size()));
-      int c1 = std::clamp(r == sy1 ? sx1 + 1 : int(cells.size()), c0,
-                          int(cells.size()));
+      const auto &cells = grid[r].cells;
+      int end = std::min<int>(grid.cols, cells.size());
+      int c0 = std::clamp(r == sy0 ? sx0 : 0, 0, end);
+      int c1 = std::clamp(r == sy1 ? sx1 + 1 : end, c0, end);
       std::string line;
       for (int c = c0; c < c1; ++c) {
         if (cells[c].wide >= 2)

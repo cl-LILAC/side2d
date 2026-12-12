@@ -386,6 +386,12 @@ int run(const Options &o) {
       win.dirty = true;
       return;
     }
+    // Modifier transitions change the which-key display without advancing a chord.
+    if ((e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) &&
+        e.key.scancode >= SDL_SCANCODE_LCTRL && e.key.scancode <= SDL_SCANCODE_RGUI) {
+      win.dirty = true;
+      return;
+    }
     int w, h, lw, lh;
     SDL_GetWindowSizeInPixels(target, &w, &h);
     SDL_GetWindowSize(target, &lw, &lh);
@@ -444,20 +450,13 @@ int run(const Options &o) {
       }
       case SDL_EVENT_KEY_DOWN: {
         auto k = e.key;
-        auto is_mod_scancode = [](SDL_Scancode sc) {
-          return sc == SDL_SCANCODE_LCTRL || sc == SDL_SCANCODE_RCTRL ||
-                 sc == SDL_SCANCODE_LSHIFT || sc == SDL_SCANCODE_RSHIFT ||
-                 sc == SDL_SCANCODE_LALT || sc == SDL_SCANCODE_RALT ||
-                 sc == SDL_SCANCODE_LGUI || sc == SDL_SCANCODE_RGUI ||
-                 sc == SDL_SCANCODE_CAPSLOCK;
-        };
         auto &sc = win.space_chord;
         if (k.repeat && sc.state == DesktopWindow::SpaceChord::State::Consumed &&
             k.scancode == sc.nested_key.scancode) {
           sc.swallow_nested_text = true;
           break;
         }
-        if (!is_mod_scancode(k.scancode) && !k.repeat)
+        if (k.scancode != SDL_SCANCODE_CAPSLOCK && !k.repeat)
           sc.swallow_nested_text = false;
         auto emit_space = [&]() {
           if (!ui.event("text", 0, 0, 0, " "))
@@ -498,7 +497,7 @@ int run(const Options &o) {
             break;
           }
         } else if (sc.state == DesktopWindow::SpaceChord::State::Holding &&
-                   !is_mod_scancode(k.scancode)) {
+                   k.scancode != SDL_SCANCODE_CAPSLOCK) {
           if (!k.repeat &&
               ui.event("space_chord_probe", 0, 0, 0,
                        SDL_GetScancodeName(k.scancode), k.mod)) {
@@ -517,7 +516,7 @@ int run(const Options &o) {
           }
           replay_nested();
         } else if (sc.state == DesktopWindow::SpaceChord::State::Nested &&
-                   !is_mod_scancode(k.scancode)) {
+                   k.scancode != SDL_SCANCODE_CAPSLOCK) {
           replay_nested();
         }
         // Emergency failsafe reload if Lua has a syntax/runtime error.

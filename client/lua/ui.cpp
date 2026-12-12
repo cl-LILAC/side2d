@@ -13,6 +13,17 @@
 #include <sys/stat.h>
 namespace side2::ui {
 namespace {
+void set_modifiers(lua_State *L, SDL_Keymod mods) {
+  lua_pushboolean(L, mods & SDL_KMOD_CTRL);
+  lua_setfield(L, -2, "ctrl");
+  lua_pushboolean(L, mods & SDL_KMOD_SHIFT);
+  lua_setfield(L, -2, "shift");
+  lua_pushboolean(L, mods & SDL_KMOD_ALT);
+  lua_setfield(L, -2, "alt");
+  lua_pushboolean(L, mods & SDL_KMOD_GUI);
+  lua_setfield(L, -2, "super");
+}
+
 void ui_budget_hook(lua_State *l, lua_Debug *) {
   luaL_error(l, "Lua UI instruction budget exceeded");
 }
@@ -192,6 +203,7 @@ enum Op {
   HostConfigPut,
   HostConfigChanges,
   NowMs,
+  Modifiers,
   HostList,
   HostAdd,
   HostRemove,
@@ -1698,6 +1710,10 @@ int binding(lua_State *l) {
       }
       return 1;
     }
+    case Modifiers:
+      lua_newtable(l);
+      set_modifiers(l, SDL_GetModState());
+      return 1;
     case NowMs:
       lua_pushnumber(l, std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::system_clock::now().time_since_epoch())
@@ -2212,6 +2228,7 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
   table(L, this, "fs", {{"list", FsList}});
   table(L, this, "system",
         {{"now_ms", NowMs},
+         {"modifiers", Modifiers},
          {"hostname", Hostname},
          {"get_space_chord", GetSpaceChord},
          {"set_space_chord", SetSpaceChord},
@@ -2496,14 +2513,7 @@ bool Ui::event(const char *kind, float x, float y, float delta, const char *key,
   lua_setfield(L, -2, "button");
   lua_pushinteger(L, clicks);
   lua_setfield(L, -2, "clicks");
-  lua_pushboolean(L, mods & SDL_KMOD_CTRL);
-  lua_setfield(L, -2, "ctrl");
-  lua_pushboolean(L, mods & SDL_KMOD_SHIFT);
-  lua_setfield(L, -2, "shift");
-  lua_pushboolean(L, mods & SDL_KMOD_ALT);
-  lua_setfield(L, -2, "alt");
-  lua_pushboolean(L, mods & SDL_KMOD_GUI);
-  lua_setfield(L, -2, "super");
+  set_modifiers(L, mods);
   bool handled = false;
   call(module, "on_event", 1, &handled);
   return handled;

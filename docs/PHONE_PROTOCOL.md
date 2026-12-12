@@ -140,6 +140,43 @@ data as in `welcome`. Use it to refresh after reconnecting or backgrounding.
 ### `workspace.get`
 → `Workspace` (see `workspace.updated`).
 
+### `space.create`
+
+Creates a space on the target daemon. Supply a string `name` of 1–128 UTF-8
+bytes after trimming surrounding whitespace. The optional string `cwd` defaults
+to `""` and accepts up to 4096 bytes. Omit `template`, or pass `"none"` or
+`""`, to create an empty space. The result is `{"space": Space}`.
+
+For a starter tab, pass `"shell"`, `"claude"`, `"codex"`, or `"agy"`. The
+result also contains `tab` and `session_id`. If the daemon creates the space
+and the starter fails, the error response includes the created space in
+`result.space`. Use its ID to retry with `tab.create`.
+
+### `tab.create`
+
+Supply the target `space_id` as an unsigned JSON integer. The optional
+`template` defaults to `"shell"` and accepts the four starter templates above.
+Omitting `cwd` or passing `""` uses the target space’s directory. A nonempty
+`cwd` overrides it (up to 4096 bytes). The optional string `title` accepts
+up to 256 bytes. An omitted or empty title uses the template’s default.
+
+| Template | Default title | Command |
+|---|---|---|
+| `shell` | Shell | daemon’s default shell |
+| `claude` | Claude | `claude` |
+| `codex` | Codex | `codex` |
+| `agy` | Antigravity | `agy` |
+
+Both methods create terminal tabs with one keep-enabled pane and an initial
+80×24 terminal. The tab carries the `template` label. Attach using
+`terminal.attach` to receive frames for the returned `session_id`.
+`tab.create` returns `{"tab": Tab, "session_id": id}`.
+
+In fleet mode both requests require a known `host` even with one configured
+host. Missing and unknown hosts and unsupported templates return `bad_request`.
+Returned spaces and tabs carry `host`, and `tab.create` also includes it in
+`result.host`.
+
 ### `question.answer`
 Answers a pending `side2_ask_user` question.
 
@@ -306,6 +343,8 @@ All ids are unsigned integers that are unique within one daemon (`daemon_id`).
 | connect | `Hello{transcript_server_revision, "side2-phone"}` (retries v1) → `Welcome` |
 | `welcome`, `inbox.list` | `TerminalList` + `AgentStatusList` + `PromptsRead` + `WorkspaceGet` |
 | `workspace.get` | `WorkspaceGet` |
+| `space.create` | `SpaceCreate` → `SpaceState`, optionally `TerminalCreate` + `TabCreate` + `WorkspaceGet` |
+| `tab.create` | `WorkspaceGet` + `TerminalCreate` → `TerminalCreated`, then `TabCreate` → `TabState` |
 | `question.answer` | `PromptAnswer` → `PromptResult` |
 | `terminal.attach` | `TerminalAttach` (+ `TerminalResize` for follow-active) → `TerminalFrame` |
 | `terminal.detach` | `TerminalDetach` |

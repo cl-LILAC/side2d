@@ -155,9 +155,9 @@ std::string default_token_path() {
 
 namespace {
 
-std::string trim(std::string s) {
-  auto b = s.find_first_not_of(" \t\r\n");
-  auto e = s.find_last_not_of(" \t\r\n");
+std::string trim(std::string s, const char *whitespace = " \t\r\n") {
+  auto b = s.find_first_not_of(whitespace);
+  auto e = s.find_last_not_of(whitespace);
   return b == s.npos ? std::string{} : s.substr(b, e - b + 1);
 }
 
@@ -428,46 +428,46 @@ json labels_json(const std::vector<Label> &labels) {
   return out;
 }
 
+json space_json(const SpaceState &s) {
+  json order = json::array();
+  for (auto t : s.tab_order)
+    order.push_back(t.value);
+  return {{"space_id", s.space_id.value}, {"name", s.name}, {"cwd", s.cwd},
+          {"active_tab_id", s.active_tab_id.value}, {"tab_order", std::move(order)},
+          {"labels", labels_json(s.labels)}};
+}
+
+json tab_json(const TabState &t) {
+  json panes = json::array();
+  for (const auto &n : t.nodes) {
+    if (n.is_split)
+      continue;
+    json p{{"kind", n.kind == PaneKind::Editor   ? "editor"
+                    : n.kind == PaneKind::Custom ? "custom"
+                                                 : "terminal"}};
+    if (n.session_id.value)
+      p["session_id"] = n.session_id.value;
+    if (n.buffer_id.value)
+      p["buffer_id"] = n.buffer_id.value;
+    if (!n.pane_name.empty())
+      p["pane_name"] = n.pane_name;
+    if (!n.keep.harness.empty())
+      p["harness"] = n.keep.harness;
+    if (!n.keep.cwd.empty())
+      p["cwd"] = n.keep.cwd;
+    panes.push_back(std::move(p));
+  }
+  return {{"tab_id", t.tab_id.value}, {"space_id", t.space_id.value},
+          {"title", t.title}, {"pinned", t.pinned}, {"panes", std::move(panes)},
+          {"labels", labels_json(t.labels)}};
+}
+
 json workspace_json(const WorkspaceState &ws) {
   json spaces = json::array(), tabs = json::array();
-  for (const auto &s : ws.spaces) {
-    json order = json::array();
-    for (auto t : s.tab_order)
-      order.push_back(t.value);
-    spaces.push_back({{"space_id", s.space_id.value},
-                      {"name", s.name},
-                      {"cwd", s.cwd},
-                      {"active_tab_id", s.active_tab_id.value},
-                      {"tab_order", order},
-                      {"labels", labels_json(s.labels)}});
-  }
-  for (const auto &t : ws.tabs) {
-    json panes = json::array();
-    for (const auto &n : t.nodes) {
-      if (n.is_split)
-        continue;
-      json p{{"kind", n.kind == PaneKind::Editor   ? "editor"
-                      : n.kind == PaneKind::Custom ? "custom"
-                                                   : "terminal"}};
-      if (n.session_id.value)
-        p["session_id"] = n.session_id.value;
-      if (n.buffer_id.value)
-        p["buffer_id"] = n.buffer_id.value;
-      if (!n.pane_name.empty())
-        p["pane_name"] = n.pane_name;
-      if (!n.keep.harness.empty())
-        p["harness"] = n.keep.harness;
-      if (!n.keep.cwd.empty())
-        p["cwd"] = n.keep.cwd;
-      panes.push_back(std::move(p));
-    }
-    tabs.push_back({{"tab_id", t.tab_id.value},
-                    {"space_id", t.space_id.value},
-                    {"title", t.title},
-                    {"pinned", t.pinned},
-                    {"panes", std::move(panes)},
-                    {"labels", labels_json(t.labels)}});
-  }
+  for (const auto &s : ws.spaces)
+    spaces.push_back(space_json(s));
+  for (const auto &t : ws.tabs)
+    tabs.push_back(tab_json(t));
   return {{"workspace_rev", ws.workspace_rev},
           {"active_space_id", ws.active_space_id.value},
           {"spaces", std::move(spaces)},
@@ -933,6 +933,7 @@ struct Job {
   std::vector<Message> parts;
   std::vector<bool> failed;
   std::string err_code, err_msg;
+  SessionId attaching{}; // explicit terminal.attach still awaiting its reply
   bool soft{}; // failed parts are tolerated (older daemons)
   std::function<void(Job &)> done;
 };
@@ -995,7 +996,7 @@ struct Conn {
   bool in_msg{};
   uint8_t msg_op{};
   bool welcomed{}, hello_retried{}, waiting_welcome{};
-  uint64_t welcome_deadline_ms{};
+  uint64_t welcome_deadline_ms{}, drain_deadline_ms{};
   Welcome hello;
   std::map<uint64_t, std::string> policy;                          // single-host session -> sizing policy
   std::map<std::pair<std::string, uint64_t>, AttachedPolicy> fleet_policy;
@@ -1003,6 +1004,22 @@ struct Conn {
   std::map<uint64_t, PromptOpened> prompts;                        // open questions
   std::map<uint64_t, std::pair<bool, bool>> flags;                 // session -> attention, unread
   uint64_t answers{};
+};
+
+bool is_create_request(std::string_view type) {
+  return type == "space.create" || type == "tab.create";
+}
+
+// State carried between the daemon replies for one phone creation request.
+struct PhoneCreate {
+  uint64_t cid{};
+  Upstream *upstream{};
+  std::string type;
+  json id;
+  SpaceId space_id;
+  std::string title;
+  SplitNode pane;
+  json result;
 };
 
 class Server {
@@ -1092,6 +1109,8 @@ private:
   void start_daemon(Conn &c);
   void send_hello(Conn &c, uint16_t version);
   void handle_json(Conn &c, std::string_view text);
+  void create_item(Conn &c, Upstream *u, const std::string &type, const json &id, const json &j);
+  void create_rpc(const std::shared_ptr<PhoneCreate> &op, std::vector<Message> parts);
   void answer_question(Conn &c, Upstream *u, const json &id, const json &j,
                        uint64_t pid, uint64_t epoch);
   void send_answer(Conn &c, const json &id, const Answer &a);
@@ -1316,6 +1335,8 @@ void Server::handle_http(Conn &c) {
 }
 
 void Server::ws_send(Conn &c, uint8_t op, std::string_view payload) {
+  if (c.tcp.fd < 0)
+    return;
   std::string h;
   h.push_back(char(0x80 | op));
   if (payload.size() < 126) {
@@ -1574,6 +1595,143 @@ void Server::handle_ws(Conn &c) {
   }
 }
 
+void Server::create_item(Conn &c, Upstream *u, const std::string &type,
+                         const json &id, const json &j) {
+  bool space = type == "space.create";
+  auto op = std::make_shared<PhoneCreate>();
+  op->cid = c.cid;
+  op->upstream = u;
+  op->type = type;
+  op->id = id;
+  auto &keep = op->pane.keep;
+  keep.cwd = j.value("cwd", std::string{});
+  if (keep.cwd.size() > 4096 || keep.cwd.find('\0') != std::string::npos)
+    throw std::invalid_argument("invalid cwd (maximum 4096 bytes)");
+  keep.template_name = j.value("template", std::string(space ? "none" : "shell"));
+  static const std::map<std::string, std::string> titles{
+      {"shell", "Shell"}, {"claude", "Claude"}, {"codex", "Codex"}, {"agy", "Antigravity"}};
+  if (auto it = titles.find(keep.template_name); it != titles.end()) {
+    keep.enabled = true;
+    op->title = it->second;
+    if (keep.template_name != "shell") {
+      keep.harness = keep.template_name;
+      keep.argv = {keep.harness};
+    }
+  } else if (!space || (!keep.template_name.empty() && keep.template_name != "none")) {
+    throw std::invalid_argument("unknown terminal template");
+  }
+  if (space) {
+    auto name = trim(j.value("name", std::string{}), " \t\r\n\v\f");
+    if (name.empty() || name.size() > 128)
+      throw std::invalid_argument("name must be 1..128 bytes after trimming");
+    create_rpc(op, {SpaceCreate{name, keep.cwd, {}, ""}});
+  } else {
+    if (!j.contains("space_id") || !j.at("space_id").is_number_unsigned())
+      throw std::invalid_argument("space_id must be an unsigned integer");
+    op->space_id = {j.at("space_id").get<uint64_t>()};
+    auto title = j.value("title", std::string{});
+    if (title.size() > 256)
+      throw std::invalid_argument("title exceeds 256 bytes");
+    if (!title.empty())
+      op->title = std::move(title);
+    create_rpc(op, {WorkspaceGet{}});
+  }
+}
+
+void Server::create_rpc(const std::shared_ptr<PhoneCreate> &op, std::vector<Message> parts) {
+  auto done = [this, op](Job &jb) {
+    auto it = conns.find(op->cid);
+    Conn *c = it == conns.end() ? nullptr : it->second.get();
+    auto *u = op->upstream;
+    // The fleet connection owns the outstanding RPC even when the phone leaves.
+    auto internal = [&](Message msg) {
+      if (u && u->fd.fd >= 0)
+        upstream_job(*u, "", nullptr, {std::move(msg)}, [](Job &) {});
+      else if (!u && c)
+        job(*c, op->type, op->id, {std::move(msg)}, [](Job &) {});
+    };
+    if (jb.failed[0]) {
+      if (op->pane.session_id.value)
+        internal(TerminalClose{op->pane.session_id, SIGHUP});
+      if (c)
+        fail(*c, op->type, op->id, jb.err_code, jb.err_msg, op->result);
+      return;
+    }
+    auto tagged = [&](json obj) {
+      if (u)
+        obj["host"] = u->spec.name;
+      return obj;
+    };
+    auto &reply = jb.parts[0];
+    auto &keep = op->pane.keep;
+    if (auto *space = std::get_if<SpaceState>(&reply)) {
+      op->space_id = space->space_id;
+      op->result["space"] = tagged(space_json(*space));
+    } else if (auto *ws = std::get_if<WorkspaceState>(&reply)) {
+      auto target = std::find_if(ws->spaces.begin(), ws->spaces.end(),
+                                 [&](const auto &s) { return s.space_id == op->space_id; });
+      if (target == ws->spaces.end()) {
+        if (c)
+          fail(*c, op->type, op->id, "missing", "unknown space");
+        return;
+      }
+      if (keep.cwd.empty())
+        keep.cwd = target->cwd;
+    } else if (auto *term = std::get_if<TerminalCreated>(&reply)) {
+      auto sid = term->session_id;
+      op->pane.session_id = sid;
+      if (u) {
+        auto &summary = u->terminals[sid.value];
+        summary.session_id = sid;
+        summary.cols = term->frame.cols;
+        summary.rows = term->frame.rows;
+        summary.generation = term->frame.generation;
+      }
+      // TerminalCreate attaches its caller. Phone subscriptions are explicit.
+      const auto &pending = u ? u->pending : c->pending;
+      bool attaching = std::any_of(pending.begin(), pending.end(), [&](const auto &entry) {
+        return entry.second.first->attaching == sid;
+      });
+      bool subscribed = u ? u->attached_phones.contains(sid.value) : c->policy.contains(sid.value);
+      if (!attaching && !subscribed)
+        internal(TerminalDetach{sid});
+      std::vector<Message> next{TabCreate{op->space_id, op->title, false, {op->pane},
+                                          {{"template", keep.template_name}}, ""}};
+      if (op->type == "space.create")
+        next.emplace_back(WorkspaceGet{}); // include committed tab order in the reply
+      create_rpc(op, std::move(next));
+      return;
+    } else {
+      const auto &tab = std::get<TabState>(reply);
+      op->result["tab"] = tagged(tab_json(tab));
+      op->result["session_id"] = op->pane.session_id.value;
+      if (op->type == "space.create") {
+        if (jb.failed[1]) {
+          if (c)
+            fail(*c, op->type, op->id, jb.err_code, jb.err_msg, op->result);
+          return;
+        }
+        for (const auto &s : std::get<WorkspaceState>(jb.parts[1]).spaces)
+          if (s.space_id == op->space_id)
+            op->result["space"] = tagged(space_json(s));
+      } else if (u) {
+        op->result["host"] = u->spec.name;
+      }
+      if (c)
+        respond(*c, op->type, op->id, std::move(op->result));
+      return;
+    }
+    if (keep.enabled)
+      create_rpc(op, {TerminalCreate{80, 24, keep.cwd, keep.argv}});
+    else if (c)
+      respond(*c, op->type, op->id, std::move(op->result));
+  };
+  if (op->upstream)
+    upstream_job(*op->upstream, op->type, op->id, std::move(parts), std::move(done), true);
+  else
+    job(*conns.at(op->cid), op->type, op->id, std::move(parts), std::move(done), true);
+}
+
 // The prompt leaves the live list as soon as the daemon pushes its resolution.
 // Keep the normalized choice and reply together so a retry can use either text
 // or an index, even between the push and the response to our original request.
@@ -1774,6 +1932,8 @@ void Server::handle_json(Conn &c, std::string_view text) {
             respond(c, jb.request, jb.id, inbox(c, jb, 0, 1, 2, 3));
           },
           true);
+    } else if (is_create_request(type)) {
+      create_item(c, nullptr, type, id, j);
     } else if (type == "workspace.get") {
       simple(WorkspaceGet{}, [](Message &m) {
         return workspace_json(std::get<WorkspaceState>(m));
@@ -1807,7 +1967,7 @@ void Server::handle_json(Conn &c, std::string_view text) {
         auto snap = frame_json(f);
         snap["type"] = "terminal.snapshot"; // attach always starts a fresh view
         send_json(c, snap);
-      }, true);
+      }, true)->attaching = {sid};
     } else if (type == "terminal.detach") {
       uint64_t sid = u64("session_id");
       c.policy.erase(sid);
@@ -1896,7 +2056,8 @@ void Server::handle_push(Conn &c, Message &m) {
   std::visit(
       [&]<class T>(T &x) {
         if constexpr (std::is_same_v<T, TerminalFrame>) {
-          send_json(c, frame_json(x));
+          if (c.policy.contains(x.session_id.value))
+            send_json(c, frame_json(x));
         } else if constexpr (std::is_same_v<T, WorkspaceStateUpdated>) {
           auto w = workspace_json(x.state);
           w["type"] = "workspace.updated";
@@ -2720,15 +2881,16 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
     fail(c, type, id, "bad_request", "host must be a string");
     return;
   }
+  const bool creating = is_create_request(type);
   auto target_upstream = [&]() -> Upstream * {
     std::string h = str("host");
-    if (h.empty() && upstreams.size() != 1) {
+    if (h.empty() && (creating || upstreams.size() != 1)) {
       fail(c, type, id, "bad_request", "host is required in aggregator mode");
       return nullptr;
     }
     auto *u = h.empty() ? upstreams.front().get() : find_upstream(h);
     if (!u) {
-      fail(c, type, id, "missing", "unknown host: " + h);
+      fail(c, type, id, creating ? "bad_request" : "missing", "unknown host: " + h);
       return nullptr;
     }
     if (!u->ready || u->fd.fd < 0) {
@@ -2826,6 +2988,9 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
             },
             true);
       }
+    } else if (creating) {
+      if (auto *u = target_upstream())
+        create_item(c, u, type, id, j);
     } else if (type == "workspace.get") {
       auto *u = target_upstream();
       if (!u)
@@ -2892,7 +3057,7 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
             snap["host"] = uname;
             send_json(conn, snap);
           },
-          true);
+          true)->attaching = {sid};
     } else if (type == "terminal.detach") {
       auto *u = target_upstream();
       if (!u)
@@ -3097,6 +3262,21 @@ int Server::run() {
           flush_daemon(c);
         flush_tcp(c);
       }
+      if (c.dead && c.daemon.fd >= 0 && c.tcp.fd >= 0 &&
+          std::any_of(c.pending.begin(), c.pending.end(), [](const auto &entry) {
+            return is_create_request(entry.second.first->request);
+          })) {
+        // A phone can disconnect between terminal creation and tab persistence.
+        // Finish its accepted operations on the existing single-host daemon socket.
+        by_fd.erase(c.tcp.fd);
+        c.tcp = Fd{};
+        c.out.clear();
+        c.dead = c.close_after_flush = c.daemon_paused = false;
+        c.drain_deadline_ms = now_ms() + 30000;
+      }
+      if (c.drain_deadline_ms && ((c.pending.empty() && c.dout.empty()) ||
+                                  c.daemon.fd < 0 || now_ms() >= c.drain_deadline_ms))
+        c.dead = true;
       if (c.dead) {
         if (is_aggregator())
           detach_phone_from_all(c);
