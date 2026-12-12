@@ -77,8 +77,35 @@ local function with_alpha(c, a)
     return math.floor(c / 256) * 256 + a
 end
 
+local function mix_color(a, b, t)
+    local ar = math.floor(a / 16777216) % 256
+    local ag = math.floor(a / 65536) % 256
+    local ab = math.floor(a / 256) % 256
+    local aa = a % 256
+    local br = math.floor(b / 16777216) % 256
+    local bg = math.floor(b / 65536) % 256
+    local bb = math.floor(b / 256) % 256
+    local r = math.floor(ar + (br - ar) * t + 0.5)
+    local g = math.floor(ag + (bg - ag) * t + 0.5)
+    local bl = math.floor(ab + (bb - ab) * t + 0.5)
+    return r * 16777216 + g * 65536 + bl * 256 + aa
+end
+
 local function color(c)
-    if type(c) == "string" then return T.theme[c] or T.theme.ink end
+    if type(c) == "string" then
+        local th = T.theme
+        if th[c] then return th[c] end
+        if c == "italic_ink" then return mix_color(th.ink, th.accent, 0.28) end
+        if c == "code_bg" then return th.chip_bg or th.input_bg or th.panel_bg end
+        if c == "code_hdr" then return th.header_bg or th.panel_bg end
+        if c == "quote_bg" then return with_alpha(th.panel_bg or th.input_bg, 0xaa) end
+        if c == "table_stripe" then return with_alpha(th.panel_bg or th.input_bg, 0x77) end
+        if c == "code_kw" then return th.accent end
+        if c == "code_str" then return th.running or th.accent end
+        if c == "code_num" then return th.attention or th.accent end
+        if c == "code_comment" then return th.dim or th.muted end
+        return th.ink
+    end
     return c
 end
 
@@ -558,54 +585,184 @@ local function file_ref(token, explicit)
 end
 
 -- Byte spans refer to displayed text, so a Markdown label keeps its destination
--- even when it wraps across visual rows.
-local function inline(s, markdown)
-    if markdown ~= false then
-        s = s:gsub("%*%*(.-)%*%*", "%1"):gsub("__(.-)__", "%1")
+-- and inline formatting even when it wraps across visual rows.
+local function is_word_byte(b)
+    if not b then return false end
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+end
+
+local function find_unescaped_close(s, open_end, delim, word_boundary)
+    local pos = open_end + 1
+    local dlen = #delim
+    while pos <= #s do
+        local i = s:find(delim, pos, true)
+        if not i then return nil end
+        -- Skip leading whitespace right before closing delimiter, or escaped delimiters.
+        if i > open_end + 1 and s:sub(i - 1, i - 1) ~= "\\" and not s:sub(i - 1, i - 1):match("%s") then
+            if not word_boundary or not is_word_byte(s:byte(i + dlen)) then
+                return i
+            end
+        end
+        pos = i + 1
     end
-    local parts, links, size = {}, {}, 0
-    local function append(text, ref)
+    return nil
+end
+
+local function parse_inline(s, markdown)
+    s = tostring(s or "")
+    local parts, links, styles, size = {}, {}, {}, 0
+    local function append(text, ref, st)
+        if text == "" then return end
+        local first, last = size + 1, size + #text
         if ref then
-            ref.first, ref.last = size + 1, size + #text
+            ref.first, ref.last = first, last
             links[#links + 1] = ref
         end
-        parts[#parts + 1], size = text, size + #text
+        if st and (st.bold or st.italic or st.code or st.strike or st.url) then
+            styles[#styles + 1] = {
+                first = first, last = last,
+                bold = st.bold, italic = st.italic, code = st.code, strike = st.strike, url = st.url,
+            }
+        end
+        parts[#parts + 1], size = text, last
     end
-    local function plain(text)
+
+    local function merge_style(base, extra)
+        if not base then return extra end
+        if not extra then return base end
+        return {
+            bold = base.bold or extra.bold,
+            italic = base.italic or extra.italic,
+            code = base.code or extra.code,
+            strike = base.strike or extra.strike,
+            url = extra.url or base.url,
+        }
+    end
+
+    local function emit_plain(text, cur)
         local pos = 1
         while true do
             local a, b = text:find("[^%s%[%]()<>{}\"'`=,;]+", pos)
-            if not a then append(text:sub(pos)); break end
-            append(text:sub(pos, a - 1))
+            if not a then append(text:sub(pos), nil, cur); break end
+            append(text:sub(pos, a - 1), nil, cur)
             local token = text:sub(a, b):gsub("[.!?:]+$", "")
-            append(token, file_ref(token))
-            append(text:sub(a + #token, b))
+            append(token, file_ref(token), cur)
+            append(text:sub(a + #token, b), nil, cur)
             pos = b + 1
         end
     end
-    local pos = 1
-    while markdown ~= false do
-        local a = s:find("[`%[]", pos)
-        if not a then break end
-        plain(s:sub(pos, a - 1))
-        local _, b, label, dest = s:find("^%[([^%]]+)%]%(([^%)]+)%)", a)
-        if b then
-            append(label, file_ref(dest, true))
-        else
-            _, b, label = s:find("^`([^`]+)`", a)
-            if b then
-                if not label:find("%s") then append(label, file_ref(label)) else plain(label) end
+
+    local function scan(str, cur)
+        local pos = 1
+        local n = #str
+        while pos <= n do
+            local a = str:find("[`%[%*_~\\]", pos)
+            if not a then
+                emit_plain(str:sub(pos), cur)
+                return
+            end
+            if a > pos then emit_plain(str:sub(pos, a - 1), cur) end
+            local ch = str:sub(a, a)
+            if ch == "\\" and a < n and str:sub(a + 1, a + 1):match("[%*_~`%[%]\\]") then
+                append(str:sub(a + 1, a + 1), nil, cur)
+                pos = a + 2
+            elseif ch == "`" then
+                local ticks = str:match("^(`+)", a)
+                local tlen = #ticks
+                local close_i = str:find(ticks, a + tlen, true)
+                if close_i then
+                    local inner = str:sub(a + tlen, close_i - 1)
+                    if tlen > 1 then inner = inner:gsub("^ ", ""):gsub(" $", "") end
+                    local cst = merge_style(cur, {code = true})
+                    if not inner:find("%s") then
+                        append(inner, file_ref(inner), cst)
+                    else
+                        emit_plain(inner, cst)
+                    end
+                    pos = close_i + tlen
+                else
+                    append(ticks, nil, cur)
+                    pos = a + tlen
+                end
+            elseif ch == "[" then
+                local _, b, label, dest = str:find("^%[([^%]]+)%]%(([^%)]+)%)", a)
+                if b then
+                    local fref = file_ref(dest, true)
+                    if fref then
+                        append(label, fref, cur)
+                    elseif dest:match("^https?://") then
+                        append(label, nil, merge_style(cur, {url = dest}))
+                    else
+                        scan(label, cur)
+                    end
+                    pos = b + 1
+                else
+                    append("[", nil, cur)
+                    pos = a + 1
+                end
+            elseif str:sub(a, a + 2) == "***" and not str:sub(a + 3, a + 3):match("%s") then
+                local ci = find_unescaped_close(str, a + 2, "***", false)
+                if ci then
+                    scan(str:sub(a + 3, ci - 1), merge_style(cur, {bold = true, italic = true}))
+                    pos = ci + 3
+                else
+                    append("***", nil, cur)
+                    pos = a + 3
+                end
+            elseif (str:sub(a, a + 1) == "**" or str:sub(a, a + 1) == "__")
+                and not str:sub(a + 2, a + 2):match("%s")
+                and (ch ~= "_" or not is_word_byte(str:byte(a - 1))) then
+                local delim = str:sub(a, a + 1)
+                local ci = find_unescaped_close(str, a + 1, delim, ch == "_")
+                if ci then
+                    scan(str:sub(a + 2, ci - 1), merge_style(cur, {bold = true}))
+                    pos = ci + 2
+                else
+                    append(delim, nil, cur)
+                    pos = a + 2
+                end
+            elseif str:sub(a, a + 1) == "~~" and not str:sub(a + 2, a + 2):match("%s") then
+                local ci = find_unescaped_close(str, a + 1, "~~", false)
+                if ci then
+                    scan(str:sub(a + 2, ci - 1), merge_style(cur, {strike = true}))
+                    pos = ci + 2
+                else
+                    append("~~", nil, cur)
+                    pos = a + 2
+                end
+            elseif (ch == "*" or ch == "_")
+                and str:sub(a + 1, a + 1) ~= ch
+                and not str:sub(a + 1, a + 1):match("%s")
+                and (ch ~= "_" or not is_word_byte(str:byte(a - 1))) then
+                local ci = find_unescaped_close(str, a, ch, ch == "_")
+                if ci then
+                    scan(str:sub(a + 1, ci - 1), merge_style(cur, {italic = true}))
+                    pos = ci + 1
+                else
+                    append(ch, nil, cur)
+                    pos = a + 1
+                end
             else
-                b = a
-                append(s:sub(a, a))
+                append(ch, nil, cur)
+                pos = a + 1
             end
         end
-        pos = b + 1
     end
-    plain(s:sub(pos))
-    return table.concat(parts), links
+
+    if markdown == false then
+        emit_plain(s, nil)
+    else
+        scan(s, nil)
+    end
+    return table.concat(parts), links, styles
+end
+
+local function inline(s, markdown)
+    local plain, links = parse_inline(s, markdown)
+    return plain, links
 end
 M.file_links = inline
+M._parse_inline = parse_inline
 
 local function open_ref(ref, st)
     local path = ref.path
@@ -643,43 +800,127 @@ end
 
 M.open_ref = open_ref
 
+local function split_table_row(line)
+    local s = line:gsub("^%s*|", ""):gsub("|%s*$", "")
+    local cells, cur, i = {}, {}, 1
+    while i <= #s do
+        local ch = s:sub(i, i)
+        if ch == "\\" and s:sub(i + 1, i + 1) == "|" then
+            cur[#cur + 1] = "|"
+            i = i + 2
+        elseif ch == "|" then
+            cells[#cells + 1] = (table.concat(cur):gsub("^%s+", ""):gsub("%s+$", ""))
+            cur = {}
+            i = i + 1
+        else
+            cur[#cur + 1] = ch
+            i = i + 1
+        end
+    end
+    cells[#cells + 1] = (table.concat(cur):gsub("^%s+", ""):gsub("%s+$", ""))
+    return cells
+end
+
+local function parse_table_sep(line)
+    local cells = split_table_row(line)
+    if #cells == 0 then return nil end
+    local aligns = {}
+    for _, cell in ipairs(cells) do
+        if not cell:match("^:?%-+:?$") then return nil end
+        local left = cell:sub(1, 1) == ":"
+        local right = cell:sub(-1) == ":"
+        aligns[#aligns + 1] = (left and right and "center") or (right and "right") or "left"
+    end
+    return aligns
+end
+
+local function is_hr_line(line)
+    local trimmed = line:gsub("^%s+", ""):gsub("%s+$", "")
+    if #trimmed < 3 then return false end
+    local ch = trimmed:sub(1, 1)
+    if ch ~= "-" and ch ~= "*" and ch ~= "_" then return false end
+    local stripped = trimmed:gsub("%s+", "")
+    return #stripped >= 3 and stripped:match("^%" .. ch .. "+$") ~= nil
+end
+
 local function md_blocks(text)
     local blocks = {}
     local code
     for line in ((text or "") .. "\n"):gmatch("(.-)\r?\n") do
         if code then
-            if line:match("^%s*```") then
+            if line:match("^%s*" .. code.fence .. "+%s*$") then
                 blocks[#blocks + 1] = code
                 code = nil
             else
                 code.lines[#code.lines + 1] = line
             end
         else
-            local lang = line:match("^%s*```%s*([%w_+%-%.]*)")
-            if lang then
-                code = {kind = "code", lang = lang, lines = {}}
+            local fence, lang = line:match("^%s*(```+)%s*([%w_+%-%.]*)")
+            if not fence then fence, lang = line:match("^%s*(~~~+)%s*([%w_+%-%.]*)") end
+            if fence then
+                code = {kind = "code", lang = lang, fence = fence:sub(1, 3), lines = {}}
             elseif line:match("^%s*|") then
                 local last = blocks[#blocks]
                 if last and last.kind == "table" then last.lines[#last.lines + 1] = line
                 else blocks[#blocks + 1] = {kind = "table", lines = {line}} end
+            elseif is_hr_line(line) then
+                blocks[#blocks + 1] = {kind = "hr"}
             else
-                local hashes, head = line:match("^(#+)%s+(.*)$")
-                if hashes then
-                    blocks[#blocks + 1] = {kind = "heading", text = head, level = #hashes}
-                else
-                    local bullet, rest = line:match("^(%s*[-*+]%s+)(.*)$")
-                    if not bullet then bullet, rest = line:match("^(%s*%d+[.)]%s+)(.*)$") end
-                    if bullet then
-                        local mark = bullet:match("^%s*[-*+]") and (bullet:match("^(%s*)") .. "•  ") or bullet
-                        blocks[#blocks + 1] = {kind = "bullet", mark = mark, text = rest}
+                local quote_body = line:match("^%s*>%s?(.*)$")
+                if quote_body ~= nil then
+                    local last = blocks[#blocks]
+                    if last and last.kind == "quote" then
+                        last.text = last.text .. "\n" .. quote_body
                     else
-                        local last = blocks[#blocks]
-                        if line:match("^%s*$") then
-                            blocks[#blocks + 1] = {kind = "gap"}
-                        elseif last and last.kind == "para" then
-                            last.text = last.text .. "\n" .. line
+                        blocks[#blocks + 1] = {kind = "quote", text = quote_body}
+                    end
+                else
+                    local hashes, head = line:match("^%s*(#+)%s+(.*)$")
+                    if hashes and #hashes <= 6 then
+                        head = head:gsub("%s+#+%s*$", "")
+                        blocks[#blocks + 1] = {kind = "heading", text = head, level = #hashes}
+                    else
+                        local lead, sym, rest = line:match("^(%s*)([-*+])%s+(.*)$")
+                        local num_lead, num_mark, num_rest
+                        if not sym then
+                            num_lead, num_mark, num_rest = line:match("^(%s*)(%d+[.)])%s+(.*)$")
+                        end
+                        if sym then
+                            local depth = math.min(4, math.floor(#lead / 2))
+                            local checked, task_rest = rest:match("^%[([xX ])%]%s+(.*)$")
+                            local glyphs = {"•", "◦", "▪", "▫", "·"}
+                            local mark = (checked and (checked ~= " " and "☑  " or "☐  "))
+                                or (glyphs[depth + 1] .. "  ")
+                            local item = {
+                                kind = "bullet",
+                                mark = mark,
+                                mark_color = checked and (checked ~= " " and "running" or "muted") or "accent",
+                                depth = depth,
+                                text = task_rest or rest,
+                            }
+                            if checked ~= nil then item.checked = (checked ~= " ") end
+                            blocks[#blocks + 1] = item
+                        elseif num_mark then
+                            local depth = math.min(4, math.floor(#num_lead / 2))
+                            blocks[#blocks + 1] = {
+                                kind = "bullet",
+                                mark = num_mark .. " ",
+                                mark_color = "accent",
+                                depth = depth,
+                                ordered = true,
+                                text = num_rest,
+                            }
                         else
-                            blocks[#blocks + 1] = {kind = "para", text = line}
+                            local last = blocks[#blocks]
+                            if line:match("^%s*$") then
+                                if last and last.kind ~= "gap" then
+                                    blocks[#blocks + 1] = {kind = "gap"}
+                                end
+                            elseif last and last.kind == "para" then
+                                last.text = last.text .. "\n" .. line
+                            else
+                                blocks[#blocks + 1] = {kind = "para", text = line}
+                            end
                         end
                     end
                 end
@@ -689,6 +930,17 @@ local function md_blocks(text)
     if code then blocks[#blocks + 1] = code end
     for _, block in ipairs(blocks) do
         if block.text then block.source, block.text = block.text, inline(block.text) end
+        if block.kind == "table" and #block.lines >= 2 then
+            local aligns = parse_table_sep(block.lines[2])
+            if aligns then
+                block.headers = split_table_row(block.lines[1])
+                block.aligns = aligns
+                block.rows = {}
+                for i = 3, #block.lines do
+                    block.rows[#block.rows + 1] = split_table_row(block.lines[i])
+                end
+            end
+        end
     end
     return blocks
 end
@@ -706,6 +958,72 @@ local function diff_color(line)
     if line:sub(1, 1) == "-" then return "exited" end
 end
 
+local CODE_KEYWORDS = {
+    ["local"] = true, ["function"] = true, ["return"] = true, ["if"] = true, ["then"] = true,
+    ["else"] = true, ["elseif"] = true, ["end"] = true, ["for"] = true, ["while"] = true,
+    ["do"] = true, ["in"] = true, ["and"] = true, ["or"] = true, ["not"] = true, ["nil"] = true,
+    ["true"] = true, ["false"] = true, ["const"] = true, ["let"] = true, ["var"] = true,
+    ["val"] = true, ["fun"] = true, ["class"] = true, ["struct"] = true, ["enum"] = true,
+    ["void"] = true, ["int"] = true, ["bool"] = true, ["auto"] = true, ["def"] = true,
+    ["import"] = true, ["from"] = true, ["export"] = true, ["async"] = true, ["await"] = true,
+    ["match"] = true, ["when"] = true, ["switch"] = true, ["case"] = true, ["break"] = true,
+    ["continue"] = true, ["pub"] = true, ["fn"] = true, ["impl"] = true, ["trait"] = true,
+    ["try"] = true, ["catch"] = true, ["throw"] = true, ["private"] = true, ["public"] = true,
+    ["static"] = true, ["override"] = true, ["namespace"] = true, ["using"] = true,
+    ["nullptr"] = true, ["null"] = true, ["None"] = true, ["True"] = true, ["False"] = true,
+}
+
+local function emit_code_tokens(ops, seg, x, y, cw, base_color)
+    -- Whole-line comment fast path
+    local trimmed = seg:match("^%s*(.*)$") or ""
+    if trimmed:sub(1, 2) == "//" or trimmed:sub(1, 2) == "--" or trimmed:sub(1, 1) == "#" then
+        ops[#ops + 1] = {k = "mono", x = x, y = y, s = seg, c = "code_comment"}
+        return
+    end
+    local pos, col = 1, 0
+    local n = #seg
+    local function push_run(str, c)
+        if str == "" then return end
+        ops[#ops + 1] = {k = "mono", x = x + col * cw, y = y, s = str, c = c}
+        col = col + utf8_len(str)
+    end
+    while pos <= n do
+        -- Inline comment tail
+        local two = seg:sub(pos, pos + 1)
+        if two == "//" or two == "--" then
+            push_run(seg:sub(pos), "code_comment")
+            return
+        end
+        local ch = seg:sub(pos, pos)
+        if ch == '"' or ch == "'" then
+            local j = pos + 1
+            while j <= n do
+                local c = seg:sub(j, j)
+                if c == "\\" then j = j + 2
+                elseif c == ch then j = j + 1; break
+                else j = j + 1 end
+            end
+            push_run(seg:sub(pos, j - 1), "code_str")
+            pos = j
+        elseif ch:match("[%a_]") then
+            local _, e = seg:find("^[%a_][%w_]*", pos)
+            local word = seg:sub(pos, e)
+            push_run(word, CODE_KEYWORDS[word] and "code_kw" or base_color)
+            pos = e + 1
+        elseif ch:match("%d") then
+            local _, e = seg:find("^0[xX]%x+", pos)
+            if not e then _, e = seg:find("^%d+%.?%d*", pos) end
+            push_run(seg:sub(pos, e), "code_num")
+            pos = e + 1
+        else
+            local _, e = seg:find("^[^%a_%d\"'/%-]+", pos)
+            if not e then e = pos end
+            push_run(seg:sub(pos, e), base_color)
+            pos = e + 1
+        end
+    end
+end
+
 local function linked_lines(ops, text, x, y, width, ctx, uid, style)
     local height = style.mono and ctx.mlh or ctx.lh
     local function measure(str)
@@ -714,7 +1032,7 @@ local function linked_lines(ops, text, x, y, width, ctx, uid, style)
     local rows = 0
     for source in (text .. "\n"):gmatch("(.-)\r?\n") do
         source = source:gsub("\t", "    "):gsub("\27%[[%d;]*%a", "")
-        local line, refs = inline(source, not style.mono)
+        local line, refs, styles = parse_inline(source, not style.mono)
         local ranges
         if style.mono and #line <= math.max(1, math.floor(width / ctx.cw)) then
             ranges = {{1, #line}}
@@ -738,11 +1056,81 @@ local function linked_lines(ops, text, x, y, width, ctx, uid, style)
             if style.max_rows and rows >= style.max_rows then return y, true end
             rows = rows + 1
             local a, b = span[1], span[2]
+            local seg = line:sub(a, b)
             if tint then
                 ops[#ops + 1] = {k = "tint", x = x - 4, y = y, w = width + 8, h = height, c = tint}
             end
-            ops[#ops + 1] = {k = style.mono and "mono" or "text", x = x, y = y, s = line:sub(a, b),
-                c=tint or style.color, bold = style.bold}
+            if style.mono then
+                if style.syntax and not tint then
+                    emit_code_tokens(ops, seg, x, y, ctx.cw, style.color or "ink")
+                else
+                    ops[#ops + 1] = {k = "mono", x = x, y = y, s = seg, c = tint or style.color}
+                end
+            else
+                -- Collect style spans intersecting [a, b]
+                local active = {}
+                for _, st in ipairs(styles) do
+                    if st.last >= a and st.first <= b then
+                        active[#active + 1] = st
+                    end
+                end
+                if #active == 0 then
+                    ops[#ops + 1] = {k = "text", x = x, y = y, s = seg,
+                        c = tint or style.color, bold = style.bold}
+                else
+                    -- Split [a, b] at style boundaries
+                    local cuts = {[a] = true, [b + 1] = true}
+                    for _, st in ipairs(active) do
+                        local l = math.max(a, st.first)
+                        local r = math.min(b, st.last) + 1
+                        cuts[l] = true
+                        cuts[r] = true
+                    end
+                    local pts = {}
+                    for p in pairs(cuts) do pts[#pts + 1] = p end
+                    table.sort(pts)
+                    local cx = x
+                    for pi = 1, #pts - 1 do
+                        local ra, rb = pts[pi], pts[pi + 1] - 1
+                        if ra <= rb then
+                            local sub = line:sub(ra, rb)
+                            local is_bold = style.bold
+                            local is_italic, is_code, is_strike, url = false, false, false, nil
+                            for _, st in ipairs(active) do
+                                if st.first <= ra and st.last >= rb then
+                                    if st.bold then is_bold = true end
+                                    if st.italic then is_italic = true end
+                                    if st.code then is_code = true end
+                                    if st.strike then is_strike = true end
+                                    if st.url then url = st.url end
+                                end
+                            end
+                            local sw = is_code and (utf8_len(sub) * ctx.cw) or tw(sub)
+                            if is_code then
+                                ops[#ops + 1] = {k = "rect", x = cx - 2, y = y + 1, w = sw + 4, h = height - 2,
+                                    c = "code_bg", r = 3}
+                                ops[#ops + 1] = {k = "mono", x = cx, y = y, s = sub,
+                                    c = url and "accent" or (tint or "accent")}
+                            else
+                                local run_col = tint or (url and "accent") or (is_strike and "dim")
+                                    or (is_italic and not is_bold and "italic_ink") or style.color
+                                ops[#ops + 1] = {k = "text", x = cx, y = y, s = sub,
+                                    c = run_col, bold = is_bold}
+                            end
+                            if is_strike then
+                                ops[#ops + 1] = {k = "rect", x = cx, y = y + math.floor(height * 0.52),
+                                    w = sw, h = 1, c = "dim"}
+                            end
+                            if url then
+                                ops[#ops + 1] = {k = "url_link", url = url,
+                                    id = "url_" .. uid .. "_" .. #ops .. "_" .. y,
+                                    x = cx, y = y, w = sw, h = height}
+                            end
+                            cx = cx + sw
+                        end
+                    end
+                end
+            end
             while refs[first_ref] and refs[first_ref].last < a do first_ref = first_ref + 1 end
             for i = first_ref, #refs do
                 local ref = refs[i]
@@ -759,22 +1147,110 @@ local function linked_lines(ops, text, x, y, width, ctx, uid, style)
     return y
 end
 
-local function layout_code(ops, lines, y, w, ctx, uid, n)
+local function layout_code(ops, lines, y, w, ctx, uid, n, lang)
     local pad = 10
+    local hdr_h = ctx.lh + 8
     local box = {k = "border", x = 0, y = y, w = w, bg = "input_bg", r = 6, bc = "divider"}
     ops[#ops + 1] = box
+    -- Compact header strip (language badge + non-overlapping Copy button)
+    ops[#ops + 1] = {k = "rect", x = 1, y = y + 1, w = w - 2, h = hdr_h - 1, c = "code_hdr", r = 5}
+    ops[#ops + 1] = {k = "rect", x = 1, y = y + hdr_h, w = w - 2, h = 1, c = "divider"}
+    local lbl = (lang and lang ~= "") and lang or "code"
+    ops[#ops + 1] = {k = "text", x = pad, y = y + 4, s = lbl, c = "dim"}
     local text = table.concat(lines, "\n")
-    local bottom, truncated = linked_lines(ops, text, pad, y + pad - 2, w - pad * 2, ctx, uid,
-        {mono = true, color = "ink", max_rows = 60})
+    local is_diff = (lang == "diff" or lang == "patch")
+    local bottom, truncated = linked_lines(ops, text, pad, y + hdr_h + 6, w - pad * 2, ctx, uid, {
+        mono = true, color = "ink", max_rows = 60,
+        diff = is_diff, syntax = not is_diff,
+    })
     if truncated then
         ops[#ops + 1] = {k = "text", x = pad, y = bottom, s = "…", c = "dim"}
         bottom = bottom + ctx.mlh
     end
     local h = bottom - y + pad - 2
     box.h = h
-    ops[#ops + 1] = {k = "copy", id = ("copy_%d_%d"):format(uid, n), x = w - 58, y = y + 4, w = 52, h = ctx.lh + 4,
-        text = text}
+    ops[#ops + 1] = {k = "copy", id = ("copy_%d_%d"):format(uid, n), x = w - 60, y = y + 2, w = 54, h = hdr_h - 4,
+        text = text, always = true}
     return h
+end
+
+local function layout_table(ops, block, y, w, ctx, uid)
+    local ncols = math.max(#block.headers, #block.aligns)
+    if ncols == 0 then return 0 end
+    local cell_pad = 8
+    -- Measure natural widths from plain inline text
+    local nat = {}
+    for c = 1, ncols do
+        local hplain = inline(block.headers[c] or "")
+        nat[c] = math.max(36, tw(hplain) + cell_pad * 2)
+        for _, row in ipairs(block.rows) do
+            local plain = inline(row[c] or "")
+            nat[c] = math.max(nat[c], math.min(260, tw(plain) + cell_pad * 2))
+        end
+    end
+    local sum = 0
+    for c = 1, ncols do sum = sum + nat[c] end
+    local col_w = {}
+    local used = 0
+    for c = 1, ncols do
+        local cw = math.max(44, math.floor(w * nat[c] / math.max(1, sum)))
+        if c == ncols then cw = math.max(44, w - used) end
+        col_w[c] = cw
+        used = used + cw
+    end
+
+    local box = {k = "border", x = 0, y = y, w = w, bg = "input_bg", r = 6, bc = "divider"}
+    ops[#ops + 1] = box
+    local cy = y
+
+    local function draw_row(cells, is_header, stripe)
+        local row_top = cy
+        local bg_op
+        if is_header then
+            bg_op = {k = "rect", x = 1, y = row_top + 1, w = w - 2, h = 0, c = "code_hdr", r = 5}
+            ops[#ops + 1] = bg_op
+        elseif stripe then
+            bg_op = {k = "rect", x = 1, y = row_top, w = w - 2, h = 0, c = "table_stripe"}
+            ops[#ops + 1] = bg_op
+        end
+        local max_bottom = row_top + ctx.lh + 10
+        local cx = 0
+        for c = 1, ncols do
+            local cw = col_w[c]
+            local cell_text = cells[c] or ""
+            local bottom = linked_lines(ops, cell_text, cx + cell_pad, row_top + 5,
+                math.max(16, cw - cell_pad * 2), ctx, uid, {
+                    color = is_header and "ink" or "ink",
+                    bold = is_header,
+                })
+            max_bottom = math.max(max_bottom, bottom + 5)
+            cx = cx + cw
+        end
+        local rh = max_bottom - row_top
+        if bg_op then bg_op.h = is_header and (rh - 1) or rh end
+        cy = max_bottom
+        return rh
+    end
+
+    draw_row(block.headers, true, false)
+    ops[#ops + 1] = {k = "rect", x = 1, y = cy, w = w - 2, h = 1, c = "divider"}
+    cy = cy + 1
+    for ri, row in ipairs(block.rows) do
+        if ri > 1 then
+            ops[#ops + 1] = {k = "rect", x = 1, y = cy, w = w - 2, h = 1, c = "divider"}
+            cy = cy + 1
+        end
+        draw_row(row, false, (ri % 2) == 0)
+    end
+    local total_h = cy - y
+    box.h = total_h
+    -- Subtle vertical column dividers
+    local vx = 0
+    for c = 1, ncols - 1 do
+        vx = vx + col_w[c]
+        ops[#ops + 1] = {k = "rect", x = vx, y = y + 1, w = 1, h = math.max(0, total_h - 2), c = "divider"}
+    end
+    return total_h
 end
 
 local function layout_markdown(ops, text, y, w, ctx, uid, fg)
@@ -783,16 +1259,51 @@ local function layout_markdown(ops, text, y, w, ctx, uid, fg)
     for _, b in ipairs(md_blocks(text)) do
         if b.kind == "gap" then
             y = y + math.floor(ctx.lh * 0.5)
+        elseif b.kind == "hr" then
+            y = y + 6
+            ops[#ops + 1] = {k = "rect", x = 0, y = y, w = w, h = 1, c = "divider"}
+            y = y + 7
+        elseif b.kind == "quote" then
+            y = y + 3
+            local qy = y
+            local bg = {k = "rect", x = 0, y = qy, w = w, h = 0, c = "quote_bg", r = 4}
+            local bar = {k = "rect", x = 0, y = qy, w = 3, h = 0, c = "accent", r = 2}
+            ops[#ops + 1] = bg
+            ops[#ops + 1] = bar
+            local bottom = linked_lines(ops, b.source, 12, qy + 5, math.max(32, w - 20), ctx, uid, {color = "muted"})
+            local qh = (bottom - qy) + 5
+            bg.h, bar.h = qh, qh
+            y = qy + qh + 5
+        elseif b.kind == "heading" then
+            local lvl = b.level or 1
+            y = y + (lvl == 1 and 8 or lvl == 2 and 6 or 4)
+            local hcol = (lvl == 1 or lvl == 3) and "accent" or fg
+            y = linked_lines(ops, b.source, 0, y, w, ctx, uid, {color = hcol, bold = true})
+            if lvl <= 2 then
+                y = y + 2
+                ops[#ops + 1] = {k = "rect", x = 0, y = y, w = lvl == 1 and w or math.min(w, 180), h = 1,
+                    c = lvl == 1 and "divider" or "accent_dim"}
+                y = y + 5
+            else
+                y = y + 3
+            end
+        elseif b.kind == "bullet" then
+            local indent = (b.depth or 0) * 14
+            local mw = tw(b.mark or "•  ")
+            ops[#ops + 1] = {k = "text", x = indent, y = y, s = b.mark, c = b.mark_color or "accent"}
+            local tx = indent + mw
+            y = linked_lines(ops, b.source, tx, y, math.max(32, w - tx), ctx, uid, {color = fg})
+            y = y + 2
         elseif b.text then
-            local x = b.mark and tw(b.mark) or 0
-            if b.mark then ops[#ops + 1] = {k = "text", x = 0, y = y, s = b.mark, c = "accent"} end
-            if b.kind == "heading" then y = y + 4 end
-            y = linked_lines(ops, b.source, x, y, w - x, ctx, uid, {color = fg, bold = b.kind == "heading"})
-            y = y + (b.kind == "heading" and 4 or b.kind == "para" and 2 or 0)
+            y = linked_lines(ops, b.source, 0, y, w, ctx, uid, {color = fg})
+            y = y + 3
+        elseif b.kind == "table" and b.headers then
+            y = y + 4
+            y = y + layout_table(ops, b, y, w, ctx, uid) + 6
         elseif b.kind == "code" or b.kind == "table" then
             n = n + 1
             y = y + 4
-            y = y + layout_code(ops, b.lines, y, w, ctx, uid, n) + 6
+            y = y + layout_code(ops, b.lines, y, w, ctx, uid, n, b.lang) + 6
         end
     end
     return y - start
@@ -828,12 +1339,15 @@ local function layout_entry(e, w, ctx, st, prev)
         if has then ops[#ops + 1] = {k = "hit", id = "think_" .. e.uid, x = 0, y = 0, w = math.min(w, tw(label) + 12), h = lh, act = "expand", uid = e.uid} end
         h = lh
         if open and has then
-            local rows = wrap(e.text, w - 14)
-            ops[#ops + 1] = {k = "rect", x = 2, y = lh + 4, w = 2, h = #rows * lh, c = "divider"}
-            for i, row in ipairs(rows) do
-                ops[#ops + 1] = {k = "text", x = 12, y = lh + 4 + (i - 1) * lh, s = row, c = "muted"}
+            local th_ops = {}
+            local th_h = layout_markdown(th_ops, e.text, 0, math.max(40, w - 14), ctx, e.uid, "muted")
+            ops[#ops + 1] = {k = "rect", x = 2, y = lh + 4, w = 2, h = math.max(lh, th_h), c = "divider"}
+            for _, op in ipairs(th_ops) do
+                op.x = (op.x or 0) + 12
+                op.y = (op.y or 0) + lh + 4
+                ops[#ops + 1] = op
             end
-            h = lh + 8 + #rows * lh
+            h = lh + 8 + math.max(lh, th_h)
         end
     elseif e.role == "tool" then
         local open = st.expanded[e.uid]
@@ -956,6 +1470,22 @@ local function run_ops(st, ops, ox, oy, clip)
                 d.rect(x, y + op.h - 1, op.w, 1, with_alpha(T.theme.accent, hit.hovered and 0xff or 0x88))
                 if hit.clicked then open_ref(op.ref, st) end
             end
+        elseif k == "url_link" then
+            local x, hy = ox + op.x, math.max(y, clip.y)
+            local h = math.min(y + op.h, clip.y + clip.h) - hy
+            if h > 0 then
+                st.hit_rects[op.id] = {x = x, y = hy, w = op.w, h = h}
+                local hit = ui.hit(op.id, x, hy, op.w, h)
+                if hit.hovered then
+                    if ui.set_cursor then ui.set_cursor("pointer") end
+                    d.rect(x, hy, op.w, h, with_alpha(T.theme.accent, 0x22))
+                end
+                d.rect(x, y + op.h - 1, op.w, 1, with_alpha(T.theme.accent, hit.hovered and 0xff or 0x88))
+                if hit.clicked then
+                    clipboard_set(op.url)
+                    st.copied = op.id
+                end
+            end
         elseif k == "rect" then
             d.rect(ox + op.x, y, op.w, op.h, color(op.c), op.r or 0)
         elseif k == "border" then
@@ -983,11 +1513,14 @@ local function run_ops(st, ops, ox, oy, clip)
             if y >= clip.y and y + op.h <= clip.y + clip.h then
                 local hit = ui.hit(op.id, ox + op.x, y, op.w, op.h)
                 local copied = st.copied == op.id
-                if hit.hovered or copied then
+                if op.always or hit.hovered or copied then
                     if hit.hovered and ui.set_cursor then ui.set_cursor("pointer") end
-                    d.rect(ox + op.x, y, op.w, op.h, T.theme.hover_bg, 4)
+                    if hit.hovered or copied then
+                        d.rect(ox + op.x, y, op.w, op.h, T.theme.hover_bg, 4)
+                    end
                     local lbl = copied and "Copied" or "Copy"
-                    d.text(ox + op.x + math.floor((op.w - tw(lbl)) / 2), y + 2, lbl, copied and T.theme.running or T.theme.muted)
+                    d.text(ox + op.x + math.floor((op.w - tw(lbl)) / 2), y + 2, lbl,
+                        copied and T.theme.running or (hit.hovered and T.theme.ink or T.theme.dim))
                 end
                 if hit.clicked then
                     clipboard_set(op.text)
