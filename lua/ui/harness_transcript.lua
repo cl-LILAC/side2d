@@ -201,21 +201,255 @@ local function trim(s)
     return ((s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
-local function text_of(content)
-    -- string | { {type=text|input_text|output_text|Text, text=...}, ... }
-    if type(content) == "string" then return content end
-    if type(content) ~= "table" then return "" end
-    local parts = {}
+local IMAGE_MIMES = {
+    png = "image/png",
+    jpg = "image/jpeg",
+    jpeg = "image/jpeg",
+    gif = "image/gif",
+    bmp = "image/bmp",
+    webp = "image/webp",
+}
+
+local function decode_percent(p)
+    return (p:gsub("%%(%x%x)", function(h) return char(tonumber(h, 16)) end))
+end
+
+local function hash_string(s)
+    local n = #s
+    local h = 5381
+    local function feed_range(a, b)
+        for i = a, b do
+            h = (h * 33 + byte(s, i)) % 4294967296
+        end
+    end
+    if n <= 4096 then
+        feed_range(1, n)
+    else
+        feed_range(1, 256)
+        local q1 = math.floor(n * 0.25)
+        local q2 = math.floor(n * 0.50)
+        local q3 = math.floor(n * 0.75)
+        feed_range(q1, math.min(n, q1 + 255))
+        feed_range(q2, math.min(n, q2 + 255))
+        feed_range(q3, math.min(n, q3 + 255))
+        feed_range(n - 255, n)
+    end
+    return ("%08x"):format(h)
+end
+
+local function b64_key(media_type, data)
+    return ("b64:%s:%d:%s"):format(media_type or "image", #data, hash_string(data))
+end
+
+local function parse_data_uri(uri)
+    if type(uri) ~= "string" then return nil end
+    local media, data = uri:match("^data:([^;,]+);base64,(.+)$")
+    if media and data and data ~= "" then
+        return media:lower(), data
+    end
+    return nil
+end
+
+function M.is_image_path(target)
+    if type(target) ~= "string" or target == "" then return nil end
+    local clean = target:gsub("[?#].*$", "")
+    local ext = clean:match("%.([%a%d]+)$")
+    if not ext then return nil end
+    ext = ext:lower()
+    local mime = IMAGE_MIMES[ext]
+    if not mime then return nil end
+    return ext, mime
+end
+
+function M.parse_markdown_image(alt, target)
+    if type(target) ~= "string" then return nil end
+    local t = trim(target)
+    if t == "" then return nil end
+    -- Strip optional markdown title: target "title" or target 'title'
+    if t:sub(1, 1) == "<" then
+        local inner = t:match("^<([^>]+)>")
+        if inner then t = trim(inner) end
+    else
+        local head = t:match("^(%S+)%s+[\"'].*[\"']$")
+        if head then t = head end
+    end
+    local lower = t:lower()
+    if lower:match("^https?://") then return nil, "remote_url" end
+    if lower:match("^data:image/") then
+        local media, b64 = parse_data_uri(t)
+        if media and b64 then
+            return {
+                kind = "base64",
+                key = b64_key(media, b64),
+                data = b64,
+                media_type = media,
+                alt = alt or "",
+            }
+        end
+        return nil
+    end
+    if lower:match("^file://") then
+        t = decode_percent(t:sub(8))
+    elseif lower:match("^%a[%w+.-]*://") then
+        return nil
+    end
+    local _, mime = M.is_image_path(t)
+    if not mime then return nil end
+    local clean = t:gsub("[?#].*$", "")
+    return {
+        kind = "path",
+        key = "path:" .. clean,
+        path = clean,
+        media_type = mime,
+        alt = alt or "",
+    }
+end
+
+function M.extract_markdown_images(text)
+    local out = {}
+    if type(text) ~= "string" or not text:find("![", 1, true) then return out end
+    local fence
+    for line in (text .. "\n"):gmatch("(.-)\r?\n") do
+        if fence then
+            if line:match("^%s*" .. fence .. "+%s*$") then fence = nil end
+        else
+            local f = line:match("^%s*(```+)") or line:match("^%s*(~~~+)")
+            if f then
+                fence = f:sub(1, 3)
+            else
+                local pos, n = 1, #line
+                while pos <= n do
+                    local a = line:find("[`!]", pos)
+                    if not a then break end
+                    local ch = line:sub(a, a)
+                    if ch == "`" then
+                        local ticks = line:match("^(`+)", a)
+                        local ci = line:find(ticks, a + #ticks, true)
+                        pos = ci and (ci + #ticks) or (a + #ticks)
+                    else
+                        local _, b, alt, target = line:find("^!%[([^%]]*)%]%(([^%)]+)%)", a)
+                        if b then
+                            local desc = M.parse_markdown_image(alt, target)
+                            if desc then out[#out + 1] = desc end
+                            pos = b + 1
+                        else
+                            pos = a + 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
+local function extract_image_block(c)
+    if type(c) ~= "table" then return nil end
+    local t = c.type
+    if t ~= "image" and t ~= "input_image" and t ~= "image_url" then return nil end
+    local alt = type(c.alt) == "string" and c.alt or ""
+    -- Claude: {type="image", source={type="base64", media_type=..., data=...}}
+    if type(c.source) == "table" then
+        local src = c.source
+        if src.type == "base64" and type(src.data) == "string" and src.data ~= "" then
+            local media = type(src.media_type) == "string" and src.media_type or "image/png"
+            return {
+                kind = "base64",
+                key = b64_key(media, src.data),
+                data = src.data,
+                media_type = media,
+                alt = alt,
+            }
+        end
+        local spath = src.path or src.url
+        if type(spath) == "string" and spath ~= "" then
+            return M.parse_markdown_image(alt, spath)
+        end
+    end
+    -- Codex / OpenAI: {type="input_image"|"image_url", image_url="data:..." | {url="..."}}
+    local iu = c.image_url or c.url
+    if type(iu) == "table" then iu = iu.url end
+    if type(iu) == "string" and iu ~= "" then
+        local media, b64 = parse_data_uri(iu)
+        if media and b64 then
+            return {
+                kind = "base64",
+                key = b64_key(media, b64),
+                data = b64,
+                media_type = media,
+                alt = alt,
+            }
+        end
+        return M.parse_markdown_image(alt, iu)
+    end
+    -- Flat base64: {type="image", data=..., media_type=...}
+    if type(c.data) == "string" and c.data ~= "" then
+        local media, b64 = parse_data_uri(c.data)
+        if media and b64 then
+            return {
+                kind = "base64",
+                key = b64_key(media, b64),
+                data = b64,
+                media_type = media,
+                alt = alt,
+            }
+        end
+        media = type(c.media_type) == "string" and c.media_type
+            or (type(c.mime_type) == "string" and c.mime_type) or "image/png"
+        return {
+            kind = "base64",
+            key = b64_key(media, c.data),
+            data = c.data,
+            media_type = media,
+            alt = alt,
+        }
+    end
+    -- Flat path: {type="image", path=...}
+    if type(c.path) == "string" and c.path ~= "" then
+        return M.parse_markdown_image(alt, c.path)
+    end
+    return nil
+end
+
+local function format_timestamp(ts)
+    if type(ts) == "string" and ts ~= "" then
+        local hm = ts:match("T(%d%d:%d%d)") or ts:match(" (%d%d:%d%d)") or ts:match("^(%d%d:%d%d)$")
+        if hm then return hm end
+    elseif type(ts) == "number" and ts > 0 then
+        local sec = ts > 1e12 and math.floor(ts / 1000) or math.floor(ts)
+        local ok, formatted = pcall(os.date, "%H:%M", sec)
+        if ok and type(formatted) == "string" then return formatted end
+    end
+    return nil
+end
+M._format_timestamp = format_timestamp
+
+local function content_of(content)
+    -- string | { {type=text|input_text|output_text|Text|image|input_image|image_url, ...}, ... }
+    if type(content) == "string" then return content, nil end
+    if type(content) ~= "table" then return "", nil end
+    local parts, images = {}, nil
     for _, c in ipairs(content) do
-        if type(c) == "table" and type(c.text) == "string" then
-            parts[#parts + 1] = c.text
-        elseif type(c) == "table" and c.type == "image" then
-            parts[#parts + 1] = "[image]"
+        if type(c) == "table" then
+            local img = extract_image_block(c)
+            if img then
+                images = images or {}
+                images[#images + 1] = img
+            elseif type(c.text) == "string" then
+                parts[#parts + 1] = c.text
+            elseif c.type == "image" or c.type == "input_image" or c.type == "image_url" then
+                parts[#parts + 1] = "[image]"
+            end
         elseif type(c) == "string" then
             parts[#parts + 1] = c
         end
     end
-    return concat(parts, "\n")
+    return concat(parts, "\n"), images
+end
+
+local function text_of(content)
+    local text = content_of(content)
+    return text
 end
 
 local function first_line(s)
@@ -488,6 +722,7 @@ end
 function Reader:_push(e)
     e.uid = next_uid()
     e.v = 1
+    if e.timestamp == nil and self._cur_ts then e.timestamp = self._cur_ts end
     local n = #self.entries + 1
     self.entries[n] = e
     self.changed = true
@@ -553,7 +788,7 @@ function Reader:_tool(name, input, call_id)
     })
 end
 
-function Reader:_tool_result(call_id, output, is_error)
+function Reader:_tool_result(call_id, output, is_error, images)
     local e = call_id and self.by_call[call_id]
     if not e then
         e = self:_push({role = "tool", name = "result", summary = "", input = "", call_id = call_id})
@@ -561,14 +796,21 @@ function Reader:_tool_result(call_id, output, is_error)
     e.output = output or ""
     e.is_error = is_error and true or false
     e.done = true
+    if type(images) == "table" and #images > 0 then
+        e.images = e.images or {}
+        for _, img in ipairs(images) do e.images[#e.images + 1] = img end
+    end
     self:_touch(e)
     return e
 end
 
-function Reader:_text(role, text)
+function Reader:_text(role, text, images)
     text = trim(text)
-    if text == "" then return nil end
-    return self:_push({role = role, text = cap(text, 60000)})
+    local has_img = type(images) == "table" and #images > 0
+    if text == "" and not has_img then return nil end
+    local e = {role = role, text = cap(text, 60000)}
+    if has_img then e.images = images end
+    return self:_push(e)
 end
 
 ---------------------------------------------------------------------------
@@ -583,34 +825,33 @@ function claude.prefilter(line)
     return find(line, '"type":"user"', 1, true) ~= nil or find(line, '"type":"assistant"', 1, true) ~= nil
 end
 
-local function claude_user_string(self, text, obj)
+local function claude_user_string(self, text, obj, images)
     local t = trim(text)
-    if t == "" then return end
-    if obj.isMeta then return end
+    local has_img = type(images) == "table" and #images > 0
+    if t == "" and not has_img then return nil end
+    if obj.isMeta then return nil end
     local cmd = t:match("<command%-name>(.-)</command%-name>")
     if cmd then
         local args = trim(t:match("<command%-args>(.-)</command%-args>") or "")
-        self:_push({role = "meta", text = trim(cmd .. " " .. args)})
-        return
+        return self:_push({role = "meta", text = trim(cmd .. " " .. args)})
     end
     local stdout = t:match("^<local%-command%-stdout>(.-)</local%-command%-stdout>")
     if stdout then
-        if trim(stdout) ~= "" then self:_push({role = "system", text = cap(trim(stdout), 4000)}) end
-        return
+        if trim(stdout) ~= "" then return self:_push({role = "system", text = cap(trim(stdout), 4000)}) end
+        return nil
     end
-    if t:match("^<local%-command%-caveat>") or t:match("^<system%-reminder>") then return end
+    if t:match("^<local%-command%-caveat>") or t:match("^<system%-reminder>") then return nil end
     if t:match("^%[Request interrupted by user") then
-        self:_push({role = "meta", text = "Interrupted by user"})
-        return
+        return self:_push({role = "meta", text = "Interrupted by user"})
     end
     local bash_in = t:match("^<bash%-input>(.-)</bash%-input>")
-    if bash_in then self:_push({role = "user", text = "! " .. bash_in}); return end
+    if bash_in then return self:_push({role = "user", text = "! " .. bash_in}) end
     local bash_out = t:match("^<bash%-stdout>(.-)</bash%-stdout>")
     if bash_out then
-        if trim(bash_out) ~= "" then self:_push({role = "system", text = cap(trim(bash_out), 4000)}) end
-        return
+        if trim(bash_out) ~= "" then return self:_push({role = "system", text = cap(trim(bash_out), 4000)}) end
+        return nil
     end
-    self:_text("user", t)
+    return self:_text("user", t, images)
 end
 
 function claude.line(self, obj)
@@ -625,17 +866,42 @@ function claude.line(self, obj)
             claude_user_string(self, msg.content, obj)
             meta.status_hint = "working"
         elseif type(msg.content) == "table" then
+            local user_entry, pending_imgs
+            local function attach_img(img)
+                if user_entry then
+                    user_entry.images = user_entry.images or {}
+                    user_entry.images[#user_entry.images + 1] = img
+                    self:_touch(user_entry)
+                else
+                    pending_imgs = pending_imgs or {}
+                    pending_imgs[#pending_imgs + 1] = img
+                end
+            end
             for _, c in ipairs(msg.content) do
                 if type(c) == "table" then
                     if c.type == "tool_result" then
-                        self:_tool_result(c.tool_use_id, text_of(c.content), c.is_error)
+                        local out, tr_imgs = content_of(c.content)
+                        self:_tool_result(c.tool_use_id, out, c.is_error, tr_imgs)
                     elseif c.type == "text" and not obj.isMeta then
-                        claude_user_string(self, c.text or "", obj)
+                        local pushed = claude_user_string(self, c.text or "", obj, pending_imgs)
+                        if pushed and pushed.role == "user" then
+                            user_entry = pushed
+                            pending_imgs = nil
+                        end
                         meta.status_hint = "working"
-                    elseif c.type == "image" and not obj.isMeta then
-                        self:_push({role = "user", text = "[image]"})
+                    elseif (c.type == "image" or c.type == "input_image" or c.type == "image_url") and not obj.isMeta then
+                        local img = extract_image_block(c)
+                        if img then
+                            attach_img(img)
+                        else
+                            self:_push({role = "user", text = "[image]"})
+                        end
+                        meta.status_hint = "working"
                     end
                 end
+            end
+            if pending_imgs and #pending_imgs > 0 then
+                self:_text("user", "", pending_imgs)
             end
         end
     elseif obj.type == "assistant" then
@@ -643,10 +909,24 @@ function claude.line(self, obj)
         local content = msg.content
         if type(content) == "string" then content = {{type = "text", text = content}} end
         if type(content) ~= "table" then return end
+        local last_asst
         for _, c in ipairs(content) do
             if type(c) == "table" then
                 if c.type == "text" then
-                    self:_text("assistant", c.text)
+                    last_asst = self:_text("assistant", c.text) or last_asst
+                elseif c.type == "image" or c.type == "input_image" or c.type == "image_url" then
+                    local img = extract_image_block(c)
+                    if img then
+                        if last_asst then
+                            last_asst.images = last_asst.images or {}
+                            last_asst.images[#last_asst.images + 1] = img
+                            self:_touch(last_asst)
+                        else
+                            last_asst = self:_text("assistant", "", {img})
+                        end
+                    else
+                        last_asst = self:_text("assistant", "[image]") or last_asst
+                    end
                 elseif c.type == "thinking" or c.type == "redacted_thinking" then
                     self:_push({role = "thinking", text = c.type == "thinking" and trim(c.thinking or "") or "", duration_ms = obj.thinkingDurationMs})
                 elseif c.type == "tool_use" or c.type == "server_tool_use" then
@@ -729,11 +1009,13 @@ function codex.line(self, obj)
     end
     if obj.type ~= "response_item" then return end
     if p.type == "message" then
-        local text = text_of(p.content)
+        local text, images = content_of(p.content)
         if p.role == "user" then
-            if not codex_injected(text) then self:_text("user", text) end
+            if (images and #images > 0) or not codex_injected(text) then
+                self:_text("user", codex_injected(text) and "" or text, images)
+            end
         elseif p.role == "assistant" then
-            self:_text("assistant", text)
+            self:_text("assistant", text, images)
         end
     elseif p.type == "reasoning" then
         local parts = {}
@@ -802,13 +1084,38 @@ local function agy_strip_header(s)
     return trim(s)
 end
 
+local function agy_media_images(media)
+    if type(media) ~= "table" then return nil end
+    local imgs
+    for _, m in ipairs(media) do
+        if type(m) == "table" then
+            local mime = type(m.mime_type) == "string" and m.mime_type or ""
+            local desc
+            if type(m.data) == "string" and m.data ~= "" then
+                desc = extract_image_block({type = "image", data = m.data, media_type = mime ~= "" and mime or "image/png"})
+            elseif type(m.uri) == "string" and m.uri ~= "" then
+                desc = M.parse_markdown_image("", m.uri)
+                if not desc and mime:lower():match("^image/") and not m.uri:lower():match("^https?://") then
+                    local p = m.uri:gsub("^file://", "")
+                    desc = {kind = "path", key = "path:" .. p, path = p, media_type = mime, alt = ""}
+                end
+            end
+            if desc then
+                imgs = imgs or {}
+                imgs[#imgs + 1] = desc
+            end
+        end
+    end
+    return imgs
+end
+
 function agy.line(self, obj)
     if type(obj) ~= "table" then return end
     local t = obj.type
     if t == "USER_INPUT" then
         local c = obj.content or ""
         c = c:match("<USER_REQUEST>%s*(.-)%s*</USER_REQUEST>") or c
-        self:_text("user", c)
+        self:_text("user", c, agy_media_images(obj.media))
         self.meta.status_hint = "working"
     elseif t == "THINKING" or t == "REASONING" then
         self:_text("thinking", obj.summary or obj.content or "")
@@ -856,6 +1163,11 @@ function agy.line(self, obj)
         local out = agy_strip_header(obj.content)
         if obj.media and type(obj.media) == "table" and obj.media[1] then
             out = out .. "\n[" .. tostring(obj.media[1].mime_type or "media") .. "] " .. tostring(obj.media[1].uri or "")
+        end
+        local media_imgs = agy_media_images(obj.media)
+        if media_imgs then
+            e.images = e.images or {}
+            for _, img in ipairs(media_imgs) do e.images[#e.images + 1] = img end
         end
         e.output = out
         e.is_error = obj.status == "ERROR" or obj.error ~= nil or (obj.exit_code ~= nil and obj.exit_code ~= 0)
@@ -938,7 +1250,9 @@ function Reader:feed_line(line)
         self.bad_lines = self.bad_lines + 1
         return
     end
+    self._cur_ts = format_timestamp(obj.timestamp or obj.created_at)
     local ok, err = pcall(self.fmt.line, self, obj)
+    self._cur_ts = nil
     if not ok then
         self.bad_lines = self.bad_lines + 1
         self.last_error = tostring(err)

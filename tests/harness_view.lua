@@ -924,11 +924,408 @@ end
 
 app.on_event = function(s, ev) return false end
 
+local function check_images_and_timestamps()
+    -- 1. Claude base64 image + text combined, image-only, empty-image fallback, flat data, tool_result image, timestamps
+    local claude_img = table.concat({
+        [[{"type":"user","timestamp":"2026-12-10T04:12:04.137Z","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUg=="}},{"type":"text","text":"Check this screenshot"}]}}]],
+        [[{"type":"user","timestamp":"2026-12-10T04:13:00Z","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUg=="}}]}}]],
+        [[{"type":"user","message":{"role":"user","content":[{"type":"image"}]}}]],
+        [[{"type":"assistant","timestamp":"2026-12-10T04:14:22Z","message":{"role":"assistant","content":[{"type":"image","data":"UklGRg==","media_type":"image/webp"},{"type":"tool_use","id":"ti1","name":"Shot","input":{}}]}}]],
+        [[{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"ti1","content":[{"type":"text","text":"Captured"},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"/9j/4AAQ"}}]}]}}]],
+    }, "\n") .. "\n"
+    local ce = HT.parse_text("claude", claude_img)
+    assert(#ce == 5, "claude image entries: " .. #ce)
+    assert(ce[1].role == "user" and ce[1].text == "Check this screenshot" and ce[1].timestamp == "04:12", "claude user text + timestamp")
+    assert(ce[1].images and #ce[1].images == 1 and ce[1].images[1].kind == "base64"
+        and ce[1].images[1].media_type == "image/png" and ce[1].images[1].data == "iVBORw0KGgoAAAANSUhEUg==", "claude base64 attachment")
+    assert(ce[2].role == "user" and ce[2].text == "" and ce[2].timestamp == "04:13"
+        and ce[2].images and #ce[2].images == 1 and ce[2].images[1].key == ce[1].images[1].key, "image-only user entry has clean text and stable key")
+    assert(ce[3].role == "user" and ce[3].text == "[image]" and ce[3].images == nil, "placeholder image block keeps [image] fallback")
+    assert(ce[4].role == "assistant" and ce[4].timestamp == "04:14" and ce[4].images and ce[4].images[1].media_type == "image/webp", "flat image block")
+    assert(ce[5].role == "tool" and ce[5].output == "Captured" and ce[5].images and ce[5].images[1].media_type == "image/jpeg", "tool_result image attached")
+
+    -- 2. Codex / OpenAI input_image + image_url (string and object) + timestamps
+    local codex_img = table.concat({
+        [[{"timestamp":"2026-12-10T09:05:11.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Inspect UI"},{"type":"input_image","image_url":"data:image/jpeg;base64,/9j/4AAQSkZJRg=="}]}}]],
+        [[{"timestamp":"2026-12-10T09:06:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}}]],
+    }, "\n") .. "\n"
+    local xe = HT.parse_text("codex", codex_img)
+    assert(#xe == 2, "codex image entries")
+    assert(xe[1].text == "Inspect UI" and xe[1].timestamp == "09:05"
+        and xe[1].images and xe[1].images[1].kind == "base64" and xe[1].images[1].media_type == "image/jpeg", "codex input_image")
+    assert(xe[2].role == "assistant" and xe[2].text == "" and xe[2].timestamp == "09:06"
+        and xe[2].images and xe[2].images[1].media_type == "image/png", "codex image_url object")
+
+    -- 3. Antigravity timestamp extraction
+    local ae = HT.parse_text("agy", AGY)
+    assert(ae[1].timestamp == "04:06", "agy created_at timestamp: " .. tostring(ae[1].timestamp))
+
+    -- 4. Markdown image link extraction + inline md_blocks placement + http/non-image/code safety
+    local md = table.concat({
+        "Intro paragraph",
+        "![Architecture](file:///work/my%20shots/arch.PNG)",
+        "![Relative](./assets/ui.webp)",
+        "![Plain](shots/demo.jpeg)",
+        "![Remote](https://example.com/evil.png)",
+        "![NotImage](./notes.md)",
+        "`![InlineCode](/tmp/ignored.png)`",
+        "```md",
+        "![Fenced](/tmp/fenced.png)",
+        "```",
+        "Outro paragraph",
+    }, "\n")
+    local imgs = HT.extract_markdown_images(md)
+    assert(#imgs == 3, "only 3 local image links extracted (http/non-image/code ignored): " .. #imgs)
+    assert(imgs[1].kind == "path" and imgs[1].path == "/work/my shots/arch.PNG" and imgs[1].alt == "Architecture" and imgs[1].media_type == "image/png", "file:// decoded + case-insensitive PNG")
+    assert(imgs[2].path == "./assets/ui.webp" and imgs[2].media_type == "image/webp", "relative webp")
+    assert(imgs[3].path == "shots/demo.jpeg" and imgs[3].media_type == "image/jpeg", "plain jpeg")
+
+    local blocks = HV._md_blocks("First para\n\n![Shot](/tmp/shot.png)\n\nSecond para")
+    assert(blocks[1].kind == "para" and blocks[1].text == "First para", "para before image")
+    assert(blocks[2].kind == "gap" and blocks[3].kind == "image" and blocks[3].img.path == "/tmp/shot.png" and blocks[3].img.alt == "Shot", "inline image block in place")
+    assert(blocks[4].kind == "gap" and blocks[5].kind == "para" and blocks[5].text == "Second para", "para after image")
+
+    -- Remote HTTP markdown image renders as a safe URL link badge, never an image block
+    local rblocks = HV._md_blocks("![Logo](https://example.com/logo.png)")
+    assert(#rblocks == 1 and rblocks[1].kind == "para", "remote http image stays para")
+    local rplain, _, rspans = HV._parse_inline("![Logo](https://example.com/logo.png)")
+    assert(rplain == "[image: Logo]" and rspans[1] and rspans[1].url == "https://example.com/logo.png", "remote http image becomes URL link badge: " .. rplain)
+end
+
+local function check_inline_images_and_lightbox()
+    local d = side2.draw
+    local S = side2._settings or {}
+    side2._settings = S
+    local saved_s = {}
+    for k, v in pairs(S) do saved_s[k] = v end
+
+    local old_hit, old_reader, old_info = ui.hit, HV.reader_for, side2.state.info
+    local old_load_file, old_load_b64, old_load_bytes = d.image_load_file, d.image_load_base64, d.image_load_bytes
+    local old_img_info, old_image, old_raf = d.image_info, d.image, d.request_animation_frame
+    local old_ui_raf, old_fetch = ui.request_animation_frame, side2.state.image_fetch
+    local old_clip_set = side2.clipboard and side2.clipboard.set
+    local copied_clip
+    if side2.clipboard then
+        side2.clipboard.set = function(s) copied_clip = s end
+    end
+
+    local host = "local"
+    local action
+    local calls = {file = 0, b64 = 0, bytes = 0, fetch = 0, draw = {}, raf = 0}
+    local next_tex = 100
+    d.image_load_file = function(path)
+        calls.file = calls.file + 1
+        if path:find("broken", 1, true) then return {ok = false, err = "ENOENT"} end
+        next_tex = next_tex + 1
+        return {ok = true, id = next_tex, w = 1600, h = 1200}
+    end
+    d.image_load_base64 = function(key, b64)
+        calls.b64 = calls.b64 + 1
+        next_tex = next_tex + 1
+        return {ok = true, id = next_tex, w = 800, h = 400}
+    end
+    d.image_load_bytes = function(key, bytes)
+        calls.bytes = calls.bytes + 1
+        next_tex = next_tex + 1
+        return {ok = true, id = next_tex, w = 640, h = 480}
+    end
+    d.image_info = nil
+    d.image = function(id, x, y, w, h, r)
+        calls.draw[#calls.draw + 1] = {id = id, x = x, y = y, w = w, h = h, r = r}
+    end
+    local function bump_raf() calls.raf = calls.raf + 1 end
+    d.request_animation_frame = bump_raf
+    ui.request_animation_frame = bump_raf
+    side2.state.image_fetch = function(path, cwd)
+        calls.fetch = calls.fetch + 1
+        return {path = "/remote/work/" .. path, mime_type = "image/png", bytes = "PNGDATA", mtime_ms = 1234}
+    end
+    side2.state.info = function() return {host = host, focus = "terminal", session = 9901} end
+    ui.hit = function(id, ...)
+        local hit = old_hit(id, ...)
+        if id == action then hit.clicked = true; action = nil end
+        return hit
+    end
+
+    local sid = 9901
+    HV.set_mode(sid, "chat")
+    HV.shared.lightbox = nil
+    HV.clear_image_cache()
+
+    local entries, _, reader = HT.parse_text("claude", table.concat({
+        [[{"type":"user","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}},{"type":"text","text":"Look"}]}}]],
+        [[{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Before\n\n![Shot](./shots/frame.png)\n\n![Missing](/tmp/broken.png)\n\nAfter"}]}}]],
+    }, "\n") .. "\n")
+    HV.reader_for = function() return {reader = reader, harness = "claude", cwd = "/work"} end
+
+    local st = {}
+    local function draw(click_id)
+        calls.draw = {}
+        action = click_id
+        HV.draw(st, d, {x = 0, y = 0, w = 800, h = 700}, sid, node_for(sid), {alive = true}, side2.state.info())
+        assert(not action, "expected hit target: " .. tostring(action))
+    end
+
+    -- Frame 1: decode budget = 2 (decodes base64 + frame.png; broken.png deferred -> raf requested)
+    S.chat_inline_images = true
+    S.chat_image_paths = "all"
+    S.chat_image_max_height = 200
+    draw()
+    assert(calls.b64 == 1 and calls.file == 1 and calls.raf >= 1, "per-frame decode budget caps at 2 and schedules RAF")
+    -- Frame 2: decodes the 3rd (broken.png) which fails and caches error
+    local raf_before = calls.raf
+    draw()
+    assert(calls.b64 == 1 and calls.file == 2, "frame 2 decodes remaining image once")
+    -- Verify aspect ratio clamped to chat_image_max_height = 200 (1600x1200 -> 267x200)
+    local found_4_3 = false
+    for _, dr in ipairs(calls.draw) do
+        if dr.h == 200 and math.abs(dr.w - 267) <= 1 then found_4_3 = true end
+    end
+    assert(found_4_3, "1600x1200 image aspect-fit to max_height=200")
+    -- Frame 3: everything cached (including failed broken.png) -> 0 new loads!
+    draw()
+    assert(calls.b64 == 1 and calls.file == 2, "cached ok & failed images are never re-fetched/re-decoded")
+
+    -- Click-to-lightbox: open on inline image click, copy path, Escape closes, outside click closes
+    local img_hit_id
+    for id in pairs(st.hit_rects) do
+        if id:match("^img_" .. entries[2].uid .. "_") then img_hit_id = id; break end
+    end
+    assert(img_hit_id, "inline image hit rect registered")
+    draw(img_hit_id)
+    assert(HV.shared.lightbox and HV.shared.lightbox.w == 1600 and HV.shared.lightbox.h == 1200
+        and HV.shared.lightbox.path == "/work/shots/frame.png" and HV.shared.lightbox.title == "Shot", "click opens lightbox")
+    draw() -- draws lightbox overlay
+    local saw_large = false
+    for _, dr in ipairs(calls.draw) do
+        if dr.id == HV.shared.lightbox.id and dr.h > 200 then saw_large = true end
+    end
+    assert(saw_large, "lightbox draws aspect-fit large image")
+    assert(st.lightbox_card_r and st.lightbox_close_r and st.lightbox_copy_r, "lightbox card, close, and copy rects set")
+    copied_clip = nil
+    draw("hv_lb_copy")
+    if side2.clipboard then
+        assert(copied_clip == "/work/shots/frame.png", "lightbox Copy Path copies resolved path")
+    end
+    assert(HV.on_event(st, key("Escape")) == true and HV.shared.lightbox == nil, "Escape closes lightbox")
+    -- Re-open and close via close button
+    draw(img_hit_id)
+    assert(HV.shared.lightbox ~= nil, "lightbox re-opened")
+    draw("hv_lb_close")
+    assert(HV.shared.lightbox == nil, "close button closes lightbox")
+    -- Re-open and close via clicking outside modal card
+    draw(img_hit_id); draw()
+    assert(HV.shared.lightbox ~= nil, "lightbox re-opened for outside click")
+    assert(HV.on_event(st, {kind = "down", button = 1, x = 2, y = 2}) == true and HV.shared.lightbox == nil, "clicking outside card closes lightbox")
+
+    -- Policy: chat_inline_images = false -> 0 loads, 0 d.image draws
+    HV.clear_image_cache()
+    calls.file, calls.b64, calls.bytes, calls.fetch = 0, 0, 0, 0
+    S.chat_inline_images = false
+    draw()
+    assert(calls.b64 == 0 and calls.file == 0 and #calls.draw == 0, "chat_inline_images=false disables all image loads & draws")
+
+    -- Policy: chat_image_paths = "off" -> base64 loads, path does NOT
+    HV.clear_image_cache()
+    calls.file, calls.b64, calls.bytes, calls.fetch = 0, 0, 0, 0
+    S.chat_inline_images = true
+    S.chat_image_paths = "off"
+    draw()
+    assert(calls.b64 == 1 and calls.file == 0 and calls.fetch == 0, "chat_image_paths=off allows base64 only")
+
+    -- Policy: chat_image_paths = "local" on remote host -> does NOT call image_fetch
+    HV.clear_image_cache()
+    calls.file, calls.b64, calls.bytes, calls.fetch = 0, 0, 0, 0
+    host = "peer"
+    S.chat_image_paths = "local"
+    draw()
+    assert(calls.b64 == 1 and calls.fetch == 0 and calls.bytes == 0, "chat_image_paths=local skips remote image_fetch")
+
+    -- Policy: chat_image_paths = "all" on remote host -> calls image_fetch + image_load_bytes!
+    HV.clear_image_cache()
+    calls.file, calls.b64, calls.bytes, calls.fetch = 0, 0, 0, 0
+    S.chat_image_paths = "all"
+    draw()
+    assert(calls.b64 == 1 and calls.fetch == 1 and calls.bytes == 1, "chat_image_paths=all fetches remote image via image_fetch + image_load_bytes")
+
+    -- Restore everything cleanly
+    HV.shared.lightbox = nil
+    HV.shared.seen[sid] = nil
+    HV.clear_image_cache()
+    for k in pairs(S) do S[k] = nil end
+    for k, v in pairs(saved_s) do S[k] = v end
+    ui.hit, HV.reader_for, side2.state.info = old_hit, old_reader, old_info
+    d.image_load_file, d.image_load_base64, d.image_load_bytes = old_load_file, old_load_b64, old_load_bytes
+    d.image_info, d.image, d.request_animation_frame = old_img_info, old_image, old_raf
+    ui.request_animation_frame, side2.state.image_fetch = old_ui_raf, old_fetch
+    if side2.clipboard then side2.clipboard.set = old_clip_set end
+end
+
+local function check_chat_settings_and_font()
+    local d = side2.draw
+    local S = side2._settings or {}
+    side2._settings = S
+    local saved_s = {}
+    for k, v in pairs(S) do saved_s[k] = v end
+
+    local old_hit, old_reader, old_info = ui.hit, HV.reader_for, side2.state.info
+    local old_chat_text, old_measure_chat = d.chat_text, d.measure_chat
+
+    local sid = 9902
+    local action
+    local chat_text_calls = {}
+    local chat_lh = 16
+    d.chat_text = function(x, y, s, c, bold, italic)
+        chat_text_calls[#chat_text_calls + 1] = {s = tostring(s), bold = bold, italic = italic}
+        return #tostring(s) * 7
+    end
+    d.measure_chat = function(s)
+        local _, n = tostring(s):gsub("[^\128-\191]", "")
+        return n * (chat_lh == 16 and 7 or 10), chat_lh
+    end
+    side2.state.info = function() return {host = "local", focus = "terminal", session = sid} end
+    ui.hit = function(id, ...)
+        local hit = old_hit(id, ...)
+        if id == action then hit.clicked = true; action = nil end
+        return hit
+    end
+
+    local long_code_lines = {}
+    for i = 1, 40 do long_code_lines[i] = ("local v%d = %d"):format(i, i) end
+    local code_block = "```lua\\n" .. table.concat(long_code_lines, "\\n") .. "\\n```"
+    local entries, _, reader = HT.parse_text("claude", table.concat({
+        [[{"type":"user","timestamp":"2026-12-10T11:22:00Z","message":{"role":"user","content":"Hello agent"}}]],
+        [[{"type":"assistant","timestamp":"2026-12-10T11:23:00Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Deep thought\nLine 2"},{"type":"tool_use","id":"tc1","name":"Bash","input":{"command":"echo hi"}},{"type":"text","text":"Reply with *italic* text.\n\n]] .. code_block .. [["}]}}]],
+        [[{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tc1","content":"hi"}]}}]],
+    }, "\n") .. "\n")
+    local user_e, think_e, tool_e, asst_e = entries[1], entries[2], entries[3], entries[4]
+    HV.reader_for = function() return {reader = reader, harness = "claude", cwd = "/work"} end
+    HV.set_mode(sid, "chat")
+
+    local st = {}
+    local function draw(rect, click_id)
+        chat_text_calls = {}
+        action = click_id
+        HV.draw(st, d, rect or {x = 0, y = 0, w = 800, h = 900}, sid, node_for(sid), {alive = true}, side2.state.info())
+        assert(not action, "expected hit target: " .. tostring(action))
+    end
+
+    -- 1. Independent chat font (d.chat_text / d.measure_chat) + italic pass-through
+    draw()
+    local saw_reply, saw_italic = false, false
+    for _, call in ipairs(chat_text_calls) do
+        if call.s:find("Reply", 1, true) then saw_reply = true end
+        if call.s == "italic" and call.italic then saw_italic = true end
+    end
+    assert(saw_reply and saw_italic, "d.chat_text used for chat prose with italic flag")
+    local h_small_font = st.content_h
+    chat_lh = 24
+    draw()
+    assert(st.content_h > h_small_font + 60, "larger chat font immediately updates chat layout height")
+    chat_lh = 16
+
+    -- 2. chat_density: compact < comfortable < spacious
+    S.chat_density = "compact"; draw(); local h_compact = st.content_h
+    S.chat_density = "comfortable"; draw(); local h_comfort = st.content_h
+    S.chat_density = "spacious"; draw(); local h_spacious = st.content_h
+    assert(h_compact < h_comfort and h_comfort < h_spacious,
+        ("chat_density scales spacing (%d < %d < %d)"):format(h_compact, h_comfort, h_spacious))
+    S.chat_density = "comfortable"
+
+    -- 3. chat_max_width: narrow (680), medium (860), wide (1120), full
+    local wide = {x = 0, y = 0, w = 1400, h = 900}
+    S.chat_max_width = "narrow"; draw(wide)
+    assert(st.content_w == 680 and st.content_x > 300, "narrow=680 centered: " .. tostring(st.content_w) .. "@" .. tostring(st.content_x))
+    S.chat_max_width = "medium"; draw(wide)
+    assert(st.content_w == 860, "medium=860")
+    S.chat_max_width = "wide"; draw(wide)
+    assert(st.content_w == 1120, "wide=1120")
+    S.chat_max_width = "full"; draw(wide)
+    assert(st.content_w > 1300, "full uses pane width: " .. tostring(st.content_w))
+    S.chat_max_width = "medium"
+
+    -- 4. chat_style: bubbles, cards, flat
+    S.chat_style = "bubbles"; draw()
+    local bub_ops = st.cache.items[user_e.uid].ops
+    assert(bub_ops[1].k == "border" and bub_ops[1].bg == "active_bg", "bubbles style user bubble")
+    S.chat_style = "cards"; draw()
+    local card_u_ops = st.cache.items[user_e.uid].ops
+    local card_a_ops = st.cache.items[asst_e.uid].ops
+    assert(card_u_ops[1].k == "border" and card_u_ops[1].bg == "panel_bg"
+        and card_a_ops[1].k == "border" and card_a_ops[1].bg == "panel_bg", "cards style borders")
+    S.chat_style = "flat"; draw()
+    local flat_u_ops = st.cache.items[user_e.uid].ops
+    local flat_a_ops = st.cache.items[asst_e.uid].ops
+    assert(flat_u_ops[1].k == "rect" and flat_u_ops[1].w == 3 and flat_a_ops[1].k == "rect" and flat_a_ops[1].w == 2, "flat style accent bars without fill boxes")
+    S.chat_style = "bubbles"
+
+    -- 5. chat_show_timestamps
+    S.chat_show_timestamps = false; draw()
+    local saw_ts = false
+    for _, call in ipairs(chat_text_calls) do if call.s == "11:22" or call.s == "11:23" then saw_ts = true end end
+    assert(not saw_ts, "timestamps hidden when chat_show_timestamps=false")
+    S.chat_show_timestamps = true; draw()
+    local saw_u_ts, saw_a_ts = false, false
+    for _, call in ipairs(chat_text_calls) do
+        if call.s == "11:22" then saw_u_ts = true end
+        if call.s == "11:23" then saw_a_ts = true end
+    end
+    assert(saw_u_ts and saw_a_ts, "timestamps shown on user and agent headers when enabled")
+    S.chat_show_timestamps = false
+
+    -- 6. chat_thinking_mode: collapsed / expanded (with click override) / hidden
+    st.expanded = {}
+    S.chat_thinking_mode = "expanded"; draw()
+    assert(st.cache.items[think_e.uid].h > 20, "thinking_mode=expanded opens thinking by default")
+    draw(nil, "think_" .. think_e.uid); draw()
+    assert(st.expanded[think_e.uid] == false and st.cache.items[think_e.uid].h == 16, "user click overrides expanded default")
+    S.chat_thinking_mode = "hidden"; draw()
+    assert(st.hit_rects["think_" .. think_e.uid] == nil, "thinking_mode=hidden omits thinking cards")
+    S.chat_thinking_mode = "collapsed"
+
+    -- 7. chat_tool_mode: collapsed / expanded / compact
+    st.expanded = {}
+    S.chat_tool_mode = "collapsed"; draw()
+    local h_tool_collapsed = st.cache.items[tool_e.uid].h
+    S.chat_tool_mode = "expanded"; draw()
+    local h_tool_expanded = st.cache.items[tool_e.uid].h
+    assert(h_tool_expanded > h_tool_collapsed + 40, "tool_mode=expanded opens tool cards by default")
+    S.chat_tool_mode = "compact"; draw()
+    local h_tool_compact = st.cache.items[tool_e.uid].h
+    assert(h_tool_compact < h_tool_collapsed and st.cache.items[tool_e.uid].ops[1].bg == "chip_bg", "tool_mode=compact renders slim pill")
+    S.chat_tool_mode = "collapsed"
+
+    -- 8. chat_code_max_lines: truncation + clickable "Show all N lines" toggle + 0 = unlimited
+    S.chat_code_max_lines = 10; draw()
+    local h_code_trunc = st.cache.items[asst_e.uid].h
+    local toggle_id = "code_toggle_" .. asst_e.uid .. "_1"
+    local saw_show_all = false
+    for _, op in ipairs(st.cache.items[asst_e.uid].ops) do
+        if op.k == "text" and op.s == "▾ Show all 40 lines" then saw_show_all = true end
+    end
+    assert(saw_show_all and st.hit_rects[toggle_id], "code block truncated at 10 lines with Show all toggle")
+    draw(nil, toggle_id); draw()
+    local h_code_full = st.cache.items[asst_e.uid].h
+    local mlh = 16
+    if d.measure_mono then local _, h = d.measure_mono("M"); if h then mlh = h end end
+    assert(h_code_full > h_code_trunc + 20 * mlh, "clicking Show all expands all 40 lines")
+    S.chat_code_max_lines = 0; st.code_expanded = {}; draw()
+    assert(st.hit_rects[toggle_id] == nil and st.cache.items[asst_e.uid].h >= h_code_full - 30, "chat_code_max_lines=0 renders unlimited without toggle")
+
+    -- Restore cleanly
+    HV.shared.seen[sid] = nil
+    for k in pairs(S) do S[k] = nil end
+    for k, v in pairs(saved_s) do S[k] = v end
+    ui.hit, HV.reader_for, side2.state.info = old_hit, old_reader, old_info
+    d.chat_text, d.measure_chat = old_chat_text, old_measure_chat
+end
+
 local tool_uid
 stages = {
     function() check_chat_cards(); return true end,
     function() -- pure checks
         check_json(); check_claude(); check_codex(); check_agy(); check_tailing(); check_resolution(); check_wrap(); check_chat_v2()
+        check_images_and_timestamps(); check_inline_images_and_lightbox(); check_chat_settings_and_font()
         check_settings(); check_remote_tail(); check_shell_detection(); check_remote_view()
         assert(not HV.is_active(SID, node_for(SID), {alive = true}), "starts in raw mode")
         assert(HV.should_offer(node_for(SID), {alive = true}), "harness leaf offers chat")
