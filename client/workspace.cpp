@@ -24,6 +24,12 @@ uint64_t now_ms() {
                       .count());
 }
 
+TerminalFrame unpack_terminal_frame(Message &&m) {
+  if (auto *cf = std::get_if<CompactTerminalFrame>(&m))
+    return unpack_frame(*cf);
+  return std::get<TerminalFrame>(std::move(m));
+}
+
 // A full Unix listener backlog can block connect() before we have a reader.
 Fd connect_workspace(const std::string &path) {
   auto addr = address(path);
@@ -588,7 +594,7 @@ std::vector<TerminalSummary> Workspace::sessions() {
 void Workspace::terminal(SessionId id, bool visited) {
   TerminalFrame f;
   if (id.value)
-    f = std::get<TerminalFrame>(request(TerminalAttach{id, {}}));
+    f = unpack_terminal_frame(request(TerminalAttach{id, {}}));
   else
     f = std::get<TerminalCreated>(request(TerminalCreate{})).frame;
   screen.session_id = f.session_id;
@@ -696,7 +702,7 @@ const TerminalFrame *Workspace::screen_for(SessionId id) {
   if (it != screens.end())
     return &it->second;
   try {
-    auto f = std::get<TerminalFrame>(request(TerminalAttach{id, {}}));
+    auto f = unpack_terminal_frame(request(TerminalAttach{id, {}}));
     auto cur = screen.session_id;
     frame(std::move(f));
     if (cur.value && screens.contains(cur))

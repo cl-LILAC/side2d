@@ -515,10 +515,43 @@ void wire_v5(Fixture &f, const std::string &daemon_exe) {
 
 #ifdef SIDE2_TEST_DESKTOP
     {
+      auto peer_term =
+          peer_direct
+              .call<TerminalCreated>(TerminalCreate{
+                  80,
+                  24,
+                  "/tmp",
+                  {"/bin/sh", "-c", "printf FLEET_PTY_OK; read x"}})
+              .session_id;
+      bool saw_output = false;
+      for (int i = 0; i < 60; ++i) {
+        auto tf =
+            peer_direct.call<TerminalFrame>(TerminalAttach{peer_term, {}});
+        if (contains(tf, "FLEET_PTY_OK")) {
+          saw_output = true;
+          break;
+        }
+        std::this_thread::sleep_for(50ms);
+      }
+      check(saw_output, "remote peer terminal produced initial output");
+
       auto fws = ui::Workspace::connect_fleet_peer(f.socket, "peer1", [] {});
       check(fws && fws->healthy() &&
                 fws->welcome.daemon_id == peer_direct.welcome.daemon_id,
             "ui::Workspace::connect_fleet_peer binds cleanly to peer1");
+      // Regression: FleetBind repacks TerminalAttach replies into
+      // CompactTerminalFrame when WireCapCompactFrames is negotiated.
+      const auto *sf = fws->screen_for(peer_term);
+      check(sf != nullptr && sf->session_id == peer_term && sf->cols == 80 &&
+                sf->rows == 24,
+            "FleetBind Workspace::screen_for unpacks CompactTerminalFrame");
+      check(sf != nullptr && contains(*sf, "FLEET_PTY_OK"),
+            "FleetBind Workspace::screen_for preserves remote terminal cells");
+      fws->terminal(peer_term, true);
+      check(fws->screen.session_id == peer_term && fws->screen.cols == 80 &&
+                fws->screen.rows == 24 && contains(fws->screen, "FLEET_PTY_OK"),
+            "FleetBind Workspace::terminal unpacks CompactTerminalFrame");
+      peer_direct.call<Ack>(TerminalClose{peer_term, SIGKILL});
     }
 #endif
     fc.call<Ack>(FleetPeerRemove{"peer1"});
