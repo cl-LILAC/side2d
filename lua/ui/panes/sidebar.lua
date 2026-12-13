@@ -13,23 +13,48 @@ local function space_status_from(sp, tabs_by_id, statuses_map)
     return counts
 end
 
+local function tab_icon(tab)
+    local tpl = tab.labels and tab.labels.template
+    if tpl == "claude" then return "CL"
+    elseif tpl == "codex" then return "CX"
+    elseif tpl == "agy" then return "AG"
+    elseif tpl == "dev-split" then return "||"
+    elseif tpl == "editor" then return "<>" end
+    if #(tab.nodes or {}) > 1 then return "||" end
+    local n = tab.nodes and tab.nodes[1]
+    if n and n.kind == "editor" then return "<>" end
+    return ">_"
+end
+
+local function is_space_expanded(s, host, hws, sp)
+    s.space_expanded = s.space_expanded or {}
+    local key = host.id .. ":" .. tostring(sp.id)
+    if s.space_expanded[key] ~= nil then return s.space_expanded[key] end
+    return host.active and sp.id == hws.active_space_id
+end
+
 local function load_optional(name)
     local ok, mod = pcall(ui.load, name)
     return ok and mod or nil
 end
 
-local function register_hint(rect, label, action)
+local function register_hint(rect, label, action, kind)
     if side2._hints_add and rect then
-        pcall(side2._hints_add, {rect = rect, kind = "space", label = label, action = action})
+        pcall(side2._hints_add, {rect = rect, kind = kind or "space", label = label, action = action})
     end
 end
 
 return {
     space_status_from = space_status_from,
+    tab_status = T.count_tab,
     init = function(s)
         s.scroll = 0
         s.content_h = 0
         s.modal = nil -- { mode = "new" | "rename" | "add_host", space_id, name_in, cwd_in, field = 1 }
+        s.rename = nil -- { host_id, tab, input }
+        s.drag_tab = nil -- { host_id, space_id, tab_id }
+        s.tab_rects = {}
+        s.space_expanded = {}
         s.herdr_collapsed = false
         s.offline_collapsed = true
         s.herdr_space_collapsed = {}
@@ -56,6 +81,67 @@ return {
     end,
 
     on_event = function(s, ev)
+        if s.rename then
+            if T.input_event(s.rename.input, ev, {
+                on_submit = function(text)
+                    local title = text:gsub("^%s+", ""):gsub("%s+$", "")
+                    if title ~= "" then
+                        local rinfo = s.rename
+                        if rinfo.host_id and side2.state.info().host ~= rinfo.host_id
+                            and side2.hosts and side2.hosts.select then
+                            side2.hosts.select(rinfo.host_id)
+                        end
+                        local t = rinfo.tab
+                        spaces.tab_update(t.id, {
+                            title = title,
+                            pinned = t.pinned,
+                            active_leaf = t.active_leaf,
+                            nodes = templates.copy_nodes(t.nodes),
+                            labels = t.labels,
+                            meta = t.meta,
+                        })
+                    end
+                    s.rename = nil
+                end,
+                on_cancel = function() s.rename = nil end,
+            }) then
+                return true
+            end
+            return ev.kind == "key" or ev.kind == "text"
+        end
+        if s.drag_tab and ev.kind == "move" then
+            local dt = s.drag_tab
+            local key = dt.host_id .. ":" .. tostring(dt.space_id)
+            local rects = s.tab_rects and s.tab_rects[key]
+            if rects and #rects > 1 then
+                local cur_idx
+                for i, tr in ipairs(rects) do
+                    if tr.tab_id == dt.tab_id then cur_idx = i; break end
+                end
+                if cur_idx then
+                    for i, tr in ipairs(rects) do
+                        if i ~= cur_idx and ev.y >= tr.y and ev.y < tr.y + tr.h then
+                            if side2.state.info().host ~= dt.host_id
+                                and side2.hosts and side2.hosts.select then
+                                side2.hosts.select(dt.host_id)
+                            end
+                            local new_order = {}
+                            for j, item in ipairs(rects) do new_order[j] = item.tab_id end
+                            table.remove(new_order, cur_idx)
+                            table.insert(new_order, i, dt.tab_id)
+                            spaces.tab_reorder(dt.space_id, new_order)
+                            break
+                        end
+                    end
+                end
+            end
+            return true
+        end
+        if s.drag_tab and ev.kind == "up" then
+            s.drag_tab = nil
+            ui.release_capture()
+            return false
+        end
         if s.modal then
             local m = s.modal
             if ev.kind == "key" and ev.key == "Tab" then
@@ -115,7 +201,8 @@ return {
         local ws_state = spaces.state()
 
         local header_h = lh + 18
-        local footer_h = lh + 22
+        local footer_row_h = lh + 12
+        local footer_h = footer_row_h * 2 + 12
         local pad = 10
 
         -- Header
@@ -180,6 +267,7 @@ return {
         end
 
         local row_h = lh * 2 + 12
+        local tab_row_h = lh + 10
         local host_h = lh + 10
         local section_h = lh + 10
         local herdr_row_h = lh + 10
@@ -188,8 +276,17 @@ return {
         local total_h = 8
         for _, item in ipairs(active_hosts) do
             total_h = total_h + host_h + 2
-            local sp_list = item.host.workspace and item.host.workspace.spaces or {}
-            total_h = total_h + #sp_list * (row_h + 4)
+            local hws = item.host.workspace
+            local sp_list = hws and hws.spaces or {}
+            for _, sp in ipairs(sp_list) do
+                total_h = total_h + row_h + 4
+                if is_space_expanded(s, item.host, hws, sp) then
+                    local n_tabs = #(sp.tab_order or {})
+                    if n_tabs > 0 then
+                        total_h = total_h + n_tabs * (tab_row_h + 2) + 4
+                    end
+                end
+            end
         end
         if #offline_hosts > 0 then
             total_h = total_h + section_h + 6
@@ -294,6 +391,7 @@ return {
             return y + host_h + 2
         end
 
+        s.tab_rects = {}
         T.scroll_area("spaces_scroll", s, list_r, total_h, function(scroll)
             local y = list_r.y + 6 - scroll
             for _, entry in ipairs(active_hosts) do
@@ -305,40 +403,100 @@ return {
                     local htabs = {}
                     for _, t in ipairs(hws.tabs or {}) do htabs[t.id] = t end
                     local hst = host.statuses or {}
+                    local function hstatus(sid) return hst[sid] or {} end
                     for i, sp in ipairs(hws.spaces) do
                         local active = host.active and sp.id == hws.active_space_id
+                        local sp_key = host.id .. ":" .. tostring(sp.id)
+                        local expanded = is_space_expanded(s, host, hws, sp)
+                        local order = sp.tab_order or {}
                         local box = {x = list_r.x + 8, y = y, w = list_r.w - 16, h = row_h}
-                        local hit = ui.hit("space_" .. host.id .. "_" .. sp.id, box.x, box.y, box.w, box.h)
-                        if hit.hovered and ui.set_cursor then ui.set_cursor("pointer") end
+                        local sp_accent = (identities[host.id] and identity.space_color(host.id, sp, identities[host.id]))
+                            or (identities[host.id] and identities[host.id].color) or th.accent
+                        local chev_r = {x = box.x + 4, y = box.y, w = 16, h = row_h}
+                        local plus_w = 20
+                        local plus_r = {x = box.x + box.w - plus_w - 4, y = box.y + 4, w = plus_w, h = lh + 4}
+                        local body_x = box.x + 20
+                        local body_w = math.max(24, box.w - 20 - plus_w - 6)
+                        local hit = ui.hit("space_" .. host.id .. "_" .. sp.id, body_x, box.y, body_w, box.h)
+                        local chev_hit = ui.hit("space_exp_" .. host.id .. "_" .. sp.id, chev_r.x, chev_r.y, chev_r.w, chev_r.h)
+                        local row_hovered = hit.hovered or chev_hit.hovered
+                        if (row_hovered) and ui.set_cursor then ui.set_cursor("pointer") end
+
                         local custom = identities[host.id] and identity.space_accent(sp)
                         if active then
                             d.rect(box.x, box.y, box.w, box.h, th.active_bg, 6)
-                            d.rect(box.x, box.y + 6, 3, box.h - 12, custom or (identities[host.id] or {}).color or th.accent, 2)
-                        elseif hit.hovered then
+                            d.rect(box.x, box.y + 6, 3, box.h - 12, custom or sp_accent, 2)
+                        elseif row_hovered then
                             d.rect(box.x, box.y, box.w, box.h, th.hover_bg, 6)
                         end
+
+                        -- Expand/collapse chevron for nested tabs
+                        if #order > 0 then
+                            d.text(chev_r.x + 4, box.y + 5, expanded and "▾" or "▸",
+                                chev_hit.hovered and th.ink or th.dim)
+                        end
+
                         local counts = space_status_from(sp, htabs, hst)
-                        local name_x = T.status_pips(box.x + 10, box.y + math.floor(lh / 2) + 5, counts)
+                        local name_x = T.status_pips(body_x + 2, box.y + math.floor(lh / 2) + 5, counts)
                         local idx_str = (host.active and i <= 9) and tostring(i) or ""
                         if custom then
                             d.circle(name_x + 3, box.y + 5 + lh / 2, 3, custom)
                             name_x = name_x + 11
                         end
-                        d.text(name_x, box.y + 5, T.truncate(sp.name, box.x + box.w - 26 - name_x), active and th.ink or (th.text or th.ink))
+
+                        local right_reserve = plus_w + 8
+                        local badge_w = 0
                         if counts.running > 0 then
                             local badge = tostring(counts.running)
-                            local bw = d.measure_text(badge) + 10
-                            d.rect(box.x + box.w - bw - 6, box.y + 4, bw, lh + 2, th.accent_dim, 4)
-                            d.text(box.x + box.w - bw - 1, box.y + 5, badge, th.accent)
+                            badge_w = d.measure_text(badge) + 10
+                            local bx = box.x + box.w - right_reserve - badge_w - 2
+                            d.rect(bx, box.y + 4, badge_w, lh + 2, th.accent_dim, 4)
+                            d.text(bx + 5, box.y + 5, badge, th.accent)
+                            right_reserve = right_reserve + badge_w + 4
                         elseif idx_str ~= "" then
-                            d.text(box.x + box.w - 16, box.y + 5, idx_str, th.dim)
+                            local iw = d.measure_text(idx_str) + 4
+                            d.text(box.x + box.w - right_reserve - iw, box.y + 5, idx_str, th.dim)
+                            right_reserve = right_reserve + iw + 4
                         end
+
+                        d.text(name_x, box.y + 5, T.truncate(sp.name, math.max(12, box.x + box.w - right_reserve - name_x)),
+                            active and th.ink or (th.text or th.ink))
                         local sub = T.short_path(sp.cwd)
-                        d.text(box.x + 24, box.y + lh + 7, T.truncate(sub, box.w - 30), th.dim)
+                        if not expanded and #order > 0 then
+                            sub = tostring(#order) .. ( #order == 1 and " tab · " or " tabs · ") .. sub
+                        end
+                        d.text(body_x + 4, box.y + lh + 7, T.truncate(sub, math.max(12, box.w - 26)), th.dim)
+
+                        -- Per-space "+" New Tab template menu button
+                        local plus_id = active and "new_tab_btn" or ("new_tab_" .. host.id .. "_" .. sp.id)
+                        local plus_btn = T.button(plus_id, plus_r, "+", {
+                            bg = active and (th.chip_bg or th.hover_bg) or 0x00000000,
+                            fg = (active or row_hovered) and th.accent or th.dim,
+                            hover_bg = th.hover_bg,
+                        })
+                        if plus_btn.clicked then
+                            local items = {}
+                            for _, tpl in ipairs(templates.list()) do
+                                items[#items + 1] = {
+                                    label = tpl.icon .. "  " .. tpl.title,
+                                    action = function()
+                                        if not host.active and side2.hosts and side2.hosts.select then
+                                            side2.hosts.select(host.id)
+                                        end
+                                        s.space_expanded[sp_key] = nil
+                                        templates.spawn_tab(tpl.id, sp)
+                                    end,
+                                }
+                            end
+                            T.open_menu(plus_r.x, plus_r.y + plus_r.h + 4, items)
+                        end
 
                         local function select_space()
                             if not host.active and side2.hosts and side2.hosts.select then
                                 side2.hosts.select(host.id)
+                            end
+                            if s.space_expanded[sp_key] == false then
+                                s.space_expanded[sp_key] = nil
                             end
                             spaces.select(sp.id)
                             local active_tab = htabs[sp.active_tab_id]
@@ -351,9 +509,13 @@ return {
                             end
                         end
                         if y + row_h >= list_r.y and y <= list_r.y + list_r.h then
-                            register_hint(box, entry.label .. "/" .. sp.name, select_space)
+                            register_hint(box, entry.label .. "/" .. sp.name, select_space, "space")
                         end
-                        if hit.clicked then select_space() end
+                        if chev_hit.clicked and #order > 0 then
+                            s.space_expanded[sp_key] = not expanded
+                        elseif hit.clicked then
+                            select_space()
+                        end
                         if hit.right_clicked then
                             local mx, my = ui.mouse()
                             T.open_menu(mx, my, {
@@ -399,6 +561,135 @@ return {
                             })
                         end
                         y = y + row_h + 4
+
+                        -- Nested tabs underneath this Space
+                        if expanded and #order > 0 then
+                            local rail_top = y
+                            local tab_list_rects = {}
+                            s.tab_rects[sp_key] = tab_list_rects
+                            for _, tid in ipairs(order) do
+                                local tab = htabs[tid]
+                                if tab then
+                                    local tab_active = active and tab.id == sp.active_tab_id
+                                    local tr = {x = list_r.x + 22, y = y, w = list_r.w - 30, h = tab_row_h}
+                                    tab_list_rects[#tab_list_rects + 1] = {tab_id = tab.id, y = tr.y, h = tr.h + 2}
+
+                                    local close_r = {x = tr.x + tr.w - 20, y = tr.y + 2, w = 18, h = tr.h - 4}
+                                    local thit = ui.hit("tab_" .. host.id .. "_" .. sp.id .. "_" .. tab.id,
+                                        tr.x, tr.y, tr.w - (tab.pinned and 0 or 20), tr.h)
+                                    local close_hit = not tab.pinned
+                                        and ui.hit("tab_x_" .. host.id .. "_" .. tab.id, close_r.x, close_r.y, close_r.w, close_r.h) or nil
+
+                                    if (thit.hovered or (close_hit and close_hit.hovered)) and ui.set_cursor then
+                                        ui.set_cursor("pointer")
+                                    end
+                                    if tab_active then
+                                        d.rect(tr.x, tr.y, tr.w, tr.h, th.active_bg, 5)
+                                        d.rect(tr.x, tr.y + 4, 2, tr.h - 8, sp_accent, 1)
+                                    elseif thit.hovered or (close_hit and close_hit.hovered) then
+                                        d.rect(tr.x, tr.y, tr.w, tr.h, th.hover_bg, 5)
+                                    end
+
+                                    local icon = tab_icon(tab)
+                                    local tcounts = T.count_tab(tab, hstatus)
+                                    local ty = tr.y + math.floor((tr.h - lh) / 2)
+                                    local lx = T.status_pips(tr.x + 7, tr.y + math.floor(tr.h / 2), tcounts)
+                                    d.text(lx, ty, icon, tab_active and sp_accent or th.dim)
+                                    lx = lx + d.measure_text(icon) + 5
+
+                                    if s.rename and s.rename.host_id == host.id and s.rename.tab.id == tab.id then
+                                        T.input_draw("tab_rename", s.rename.input, {
+                                            x = lx, y = tr.y + 1,
+                                            w = math.max(30, tr.w - (lx - tr.x) - 6), h = tr.h - 2,
+                                        }, {focused = true})
+                                    else
+                                        local max_tw = math.max(12, tr.x + tr.w - lx - (tab.pinned and 8 or 22))
+                                        d.text(lx, ty, T.truncate(tab.title, max_tw), tab_active and th.ink or th.muted)
+                                    end
+
+                                    if close_hit and (tab_active or thit.hovered or close_hit.hovered) then
+                                        if close_hit.hovered then
+                                            d.rect(close_r.x, close_r.y, close_r.w, close_r.h, 0x3b2b34ff, 4)
+                                        end
+                                        d.text(close_r.x + 5, ty, "×", close_hit.hovered and th.exited or th.dim)
+                                    end
+                                    if close_hit and close_hit.clicked then
+                                        if not host.active and side2.hosts and side2.hosts.select then
+                                            side2.hosts.select(host.id)
+                                        end
+                                        spaces.tab_close(tab.id)
+                                    end
+
+                                    local function select_tab()
+                                        if not host.active and side2.hosts and side2.hosts.select then
+                                            side2.hosts.select(host.id)
+                                        end
+                                        if not active then spaces.select(sp.id) end
+                                        spaces.tab_select(sp.id, tab.id)
+                                        for _, n in ipairs(tab.nodes or {}) do
+                                            if not n.is_split and n.kind == "terminal" and n.session_id > 0 then
+                                                spaces.clear_flags(n.session_id)
+                                            end
+                                        end
+                                    end
+                                    if y + tab_row_h >= list_r.y and y <= list_r.y + list_r.h then
+                                        register_hint(tr, sp.name .. "/" .. tab.title, select_tab, "tab")
+                                    end
+                                    if thit.pressed and not s.drag_tab and #order > 1 then
+                                        s.drag_tab = {host_id = host.id, space_id = sp.id, tab_id = tab.id}
+                                        ui.capture("tab_drag_" .. host.id .. "_" .. tab.id)
+                                    end
+                                    if thit.clicked then select_tab() end
+                                    if thit.double_clicked then
+                                        s.rename = {host_id = host.id, tab = tab, input = T.input_init(tab.title)}
+                                    end
+                                    if thit.right_clicked then
+                                        local mx, my = ui.mouse()
+                                        local function ensure_host()
+                                            if not host.active and side2.hosts and side2.hosts.select then
+                                                side2.hosts.select(host.id)
+                                            end
+                                        end
+                                        T.open_menu(mx, my, {
+                                            {label = "Rename Tab", action = function()
+                                                s.rename = {host_id = host.id, tab = tab, input = T.input_init(tab.title)}
+                                            end},
+                                            {label = tab.pinned and "Unpin Tab" or "Pin Tab", action = function()
+                                                ensure_host()
+                                                spaces.tab_update(tab.id, {
+                                                    title = tab.title, pinned = not tab.pinned, active_leaf = tab.active_leaf,
+                                                    nodes = templates.copy_nodes(tab.nodes), labels = tab.labels, meta = tab.meta,
+                                                })
+                                            end},
+                                            {sep = true},
+                                            {label = "Split Right (Shell)", action = function()
+                                                ensure_host()
+                                                templates.split_leaf(tab, tab.active_leaf, true, "terminal", sp.cwd)
+                                            end},
+                                            {label = "Split Down (Shell)", action = function()
+                                                ensure_host()
+                                                templates.split_leaf(tab, tab.active_leaf, false, "terminal", sp.cwd)
+                                            end},
+                                            {label = "Split Right (Editor)", action = function()
+                                                ensure_host()
+                                                templates.split_leaf(tab, tab.active_leaf, true, "editor", sp.cwd)
+                                            end},
+                                            {sep = true},
+                                            {label = "Close Tab", danger = true, action = function()
+                                                ensure_host()
+                                                spaces.tab_close(tab.id)
+                                            end},
+                                        })
+                                    end
+                                    y = y + tab_row_h + 2
+                                end
+                            end
+                            local rail_h = math.max(0, y - rail_top - 4)
+                            if rail_h > 0 then
+                                d.rect(list_r.x + 15, rail_top + 1, 1, rail_h, active and sp_accent or th.divider)
+                            end
+                            y = y + 4
+                        end
                     end
                 end
             end
@@ -536,12 +827,38 @@ return {
             end
         end)
 
-        -- Bottom rail controls: Files, Grid, Active Agents
+        -- Bottom rail controls: Inbox/Cmd/Prefs layered over Files/Grid/Active
         local fy = r.y + r.h - footer_h
         d.rect(r.x, fy, r.w - 1, footer_h, th.rail_bg)
         d.rect(r.x, fy, r.w - 1, 1, th.divider)
-        local cols = T.row({x = r.x + 6, y = fy + 4, w = r.w - 13, h = footer_h - 8}, {{flex = 1}, {flex = 1}, {flex = 1}}, {gap = 4})
         local btn_bg = th.chip_bg or th.hover_bg
+
+        local attn_items = (side2.hosts and side2.hosts.attention_items and side2.hosts.attention_items()) or {}
+        local attn_count = #attn_items
+        local top_cols = T.row({x = r.x + 6, y = fy + 4, w = r.w - 13, h = footer_row_h},
+            {{flex = 1}, {flex = 1}, {flex = 1}}, {gap = 4})
+        local inbox_lbl = attn_count > 0 and ("● " .. tostring(attn_count)) or "Inbox"
+        if T.button("act_inbox", top_cols[1], inbox_lbl, {
+            bg = attn_count > 0 and 0x3a241cff or btn_bg,
+            fg = attn_count > 0 and 0xf2a65aff or th.muted,
+        }).clicked then
+            side2.commands.run("view.inbox_toggle")
+        end
+        if T.button("act_palette", top_cols[2], "Cmd", {
+            bg = btn_bg,
+            fg = th.accent,
+        }).clicked then
+            side2.commands.run("palette.open")
+        end
+        if T.button("act_settings", top_cols[3], "Prefs", {
+            bg = btn_bg,
+            fg = th.muted,
+        }).clicked then
+            side2.commands.run("settings.open")
+        end
+
+        local cols = T.row({x = r.x + 6, y = fy + 4 + footer_row_h + 4, w = r.w - 13, h = footer_row_h},
+            {{flex = 1}, {flex = 1}, {flex = 1}}, {gap = 4})
         local files_btn = T.button("toggle_explorer", cols[1], "Files", {
             active = s.explorer_open,
             bg = btn_bg,

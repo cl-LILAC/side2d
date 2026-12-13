@@ -383,4 +383,71 @@ local beh_txt = table.concat(drawn, "\n")
 assert(not beh_txt:find("Reading Column Width", 1, true) and not beh_txt:find("Max Thumbnail Height", 1, true),
     "chat_* settings stay hidden from generic Behavior tab")
 
-print("ui_round2: modifier-filtered whichkey, results close, shaders/config/chat settings tabs and global sidebar toggle verified")
+-- 6. Sidebar nested tabs (active auto-expanded, chevron expand/collapse, click-to-select) & 2-row footer
+local selected_space, selected_tab, cleared_sids = nil, nil, {}
+local sb_ws = {
+    active_space_id = 1,
+    spaces = {
+        {id = 1, name = "alpha", cwd = "/tmp/alpha", active_tab_id = 11, tab_order = {11, 12}},
+        {id = 2, name = "beta", cwd = "/tmp/beta", active_tab_id = 21, tab_order = {21}},
+    },
+    tabs = {
+        {id = 11, space_id = 1, title = "Claude", nodes = {{is_split = false, kind = "terminal", session_id = 101}}, labels = {template = "claude"}},
+        {id = 12, space_id = 1, title = "Shell", nodes = {{is_split = false, kind = "terminal", session_id = 102}}, labels = {template = "shell"}},
+        {id = 21, space_id = 2, title = "Build", nodes = {{is_split = false, kind = "terminal", session_id = 201}}, labels = {template = "shell"}},
+    },
+}
+side2.spaces.state = function() return sb_ws end
+side2.spaces.select = function(sid) selected_space = sid; sb_ws.active_space_id = sid end
+side2.spaces.tab_select = function(sid, tid) selected_tab = {sid, tid} end
+side2.spaces.clear_flags = function(tsid) cleared_sids[#cleared_sids + 1] = tsid end
+side2.spaces.status = function() return {} end
+side2.hosts = {
+    all_spaces = function()
+        return {{id = "local", label = "local", status = "connected", active = true, workspace = sb_ws, statuses = {}}}
+    end,
+    attention_items = function() return {{id = 1}} end,
+}
+local SB = ui.load("panes/sidebar.lua")
+local sb_st = {}
+SB.init(sb_st)
+local seen_hits = {}
+ui.hit = function(id, x, y, w, h)
+    seen_hits[id] = {x = x, y = y, w = w, h = h}
+    return real_hit(id, x, y, w, h)
+end
+run_frame(function() SB.draw(sb_st, side2.draw, {x = 0, y = 0, w = 240, h = 760}) end)
+assert(seen_hits["tab_local_1_11"] and seen_hits["tab_local_1_12"], "active space tabs rendered nested in sidebar")
+assert(not seen_hits["tab_local_2_21"], "inactive space collapsed by default")
+assert(seen_hits["act_inbox"] and seen_hits["act_palette"] and seen_hits["act_settings"], "top footer row has Inbox/Cmd/Prefs")
+assert(seen_hits["toggle_explorer"] and seen_hits["open_overview"] and seen_hits["open_active_agents"], "bottom footer row has Files/Grid/Active")
+assert(seen_hits["act_inbox"].y < seen_hits["toggle_explorer"].y, "Inbox/Cmd/Prefs row sits above Files/Grid/Active row")
+
+-- Click chevron on inactive space beta to expand its nested tab
+ui.hit = function(id, x, y, w, h)
+    local hres = real_hit(id, x, y, w, h)
+    if id == "space_exp_local_2" then hres.clicked = true end
+    return hres
+end
+run_frame(function() SB.draw(sb_st, side2.draw, {x = 0, y = 0, w = 240, h = 760}) end)
+seen_hits = {}
+ui.hit = function(id, x, y, w, h)
+    seen_hits[id] = {x = x, y = y, w = w, h = h}
+    return real_hit(id, x, y, w, h)
+end
+run_frame(function() SB.draw(sb_st, side2.draw, {x = 0, y = 0, w = 240, h = 760}) end)
+assert(seen_hits["tab_local_2_21"], "clicking chevron expands inactive space tabs")
+
+-- Click nested tab in space beta -> selects space beta + tab 21 + clears flags
+ui.hit = function(id, x, y, w, h)
+    local hres = real_hit(id, x, y, w, h)
+    if id == "tab_local_2_21" then hres.clicked = true end
+    return hres
+end
+run_frame(function() SB.draw(sb_st, side2.draw, {x = 0, y = 0, w = 240, h = 760}) end)
+ui.hit = real_hit
+assert(selected_space == 2 and selected_tab and selected_tab[1] == 2 and selected_tab[2] == 21,
+    "clicking nested tab switches space and selects tab")
+assert(cleared_sids[#cleared_sids] == 201, "clicking nested tab clears terminal flags")
+
+print("ui_round2: modifier-filtered whichkey, results close, shaders/config/chat settings tabs, nested sidebar tabs and global sidebar toggle verified")

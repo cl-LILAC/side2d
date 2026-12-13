@@ -769,7 +769,7 @@ return {
     on_event = function(s, ev)
         if T.menu_event(ev) then return true end
         local sb = ui.state("sidebar")
-        if sb and sb.modal then
+        if sb and (sb.modal or sb.rename or sb.drag_tab) then
             local mod = ui.load("panes/sidebar.lua")
             if mod.on_event(sb, ev) then return true end
         end
@@ -850,7 +850,6 @@ return {
         local info = api.info()
         local lh = info.ui_line or info.line
         local footer_h = math.ceil(lh) + 12
-        local tabbar_h = math.ceil(lh) + 18
         local max_sb_w = math.min(420, math.max(220, math.floor(w * 0.45)))
         local pref_sb_w = tonumber(s.sidebar_w) or (side2._settings and tonumber(side2._settings.sidebar_width)) or math.max(190, math.min(240, math.floor(w * 0.22)))
         local sidebar_w = s.sidebar_open and math.max(150, math.min(max_sb_w, math.floor(pref_sb_w))) or 0
@@ -925,20 +924,15 @@ return {
             end
         end
 
-        -- Top Tab Bar
-        local prev_tb = ui.state("tabbar")
-        if prev_tb then prev_tb.sidebar_open = s.sidebar_open end
-        local tb = ui.mount("tabbar", {x = main_x, y = 0, w = main_w, h = tabbar_h})
         if Z and Z.sync then Z.sync(s, active_tab) end
-        if tb then tb.zoomed = s.zoomed; tb.sidebar_open = s.sidebar_open end
 
         -- Active Space / Tab SplitTree Body (+ optional docked Project Results panel)
         local results_h = s.results_open and math.max(140, math.min(260, math.floor(body_h * 0.30))) or 0
         local content_r = {
             x = main_x,
-            y = tabbar_h,
+            y = 0,
             w = main_w,
-            h = math.max(1, body_h - tabbar_h - results_h),
+            h = math.max(1, body_h - results_h),
         }
         s.content_r = content_r
         active_ws, active_sp, active_tab = active_space_and_tab()
@@ -1012,7 +1006,7 @@ return {
             if prev_rs then prev_rs.on_close = close_results end
             local rs = ui.mount("results", {
                 x = main_x,
-                y = tabbar_h + content_r.h,
+                y = content_r.h,
                 w = main_w,
                 h = results_h,
             })
@@ -1027,18 +1021,41 @@ return {
         -- Footer Status Bar
         local fy = h - footer_h
         d.rect(0, fy, w, footer_h, th.footer_bg)
-        d.rect(0, fy, w, 1, th.divider)
-        local keymap = ui.mount("keymap", {x = 8, y = fy + 2, w = math.max(64, math.floor(w / 5)), h = footer_h - 4},
+        local host_id_info = I.enabled() and I.host_info(info.host)
+        local footer_accent = host_id_info and I.space_color(host_id_info.id, active_sp, host_id_info)
+        d.rect(0, fy, w, host_id_info and 2 or 1, footer_accent or th.divider)
+
+        local fx = 8
+        if not s.sidebar_open then
+            if T.button("show_sidebar_btn", {x = fx, y = fy + 2, w = 24, h = footer_h - 4}, "▸", {
+                bg = th.chip_bg or 0x1c242dff, fg = th.accent, hover_bg = th.hover_bg,
+            }).clicked and side2.commands and side2.commands.run then
+                side2.commands.run("view.sidebar_toggle")
+            end
+            fx = fx + 28
+        end
+        local keymap = ui.mount("keymap", {x = fx, y = fy + 2, w = math.max(64, math.floor(w / 5)), h = footer_h - 4},
             SIDE2_UI_DIR .. "/keymap_modal.lua")
+        fx = fx + (keymap.width or 70) + 8
+        if host_id_info then
+            local used = I.draw_host_pill(d, {x = fx, y = fy + 1, w = math.max(0, math.min(180, w - fx - 120)), h = footer_h - 2}, host_id_info)
+            if used > 0 then fx = fx + used + 8 end
+        end
+
         local host_label = (side2.hosts and side2.hosts.active_label and side2.hosts.active_label()) or "Local"
         local sp_label = active_sp and active_sp.name or "Workspace"
+        local tab_label = active_tab and active_tab.title or ""
         local path = info.path ~= "" and T.short_path(info.path) or "Scratch"
         local sidebar = s.sidebar_open and ui.state("sidebar")
         local notice = s.pane_shader_notice or (sidebar and sidebar.host_error) or side2._user_config_error or info.notice
-        local status = ("%s · %s   /   %s   /   %s%s   /   UI %d")
-            :format(host_label, sp_label, info.focus, info.dirty and "● " or "", path, info.reloads)
-        d.text(16 + (keymap.width or 70), fy + math.floor((footer_h - lh) / 2),
-            T.truncate(notice ~= "" and notice or status, math.max(40, w - (keymap.width or 70) - 180)),
+        local loc_prefix = host_id_info and sp_label or (host_label .. " · " .. sp_label)
+        if tab_label ~= "" then loc_prefix = loc_prefix .. " › " .. tab_label end
+        if s.zoomed then loc_prefix = loc_prefix .. " [ZOOM]" end
+        local status = ("%s   /   %s   /   %s%s   /   UI %d")
+            :format(loc_prefix, info.focus, info.dirty and "● " or "", path, info.reloads)
+        local right_reserve = info.diagnostics > 0 and 120 or 16
+        d.text(fx, fy + math.floor((footer_h - lh) / 2),
+            T.truncate(notice ~= "" and notice or status, math.max(40, w - fx - right_reserve)),
             notice ~= "" and th.attention or th.muted)
 
         if info.diagnostics > 0 then

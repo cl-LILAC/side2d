@@ -63,6 +63,7 @@ local function collect_chrome(hits, add)
         local key = hit.key or ""
         if hit.w > 0 and hit.h > 0 then
             local host, sid = key:match("^sidebar/space_(.+)_(%d+)$")
+            local tab_host, tab_sid, tab_tid = key:match("^sidebar/tab_(.+)_(%d+)_(%d+)$")
             local tid = tonumber(key:match("^tabbar/tab_(%d+)$"))
             if sid then
                 local space_id = tonumber(sid)
@@ -76,6 +77,24 @@ local function collect_chrome(hits, add)
                             if active then windows.focus_leaf(active, active.active_leaf) end
                             return
                         end
+                    end
+                end})
+            elseif tab_tid then
+                local space_id, target_tid = tonumber(tab_sid), tonumber(tab_tid)
+                add({kind = "tab", rect = hit, action = function()
+                    if side2.state.info().host ~= tab_host and
+                        not (side2.hosts and side2.hosts.select and side2.hosts.select(tab_host)) then return end
+                    local ws = side2.spaces.state()
+                    local target_sp, target_tab
+                    for _, sp in ipairs(ws.spaces or {}) do
+                        if sp.id == space_id then target_sp = sp; break end
+                    end
+                    for _, tab in ipairs(ws.tabs or {}) do
+                        if tab.id == target_tid and tab.space_id == space_id then target_tab = tab; break end
+                    end
+                    if target_sp and target_tab then
+                        if ws.active_space_id ~= space_id then side2.spaces.select(space_id) end
+                        return nav.select_tab(target_sp, target_tab)
                     end
                 end})
             elseif tid then

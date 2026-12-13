@@ -741,7 +741,7 @@ function M.modal_open()
     local km = ui.state("keymap")
     if km and (km.hover or km.completions or km.mode == "COMMAND") then return true end
     local sb, tb, q = ui.state("sidebar"), ui.state("tabbar"), ui.state("question")
-    return (sb and sb.modal) or (tb and tb.rename) or (q and q.prompt) or api.info().save_prompt
+    return (sb and (sb.modal or sb.rename)) or (tb and tb.rename) or (q and q.prompt) or api.info().save_prompt
 end
 
 function M.focus_follows_mouse_move(s, ev)
