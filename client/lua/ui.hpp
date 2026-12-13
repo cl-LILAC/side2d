@@ -1,4 +1,5 @@
 #pragma once
+#include "client/gfx/image_cache.hpp"
 #include "client/hosts.hpp"
 #include "client/windows.hpp"
 #include <vector>
@@ -33,11 +34,14 @@ public:
   float ui_scale{1.0f};
   std::string code_font_family{"monospace"};
   std::string ui_font_family{"sans-serif"};
+  std::string chat_font_family;
+  int chat_font_size{0};
+  ImageCache *images{nullptr};
   std::string cursor_shape{"default"};
   int reloads{};
   std::string error;
   explicit Ui(Panes &, Windows &, std::string script,
-              HostManager *hosts = nullptr);
+              HostManager *hosts = nullptr, ImageCache *images = nullptr);
   ~Ui();
   void reload();
   int tick_timers();

@@ -128,7 +128,8 @@ struct Font::Impl {
   int x = 1, y = 1, shelf{}, high_water_y{0};
   bool full{};
   float dpr{1.0f};
-  std::string code_family{"monospace"}, ui_family{"sans-serif"};
+  std::string code_family{"monospace"}, ui_family{"sans-serif"},
+      chat_family{"sans-serif"};
   std::map<std::pair<std::string, std::string>, std::string> resolved_paths;
   std::map<std::pair<std::string, uint32_t>, std::string> fallback_paths;
   std::map<std::pair<std::string, int>, Face> faces;
@@ -136,6 +137,7 @@ struct Font::Impl {
   std::map<std::pair<Face *, unsigned>, Glyph> glyphs;
   Face *code_base{};
   Face *ui_base{};
+  Face *chat_base{};
   std::map<std::pair<Face *, std::string>, std::vector<Placement>> runs;
   std::vector<Placement> shape(Face *base_face, const std::string &fam,
                                int px_size, std::string_view);
@@ -159,7 +161,8 @@ struct Font::Impl {
     if (faces.size() > 48) {
       // Prune stale sizes not currently active
       for (auto it = faces.begin(); it != faces.end();) {
-        if (&it->second != code_base && &it->second != ui_base)
+        if (&it->second != code_base && &it->second != ui_base &&
+            &it->second != chat_base)
           it = faces.erase(it);
         else
           ++it;
@@ -299,18 +302,19 @@ struct Font::Impl {
 };
 
 Font::Font(std::string code_spec, int code_px, std::string ui_spec, int ui_px,
-           float scale_dpr)
+           float scale_dpr, std::string chat_spec, int chat_px)
     : dpr(std::max(0.5f, scale_dpr)), pixels(atlas_size * atlas_size),
       impl(std::make_unique<Impl>()) {
   reconfigure(std::move(code_spec), code_px, std::move(ui_spec), ui_px,
-              scale_dpr);
+              scale_dpr, std::move(chat_spec), chat_px);
   dirty = true;
   dirty_y_min = 0;
   dirty_y_max = atlas_size;
 }
 
 void Font::reconfigure(std::string code_spec, int code_px, std::string ui_spec,
-                       int ui_px, float scale_dpr) {
+                       int ui_px, float scale_dpr, std::string chat_spec,
+                       int chat_px) {
   dpr = std::max(0.5f, scale_dpr);
   impl->dpr = dpr;
   impl->code_family = code_spec.empty() ? "monospace" : code_spec;
@@ -345,6 +349,29 @@ void Font::reconfigure(std::string code_spec, int code_px, std::string ui_spec,
     impl->ui_base = impl->code_base;
     ui_ascent = ascent;
     ui_line = line;
+  }
+
+  if (chat_spec.empty() && chat_px <= 0) {
+    impl->chat_family = impl->ui_family;
+    impl->chat_base = impl->ui_base;
+    chat_ascent = ui_ascent;
+    chat_line = ui_line;
+  } else {
+    int eff_chat_px = chat_px > 0 ? chat_px : (ui_px > 0 ? ui_px : code_px);
+    const std::string &eff_chat_spec =
+        chat_spec.empty() ? impl->ui_family : chat_spec;
+    impl->chat_family = eff_chat_spec;
+    int phys_chat = std::max(8, int(std::lround(eff_chat_px * dpr)));
+    const auto &chpath = impl->resolve_cached(eff_chat_spec, "sans-serif");
+    auto &chf = impl->load(chpath, phys_chat);
+    impl->chat_base = &chf;
+    float phys_c_asc = float(chf.ft->size->metrics.ascender + 63) / 64.f;
+    float phys_c_line =
+        std::max(float(phys_chat),
+                 float(chf.ft->size->metrics.height + 63) / 64.f) +
+        2.f * dpr;
+    chat_ascent = phys_c_asc / dpr;
+    chat_line = std::max(float(eff_chat_px), std::round(phys_c_line) / dpr);
   }
 
   // Fast incremental reset: clear only the previously occupied top rows!
@@ -427,6 +454,13 @@ float Font::ui_text(Scene *scene, float x, float y, std::string_view s,
                     Tint color, bool bold) {
   return impl->draw_run(*this, impl->ui_base, impl->ui_family, ui_ascent,
                         ui_line, scene, x, y, s, color, bold, false, 0,
+                        nullptr);
+}
+
+float Font::chat_text(Scene *scene, float x, float y, std::string_view s,
+                      Tint color, bool bold, bool italic) {
+  return impl->draw_run(*this, impl->chat_base, impl->chat_family, chat_ascent,
+                        chat_line, scene, x, y, s, color, bold, italic, 0,
                         nullptr);
 }
 } // namespace side2::ui
