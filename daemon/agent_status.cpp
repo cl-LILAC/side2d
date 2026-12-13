@@ -160,6 +160,45 @@ std::string process_cwd(pid_t pid) {
   return std::filesystem::read_symlink(proc(pid) / "cwd", ec).string();
 }
 
+constexpr std::string_view kSessionIdChars =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
+
+bool valid_session_id(std::string_view id) {
+  return !id.empty() && id.size() <= 256 && !id.starts_with('-') &&
+         id != "." && id != ".." &&
+         id.find_first_not_of(kSessionIdChars) == std::string_view::npos;
+}
+
+std::string open_fd_session_id(pid_t pid, std::string_view harness) {
+  std::error_code ec;
+  auto fd_dir = proc(pid) / "fd";
+  std::filesystem::directory_iterator it(
+      fd_dir, std::filesystem::directory_options::skip_permission_denied, ec);
+  if (ec)
+    return {};
+  size_t seen = 0;
+  std::string fallback;
+  for (std::filesystem::directory_iterator end;
+       !ec && it != end && seen < 256; it.increment(ec), ++seen) {
+    auto target = std::filesystem::read_symlink(it->path(), ec);
+    if (ec) {
+      ec.clear();
+      continue;
+    }
+    auto id = session_id_from_fd_path(harness, target.native());
+    if (id.empty())
+      continue;
+    // Prefer direct lock / rollout files over auxiliary task dirs when multiple
+    // fds match on the same process.
+    if (target.native().ends_with(".lock") ||
+        target.native().ends_with(".jsonl"))
+      return id;
+    if (fallback.empty())
+      fallback = std::move(id);
+  }
+  return fallback;
+}
+
 ForegroundAgent command_identity(pid_t pid) {
   // Only inspect the selected PTY's foreground job, never the global process
   // list or its environment. Keep unrelated arguments out of diagnostics.
@@ -211,8 +250,6 @@ ForegroundAgent command_identity(pid_t pid) {
     name = executable_name;
     command = 0;
   }
-  constexpr std::string_view id_chars =
-      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
   ForegroundAgent found{std::string(name), {}, process_cwd(pid), pid};
   for (size_t i = command + 1; i < args.size(); ++i) {
     auto arg = args[i];
@@ -227,15 +264,116 @@ ForegroundAgent command_identity(pid_t pid) {
                arg.starts_with("--resume=")) {
       id = arg.substr(arg.find('=') + 1);
     }
-    if (!id.empty() && !id.starts_with('-') && id.size() <= 256 &&
-        id.find_first_not_of(id_chars) == id.npos) {
-      found.external_session_id = id;
+    if (valid_session_id(id)) {
+      found.external_session_id = std::string(id);
       break;
     }
   }
+  if (found.external_session_id.empty())
+    found.external_session_id = open_fd_session_id(pid, found.harness);
   return found;
 }
 } // namespace
+
+std::string session_id_from_fd_path(std::string_view harness,
+                                    std::string_view target_path) {
+  constexpr std::string_view kDeleted = " (deleted)";
+  if (target_path.ends_with(kDeleted))
+    target_path.remove_suffix(kDeleted.size());
+  if (target_path.empty() || target_path.front() != '/')
+    return {};
+
+  auto take_single = [](std::string_view s) -> std::string {
+    if (s.find('/') != std::string_view::npos || !valid_session_id(s))
+      return {};
+    return std::string(s);
+  };
+
+  if (harness == "agy") {
+    constexpr std::string_view kPresence = "/.gemini/antigravity-cli/presence/";
+    if (auto p = target_path.find(kPresence); p != std::string_view::npos) {
+      auto rest = target_path.substr(p + kPresence.size());
+      if (rest.ends_with(".lock")) {
+        rest.remove_suffix(5);
+        return take_single(rest);
+      }
+    }
+    constexpr std::string_view kBrain = "/.gemini/antigravity-cli/brain/";
+    if (auto p = target_path.find(kBrain); p != std::string_view::npos) {
+      auto rest = target_path.substr(p + kBrain.size());
+      auto slash = rest.find('/');
+      if (slash != std::string_view::npos) {
+        auto cid = rest.substr(0, slash);
+        auto tail = rest.substr(slash + 1);
+        if (tail == ".system_generated/logs/transcript.jsonl" ||
+            tail == ".system_generated/logs/transcript_full.jsonl")
+          return take_single(cid);
+      }
+    }
+    return {};
+  }
+
+  if (harness == "codex") {
+    constexpr std::string_view kLocks = "/.codex/thread-writer-locks/";
+    if (auto p = target_path.find(kLocks); p != std::string_view::npos) {
+      auto rest = target_path.substr(p + kLocks.size());
+      if (rest.ends_with(".lock")) {
+        rest.remove_suffix(5);
+        return take_single(rest);
+      }
+    }
+    constexpr std::string_view kSessions = "/.codex/sessions/";
+    if (auto p = target_path.find(kSessions); p != std::string_view::npos) {
+      auto slash = target_path.rfind('/');
+      auto file = target_path.substr(slash + 1);
+      constexpr std::string_view kPrefix = "rollout-";
+      constexpr size_t kStampEnd =
+          kPrefix.size() + sizeof("YYYY-MM-DDTHH-MM-SS") - 1;
+      if (file.starts_with(kPrefix) && file.ends_with(".jsonl")) {
+        auto stem = file.substr(0, file.size() - 6);
+        if (stem.size() > kStampEnd + 1 && stem[kStampEnd] == '-')
+          return take_single(stem.substr(kStampEnd + 1));
+      }
+    }
+    return {};
+  }
+
+  if (harness == "claude") {
+    constexpr std::string_view kProjects = "/.claude/projects/";
+    if (auto p = target_path.find(kProjects); p != std::string_view::npos) {
+      auto rest = target_path.substr(p + kProjects.size());
+      auto slash = rest.find('/');
+      if (slash != std::string_view::npos) {
+        auto file = rest.substr(slash + 1);
+        if (file.ends_with(".jsonl")) {
+          file.remove_suffix(6);
+          return take_single(file);
+        }
+      }
+    }
+    constexpr std::string_view kTmpPrefix = "/tmp/claude-";
+    if (target_path.starts_with(kTmpPrefix)) {
+      // /tmp/claude-<uid>/<project>/<session_id>/tasks
+      auto rest = target_path.substr(kTmpPrefix.size());
+      auto s1 = rest.find('/');
+      if (s1 != std::string_view::npos) {
+        auto after_uid = rest.substr(s1 + 1);
+        auto s2 = after_uid.find('/');
+        if (s2 != std::string_view::npos) {
+          auto after_proj = after_uid.substr(s2 + 1);
+          auto s3 = after_proj.find('/');
+          auto cid = s3 == std::string_view::npos ? after_proj
+                                                  : after_proj.substr(0, s3);
+          if (cid.size() >= 8 && cid != "tasks" && cid != "subagents")
+            return take_single(cid);
+        }
+      }
+    }
+    return {};
+  }
+
+  return {};
+}
 
 pid_t holder_pty_child(int fd) {
   ucred cred{};

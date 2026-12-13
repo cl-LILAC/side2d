@@ -38,6 +38,8 @@ struct ForegroundAgent {
 // socket identifies the owner of that child across daemon restarts.
 pid_t holder_pty_child(int holder_socket);
 ForegroundAgent inspect_pty_foreground(pid_t root);
+std::string session_id_from_fd_path(std::string_view harness,
+                                    std::string_view target_path);
 std::string visible_agent_harness(const std::vector<std::string> &lines);
 AgentStatusUpdate with_detected_identity(AgentStatusUpdate authoritative,
                                          const ForegroundAgent &process,

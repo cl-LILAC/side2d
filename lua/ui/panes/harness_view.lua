@@ -333,7 +333,7 @@ local function ext_session_id(node, summary, status)
     return ""
 end
 
-local function leaf_cwd(node, summary)
+local function leaf_cwd(node, summary, remote)
     local keep = node and node.keep or {}
     if type(keep.cwd) == "string" and keep.cwd ~= "" then return keep.cwd end
     if summary and type(summary.cwd) == "string" and summary.cwd ~= "" then return summary.cwd end
@@ -343,6 +343,7 @@ local function leaf_cwd(node, summary)
             if sp.id == ws.active_space_id and sp.cwd and sp.cwd ~= "" then return sp.cwd end
         end
     end
+    if remote then return "" end
     return (ui.cwd and ui.cwd()) or ""
 end
 
@@ -496,7 +497,7 @@ function M.reader_for(sid, node, summary)
     if not hq and not can_find and not shared.found[sid] then return nil end
     if remote and not has_remote_tail() then return nil end
     local ext = ext_session_id(node, summary, status)
-    local cwd = leaf_cwd(node, summary)
+    local cwd = leaf_cwd(node, summary, remote)
     local override = shared.overrides[sid]
     local key = table.concat({hq or "?", ext, cwd, override or "", host_name()}, "|")
     local rs = shared.readers[sid]
@@ -2524,7 +2525,7 @@ function M.toggle_focused()
         notify("Chat view needs transcript support from the daemon on " .. host_name())
     elseif not M.should_offer(node, nil) then
         -- not detected yet: ask the daemon on demand, else show the picker
-        local f = find_transcript(sid, nil, leaf_cwd(node, nil), ext_session_id(node, nil, status_of(sid)))
+        local f = find_transcript(sid, nil, leaf_cwd(node, nil, is_remote()), ext_session_id(node, nil, status_of(sid)))
         if f and f.harness then
             unwatch_rs(shared.readers[sid])
             shared.readers[sid] = nil

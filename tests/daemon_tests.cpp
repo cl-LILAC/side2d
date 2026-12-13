@@ -1908,6 +1908,43 @@ void indicators_and_resume(Fixture &f) {
 }
 
 void agent_status(Fixture &f) {
+  // 0. /proc/<pid>/fd session ID extraction for multi-agent disambiguation
+  {
+    check(session_id_from_fd_path(
+              "agy",
+              "/home/u/.gemini/antigravity-cli/presence/00f84388-e079-4898-aec5-0fd06ee25122.lock") ==
+              "00f84388-e079-4898-aec5-0fd06ee25122",
+          "agy presence lock fd extraction");
+    check(session_id_from_fd_path(
+              "agy",
+              "/home/u/.gemini/antigravity-cli/brain/b60f6408-1713-439f-84e1-0f9e2939b783/.system_generated/logs/transcript.jsonl") ==
+              "b60f6408-1713-439f-84e1-0f9e2939b783",
+          "agy brain transcript fd extraction");
+    check(session_id_from_fd_path(
+              "codex",
+              "/home/u/.codex/thread-writer-locks/01a26a9f-25a6-7e30-90ac-81b7d6af9631.lock") ==
+              "01a26a9f-25a6-7e30-90ac-81b7d6af9631",
+          "codex thread-writer-lock fd extraction");
+    check(session_id_from_fd_path(
+              "codex",
+              "/home/u/.codex/sessions/2026/12/12/rollout-2026-12-12T09-19-09-01a26a9f-3767-7543-ac0f-327c4eb617ea.jsonl (deleted)") ==
+              "01a26a9f-3767-7543-ac0f-327c4eb617ea",
+          "codex rollout jsonl fd extraction");
+    check(session_id_from_fd_path(
+              "claude",
+              "/tmp/claude-1000/-home-u-repo/548e3edd-9d74-414a-8543-5e7af733e13b/tasks") ==
+              "548e3edd-9d74-414a-8543-5e7af733e13b",
+          "claude tmp tasks fd extraction");
+    check(session_id_from_fd_path(
+              "claude",
+              "/home/u/.claude/projects/-home-u-repo/72fe1dcd-6069-4c46-932e-e4f5cf716ec2.jsonl") ==
+              "72fe1dcd-6069-4c46-932e-e4f5cf716ec2",
+          "claude project jsonl fd extraction");
+    check(session_id_from_fd_path("codex", "/home/u/.codex/logs_2.sqlite").empty(),
+          "ignore unrelated codex sqlite fd");
+    check(session_id_from_fd_path("agy", "/home/u/.gemini/antigravity-cli/presence/../escape.lock").empty(),
+          "reject traversal in fd path");
+  }
   // 1. Pure state-machine precedence checks
   {
     AgentStatusTracker tr(SessionId{7});

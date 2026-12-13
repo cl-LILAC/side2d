@@ -1725,6 +1725,17 @@ class Server {
                                workspace_path(cwd) == workspace_path(req.cwd)));
             auto found = find_transcript(
                 req, bind && fallback ? probe.created_ms - 5000 : 0);
+            if (found.path.empty() && fallback && !cwd.empty() &&
+                workspace_path(cwd) != workspace_path(req.cwd)) {
+              // If the caller supplied a stale space/local cwd, retry using the
+              // terminal's actual live foreground process cwd.
+              req.cwd = cwd;
+              bind = t.summary.alive &&
+                     (ag.harness.empty() || ag.harness == req.harness) &&
+                     ag.external_session_id.empty();
+              found = find_transcript(
+                  req, bind ? probe.created_ms - 5000 : 0);
+            }
             if (bind && !found.external_session_id.empty()) {
               if (transcript_conflicts(req.session_id, found,
                                        fallback ? cwd : ""))
