@@ -52,6 +52,14 @@ struct EffectTarget {
   uint64_t ticks{};
   std::string path;
 };
+struct GpuImage {
+  VkImage image{};
+  VmaAllocation alloc{};
+  VkImageView view{};
+  VkDescriptorSet set{};
+  uint64_t generation{};
+  uint32_t w{}, h{};
+};
 struct Buffer {
   VkBuffer handle{};
   VmaAllocation memory{};
@@ -165,16 +173,19 @@ struct GfxBackend::Impl {
   VkCommandBuffer cmd{};
   VkFence fence{};
   VkSemaphore acquired{};
+  static constexpr uint32_t max_gpu_images = 128;
   VkImage atlas{};
   VmaAllocation atlas_mem{};
   VkImageView atlas_view{};
   VkSampler sampler{};
+  VkSampler image_sampler{};
   bool uploaded{};
   VkDescriptorSetLayout set_layout{};
   VkDescriptorPool descriptors{};
   VkDescriptorSet set{};
   VkPipelineLayout layout{};
-  Buffer staging, instances, readback, shot_buf;
+  Buffer staging, image_staging, instances, readback, shot_buf;
+  std::map<uint32_t, GpuImage> gpu_images;
   size_t shot_cap{};
   int sample_x = -1, sample_y = -1;
   bool readback_enabled{};
@@ -332,6 +343,12 @@ struct GfxBackend::Impl {
     si.addressModeU = si.addressModeV = si.addressModeW =
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     VK_TRY(vkCreateSampler(dev, &si, nullptr, &sampler));
+    VkSamplerCreateInfo isi{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    isi.magFilter = isi.minFilter = VK_FILTER_LINEAR;
+    isi.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    isi.addressModeU = isi.addressModeV = isi.addressModeW =
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VK_TRY(vkCreateSampler(dev, &isi, nullptr, &image_sampler));
     VkDescriptorSetLayoutBinding binding{
         0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
         VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -340,10 +357,12 @@ struct GfxBackend::Impl {
     sl.bindingCount = 1;
     sl.pBindings = &binding;
     VK_TRY(vkCreateDescriptorSetLayout(dev, &sl, nullptr, &set_layout));
-    VkDescriptorPoolSize ps{binding.descriptorType, 1};
+    VkDescriptorPoolSize ps{binding.descriptorType, 1 + max_gpu_images};
     VkDescriptorPoolCreateInfo dp{
         VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dp.maxSets = dp.poolSizeCount = 1;
+    dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    dp.maxSets = 1 + max_gpu_images;
+    dp.poolSizeCount = 1;
     dp.pPoolSizes = &ps;
     VK_TRY(vkCreateDescriptorPool(dev, &dp, nullptr, &descriptors));
     VkDescriptorSetAllocateInfo sa{
@@ -690,6 +709,131 @@ struct GfxBackend::Impl {
                         int(area.extent.height));
     return {{x, y}, {unsigned(ex - x), unsigned(ey - y)}};
   }
+  void destroy_gpu_image(GpuImage &g) {
+    if (g.set && descriptors)
+      vkFreeDescriptorSets(dev, descriptors, 1, &g.set);
+    if (g.view)
+      vkDestroyImageView(dev, g.view, nullptr);
+    if (g.image && allocator)
+      vmaDestroyImage(allocator, g.image, g.alloc);
+    g = {};
+  }
+  void sync_images(const Scene &scene, ImageCache *images) {
+    if (!images)
+      return;
+    for (uint32_t id : images->take_evicted()) {
+      if (auto it = gpu_images.find(id); it != gpu_images.end()) {
+        destroy_gpu_image(it->second);
+        gpu_images.erase(it);
+      }
+    }
+    struct PendingUpload {
+      const DecodedImage *img{};
+      VkDeviceSize offset{};
+    };
+    std::vector<PendingUpload> pending;
+    std::map<uint32_t, bool> seen;
+    VkDeviceSize total_bytes = 0;
+    size_t new_allocs = 0;
+    for (const auto &b : scene.batches) {
+      if (!b.tex_id || seen.contains(b.tex_id))
+        continue;
+      seen[b.tex_id] = true;
+      const DecodedImage *decoded = images->get(b.tex_id);
+      if (!decoded || !decoded->width || !decoded->height)
+        continue;
+      const size_t expected =
+          size_t(decoded->width) * size_t(decoded->height) * 4;
+      if (decoded->rgba.size() != expected)
+        continue;
+      auto it = gpu_images.find(b.tex_id);
+      if (it != gpu_images.end() &&
+          it->second.generation == decoded->generation)
+        continue;
+      if (it == gpu_images.end()) {
+        if (gpu_images.size() + new_allocs >= max_gpu_images)
+          continue;
+        ++new_allocs;
+      }
+      total_bytes = (total_bytes + 15u) & ~VkDeviceSize(15u);
+      pending.push_back({decoded, total_bytes});
+      total_bytes += VkDeviceSize(expected);
+    }
+    if (pending.empty())
+      return;
+    if (total_bytes > image_staging.size) {
+      if (image_staging.handle)
+        vmaDestroyBuffer(allocator, image_staging.handle, image_staging.memory);
+      image_staging = {};
+      image_staging = buffer(std::max<size_t>(262144, size_t(total_bytes)),
+                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    }
+    auto *dst = static_cast<uint8_t *>(image_staging.mapped);
+    for (const auto &p : pending)
+      std::memcpy(dst + p.offset, p.img->rgba.data(), p.img->rgba.size());
+    VK_TRY(vmaFlushAllocation(allocator, image_staging.memory, 0, total_bytes));
+    for (const auto &p : pending) {
+      const DecodedImage &img = *p.img;
+      GpuImage &gpu = gpu_images[img.id];
+      if (gpu.view) {
+        vkDestroyImageView(dev, gpu.view, nullptr);
+        gpu.view = {};
+      }
+      if (gpu.image) {
+        vmaDestroyImage(allocator, gpu.image, gpu.alloc);
+        gpu.image = {};
+        gpu.alloc = {};
+      }
+      VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+      ci.imageType = VK_IMAGE_TYPE_2D;
+      ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+      ci.extent = {img.width, img.height, 1};
+      ci.mipLevels = ci.arrayLayers = 1;
+      ci.samples = VK_SAMPLE_COUNT_1_BIT;
+      ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      VmaAllocationCreateInfo ac{};
+      ac.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+      VK_TRY(
+          vmaCreateImage(allocator, &ci, &ac, &gpu.image, &gpu.alloc, nullptr));
+      gpu.view = view(gpu.image, ci.format);
+      if (!gpu.set) {
+        VkDescriptorSetAllocateInfo sa{
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        sa.descriptorPool = descriptors;
+        sa.descriptorSetCount = 1;
+        sa.pSetLayouts = &set_layout;
+        VK_TRY(vkAllocateDescriptorSets(dev, &sa, &gpu.set));
+      }
+      VkDescriptorImageInfo di{image_sampler, gpu.view,
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+      wr.dstSet = gpu.set;
+      wr.descriptorCount = 1;
+      wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+      wr.pImageInfo = &di;
+      vkUpdateDescriptorSets(dev, 1, &wr, 0, nullptr);
+      gpu.generation = img.generation;
+      gpu.w = img.width;
+      gpu.h = img.height;
+
+      transition(cmd, gpu.image, VK_IMAGE_LAYOUT_UNDEFINED,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                 VK_ACCESS_TRANSFER_WRITE_BIT);
+      VkBufferImageCopy copy{};
+      copy.bufferOffset = p.offset;
+      copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      copy.imageExtent = {img.width, img.height, 1};
+      vkCmdCopyBufferToImage(cmd, image_staging.handle, gpu.image,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+      transition(cmd, gpu.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 VK_PIPELINE_STAGE_TRANSFER_BIT,
+                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+  }
   void quads(const Scene &scene, Swapchain &swap, VkRect2D area, uint32_t first,
              uint32_t end) {
     if (first >= end)
@@ -702,8 +846,9 @@ struct GfxBackend::Impl {
                   1};
     vkCmdSetViewport(cmd, 0, 1, &vp);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, swap.pipeline);
+    VkDescriptorSet bound_set = set;
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
-                            &set, 0, nullptr);
+                            &bound_set, 0, nullptr);
     float size[] = {vp.width, vp.height};
     vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(size),
                        size);
@@ -717,6 +862,18 @@ struct GfxBackend::Impl {
       auto sc = clip_to(b.clip, area);
       if (!sc.extent.width || !sc.extent.height)
         continue;
+      VkDescriptorSet target = set;
+      if (b.tex_id) {
+        auto it = gpu_images.find(b.tex_id);
+        if (it == gpu_images.end() || !it->second.set)
+          continue;
+        target = it->second.set;
+      }
+      if (target != bound_set) {
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
+                                1, &target, 0, nullptr);
+        bound_set = target;
+      }
       vkCmdSetScissor(cmd, 0, 1, &sc);
       vkCmdDraw(cmd, 4, to - from, 0, from);
     }
@@ -822,7 +979,7 @@ struct GfxBackend::Impl {
     }
     paint_layer(scene, swap, -1, swap.views[index], window);
   }
-  bool draw(Swapchain &swap, Scene &scene, Font &font) {
+  bool draw(Swapchain &swap, Scene &scene, Font &font, ImageCache *images) {
     if (swap.stale && !rebuild(swap))
       return false;
     VK_TRY(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
@@ -885,6 +1042,7 @@ struct GfxBackend::Impl {
       font.dirty_y_min = Font::atlas_size;
       font.dirty_y_max = 0;
     }
+    sync_images(scene, images);
     transition(cmd, swap.images[index], VK_IMAGE_LAYOUT_UNDEFINED,
                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -1009,11 +1167,15 @@ struct GfxBackend::Impl {
         vkDestroyPipeline(dev, p.handle, nullptr);
       for (auto &[format, p] : copies)
         vkDestroyPipeline(dev, p, nullptr);
+      for (auto &[id, gi] : gpu_images)
+        destroy_gpu_image(gi);
+      gpu_images.clear();
       vkDestroyPipelineLayout(dev, effect_layout, nullptr);
       vkDestroyDescriptorSetLayout(dev, effect_set_layout, nullptr);
       vkDestroyPipelineLayout(dev, layout, nullptr);
       vkDestroyDescriptorPool(dev, descriptors, nullptr);
       vkDestroyDescriptorSetLayout(dev, set_layout, nullptr);
+      vkDestroySampler(dev, image_sampler, nullptr);
       vkDestroySampler(dev, sampler, nullptr);
       vkDestroyImageView(dev, atlas_view, nullptr);
       if (allocator) {
@@ -1021,6 +1183,7 @@ struct GfxBackend::Impl {
         vmaDestroyBuffer(allocator, shot_buf.handle, shot_buf.memory);
         vmaDestroyBuffer(allocator, readback.handle, readback.memory);
         vmaDestroyBuffer(allocator, instances.handle, instances.memory);
+        vmaDestroyBuffer(allocator, image_staging.handle, image_staging.memory);
         vmaDestroyBuffer(allocator, staging.handle, staging.memory);
         vmaDestroyAllocator(allocator);
       }
@@ -1073,7 +1236,8 @@ void GfxBackend::request_screenshot(std::string path) {
   impl->pending_screenshot = std::move(path);
 }
 void GfxBackend::resize(SDL_WindowID id) { impl->swaps.at(id).stale = true; }
-bool GfxBackend::present(SDL_WindowID id, Scene &s, Font &f) {
-  return impl->draw(impl->swaps.at(id), s, f);
+bool GfxBackend::present(SDL_WindowID id, Scene &s, Font &f,
+                         ImageCache *images) {
+  return impl->draw(impl->swaps.at(id), s, f, images);
 }
 } // namespace side2::ui

@@ -1,5 +1,6 @@
 #pragma once
 #include "client/gfx/font.hpp"
+#include "client/gfx/image_cache.hpp"
 #include <SDL3/SDL.h>
 namespace side2::ui {
 class GfxBackend {
@@ -15,6 +16,6 @@ public:
   void enable_readback();
   void request_screenshot(std::string path);
   void resize(SDL_WindowID);
-  bool present(SDL_WindowID, Scene &, Font &);
+  bool present(SDL_WindowID, Scene &, Font &, ImageCache *images = nullptr);
 };
 } // namespace side2::ui

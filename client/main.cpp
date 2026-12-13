@@ -300,7 +300,8 @@ int run(const Options &o) {
       wo.height = o.height;
     windows.open(wo);
   }
-  Ui ui(panes, windows, o.ui, &hosts);
+  ImageCache images;
+  Ui ui(panes, windows, o.ui, &hosts, &images);
   if (!o.font.empty())
     ui.code_font_family = o.font;
   double ms = std::chrono::duration<double, std::milli>(
@@ -324,8 +325,8 @@ int run(const Options &o) {
   if (!o.screenshot.empty())
     windows.gfx->enable_readback();
   struct FontKey {
-    std::string code_fam, ui_fam;
-    int code_px{}, ui_px{}, dpr_milli{};
+    std::string code_fam, ui_fam, chat_fam;
+    int code_px{}, ui_px{}, chat_px{}, dpr_milli{};
     bool operator==(const FontKey &) const = default;
   };
   FontKey cur_font_key{};
@@ -745,16 +746,19 @@ int run(const Options &o) {
     float max_dpr = 1.0f;
     for (auto &[id, win] : windows.all)
       max_dpr = std::max(max_dpr, win_dpr(win.handle.get()));
-    FontKey want_font{ui.code_font_family, ui.ui_font_family, ui.base_font_px,
-                      ui.ui_font_px, int(std::lround(max_dpr * 1000.f))};
+    FontKey want_font{ui.code_font_family, ui.ui_font_family,
+                      ui.chat_font_family, ui.base_font_px, ui.ui_font_px,
+                      ui.chat_font_size, int(std::lround(max_dpr * 1000.f))};
     if (!font) {
       font = std::make_unique<Font>(ui.code_font_family, ui.base_font_px,
-                                    ui.ui_font_family, ui.ui_font_px, max_dpr);
+                                    ui.ui_font_family, ui.ui_font_px, max_dpr,
+                                    ui.chat_font_family, ui.chat_font_size);
       cur_font_key = want_font;
       windows.invalidate();
     } else if (want_font != cur_font_key) {
       font->reconfigure(ui.code_font_family, ui.base_font_px, ui.ui_font_family,
-                        ui.ui_font_px, max_dpr);
+                        ui.ui_font_px, max_dpr, ui.chat_font_family,
+                        ui.chat_font_size);
       cur_font_key = want_font;
       windows.invalidate();
     }
@@ -821,7 +825,7 @@ int run(const Options &o) {
             win.frames + 1 == o.frames && windows.active == id) {
           windows.gfx->request_screenshot(o.screenshot);
         }
-        bool presented = windows.gfx->present(id, scene, *font);
+        bool presented = windows.gfx->present(id, scene, *font, &images);
         if (presented) {
           ++win.frames;
           if (o.frames)

@@ -17,10 +17,11 @@ add_dependencies(side2d side2_shaders)
 
 target_sources(side2d PRIVATE
   main.cpp windows.cpp workspace.cpp hosts.cpp panes.cpp lua/ui.cpp
-  gfx/font.cpp gfx/backend.cpp gfx/shader_cache.cpp gfx/allocator.cpp
+  gfx/font.cpp gfx/backend.cpp gfx/image_cache.cpp gfx/shader_cache.cpp gfx/allocator.cpp
   "${volk_SOURCE_DIR}/volk.c" ${shader_headers})
 target_include_directories(side2d SYSTEM PRIVATE
-  "${volk_SOURCE_DIR}" "${vma_SOURCE_DIR}/include" "${vkheaders_SOURCE_DIR}/include")
+  "${volk_SOURCE_DIR}" "${vma_SOURCE_DIR}/include" "${vkheaders_SOURCE_DIR}/include"
+  "${ghostty_SOURCE_DIR}/src/stb")
 target_include_directories(side2d PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_definitions(side2d PRIVATE
   SIDE2_BUILD_CLIENT=1

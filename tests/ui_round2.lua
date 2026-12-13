@@ -3,6 +3,7 @@
 -- 2. Results panel ✕ close button & click consumption (results.lua)
 -- 3. Settings Shaders & Config tabs (settings.lua + shader_fx.lua)
 -- 4. Global Spaces sidebar toggle + sidebar width clamping
+-- 5. Dedicated Chat Settings tab, live preview, chat font & synced preferences
 
 local root = os.getenv("SIDE2_ROOT") or "."
 local clips = {{0, 0, 10000, 10000}}
@@ -48,7 +49,13 @@ _G.side2 = {
         config_dir = function() return "/tmp/side2-test-cfg" end,
         config_read = function(name) return written[name] or (name == "settings.lua" and "return {}" or "") end,
         config_write = function(name, content) written[name] = content; return true end,
-        list_fonts = function() return {{family = "JetBrains Mono", monospace = true}} end,
+        list_fonts = function()
+            return {
+                {family = "JetBrains Mono", monospace = true},
+                {family = "Inter", monospace = false},
+                {family = "IBM Plex Sans", monospace = false},
+            }
+        end,
     },
     window = {list = function() return {1} end},
     state = {
@@ -211,4 +218,169 @@ run_frame(function() SET.draw(set_state, side2.draw, {x = 0, y = 0, w = 1200, h 
 ui.hit = real_hit
 assert(jumped and jumped.path == "/tmp/side2-test-cfg/preferences.lua" and not set_state.open, "Config tab Edit opens file in editor")
 
-print("ui_round2: modifier-filtered whichkey, results close, shaders/config settings tabs and global sidebar toggle verified")
+-- 5. Dedicated Chat Settings tab, live preview, controls, chat font & persistence
+local chat_font_calls = {}
+local chat_font_cur = {family = "", size = 0}
+side2.system.set_chat_font = function(family, size)
+    chat_font_cur = {family = family or "", size = size or 0}
+    chat_font_calls[#chat_font_calls + 1] = {family = chat_font_cur.family, size = chat_font_cur.size}
+end
+side2.system.get_chat_font = function()
+    return {family = chat_font_cur.family, size = chat_font_cur.size}
+end
+
+local chat_text_calls = {}
+local function with_fake_config(fn)
+    local real_getenv = os.getenv
+    os.getenv = function(k) if k == "SIDE2_NO_USER_CONFIG" then return nil end return real_getenv(k) end
+    local ok, err = pcall(fn)
+    os.getenv = real_getenv
+    assert(ok, err)
+end
+
+local function click_id(st, target_id)
+    ui.hit = function(id, x, y, w, h)
+        local hres = real_hit(id, x, y, w, h)
+        if id == target_id then hres.clicked = true end
+        return hres
+    end
+    run_frame(function() SET.draw(st, side2.draw, {x = 0, y = 0, w = 1200, h = 800}) end)
+    ui.hit = real_hit
+end
+
+-- Open Chat tab via toggle(st, "chat"); works even before d.chat_text exists (fallback to d.text)
+local chat_st = {}
+SET.init(chat_st)
+SET.toggle(chat_st, "chat")
+assert(chat_st.open and chat_st.tab == "chat", "toggle(st, 'chat') opens Chat tab")
+drawn = {}
+run_frame(function() SET.draw(chat_st, side2.draw, {x = 0, y = 0, w = 1200, h = 800}) end)
+local chat_txt = table.concat(drawn, "\n")
+assert(chat_txt:find("Live Chat Preview", 1, true), "Chat tab renders Live Chat Preview")
+assert(chat_txt:find("Typography", 1, true) and chat_txt:find("Chat Font Family", 1, true) and chat_txt:find("Chat Font Size", 1, true),
+    "Chat tab renders Typography controls")
+assert(chat_txt:find("Layout & Appearance", 1, true) and chat_txt:find("Message Style", 1, true),
+    "Chat tab renders Layout & Appearance section")
+
+-- Wire native d.chat_text / d.measure_chat and verify live preview uses d.chat_text
+side2.draw.chat_text = function(x, y, s)
+    chat_text_calls[#chat_text_calls + 1] = tostring(s)
+    drawn[#drawn + 1] = tostring(s)
+end
+side2.draw.measure_chat = function(s) return #tostring(s) * 8, 17 end
+chat_text_calls = {}
+run_frame(function() SET.draw(chat_st, side2.draw, {x = 0, y = 0, w = 1200, h = 800}) end)
+assert(#chat_text_calls >= 1 and chat_text_calls[1]:find("Updated chat typography", 1, true),
+    "Live Chat Preview renders sample assistant reply via d.chat_text")
+
+-- Clicking Chat controls updates side2._settings and persists into preferences.lua & settings.lua
+written = {}
+with_fake_config(function()
+    -- Scroll through and click every Chat control across all sections
+    chat_st.scroll_chat.scroll = 180
+    click_id(chat_st, "chat_sw_harness_ui_default")
+    assert(side2._settings.harness_ui_default == true, "harness_ui_default toggled")
+    click_id(chat_st, "chat_opt_chat_style_cards")
+    assert(side2._settings.chat_style == "cards", "chat_style -> cards")
+    click_id(chat_st, "chat_opt_chat_density_compact")
+    assert(side2._settings.chat_density == "compact", "chat_density -> compact")
+    click_id(chat_st, "chat_opt_chat_max_width_wide")
+    assert(side2._settings.chat_max_width == "wide", "chat_max_width -> wide")
+    click_id(chat_st, "chat_sw_chat_show_timestamps")
+    assert(side2._settings.chat_show_timestamps == true, "chat_show_timestamps -> true")
+
+    -- Scroll further down to Blocks & Cards and Inline Images
+    assert(SET.on_event(chat_st, {
+        kind = "wheel",
+        x = chat_st.chat_list_r.x + 20,
+        y = chat_st.chat_list_r.y + 20,
+        delta = -15,
+    }) == true, "wheel scrolls Chat tab")
+    chat_st.scroll_chat.scroll = math.max(0, (chat_st.chat_content_h or 0) - (chat_st.chat_list_r.h or 300))
+    click_id(chat_st, "chat_opt_chat_thinking_mode_expanded")
+    assert(side2._settings.chat_thinking_mode == "expanded", "chat_thinking_mode -> expanded")
+    click_id(chat_st, "chat_opt_chat_tool_mode_compact")
+    assert(side2._settings.chat_tool_mode == "compact", "chat_tool_mode -> compact")
+    click_id(chat_st, "chat_opt_chat_code_max_lines_0")
+    assert(side2._settings.chat_code_max_lines == 0, "chat_code_max_lines -> 0 (All)")
+    click_id(chat_st, "chat_sw_chat_inline_images")
+    assert(side2._settings.chat_inline_images == false, "chat_inline_images -> false")
+    click_id(chat_st, "chat_opt_chat_image_paths_local")
+    assert(side2._settings.chat_image_paths == "local", "chat_image_paths -> local")
+    click_id(chat_st, "chat_opt_chat_image_max_height_480")
+    assert(side2._settings.chat_image_max_height == 480, "chat_image_max_height -> 480")
+
+    -- Verify preferences.lua has all synced chat settings and NO per-machine chat_family/chat_size
+    local pref_src = written["preferences.lua"]
+    assert(pref_src and pref_src ~= "", "preferences.lua written")
+    local pref_tbl = assert(loadstring(pref_src))()
+    assert(pref_tbl.chat_style == "cards", "preferences.lua persisted chat_style")
+    assert(pref_tbl.chat_density == "compact", "preferences.lua persisted chat_density")
+    assert(pref_tbl.chat_max_width == "wide", "preferences.lua persisted chat_max_width")
+    assert(pref_tbl.chat_show_timestamps == true, "preferences.lua persisted chat_show_timestamps")
+    assert(pref_tbl.chat_thinking_mode == "expanded", "preferences.lua persisted chat_thinking_mode")
+    assert(pref_tbl.chat_tool_mode == "compact", "preferences.lua persisted chat_tool_mode")
+    assert(pref_tbl.chat_code_max_lines == 0, "preferences.lua persisted chat_code_max_lines")
+    assert(pref_tbl.chat_inline_images == false, "preferences.lua persisted chat_inline_images")
+    assert(pref_tbl.chat_image_paths == "local", "preferences.lua persisted chat_image_paths")
+    assert(pref_tbl.chat_image_max_height == 480, "preferences.lua persisted chat_image_max_height")
+    assert(pref_tbl.chat_family == nil and pref_tbl.chat_size == nil,
+        "chat_family and chat_size must stay per-machine and NOT be written to preferences.lua")
+
+    -- Scroll back to top and verify Chat font size + font picker call set_chat_font & persist into settings.lua
+    chat_st.scroll_chat.scroll = 0
+    local calls_before = #chat_font_calls
+    click_id(chat_st, "chat_sz_preset_17")
+    assert(#chat_font_calls == calls_before + 1 and chat_font_cur.size == 17, "chat_sz_preset_17 calls set_chat_font(_, 17)")
+    click_id(chat_st, "chat_sz_inc")
+    assert(chat_font_cur.size == 18, "chat_sz_inc increments chat font size to 18")
+    click_id(chat_st, "chat_sz_dec")
+    assert(chat_font_cur.size == 17, "chat_sz_dec decrements chat font size to 17")
+
+    -- Open inline chat font picker, filter for "Inter", and select it
+    click_id(chat_st, "chat_font_picker_btn")
+    assert(chat_st.chat_font_picker_open == true, "font picker opens")
+    assert(SET.on_event(chat_st, {kind = "text", key = "Inter"}) == true, "typing filters chat font picker")
+    assert(chat_st.chat_font_query.text == "Inter", "chat font query updated")
+    click_id(chat_st, "chat_font_row_1")
+    assert(chat_font_cur.family == "Inter" and chat_font_cur.size == 17,
+        "selecting Inter calls set_chat_font('Inter', 17), got: " .. tostring(chat_font_cur.family) .. "/" .. tostring(chat_font_cur.size))
+
+    local set_src = written["settings.lua"]
+    assert(set_src and set_src ~= "", "settings.lua written on chat font change")
+    local set_tbl = assert(loadstring(set_src))()
+    assert(set_tbl.chat_family == "Inter" and set_tbl.chat_size == 17,
+        "settings.lua persists chat_family and chat_size")
+
+    -- Escape closes font picker first, second Escape closes settings modal
+    assert(SET.on_event(chat_st, {kind = "key", key = "Escape"}) == true)
+    assert(chat_st.chat_font_picker_open == false and chat_st.open == true, "first Escape closes font picker only")
+    assert(SET.on_event(chat_st, {kind = "key", key = "Escape"}) == true)
+    assert(chat_st.open == false, "second Escape closes Settings modal")
+
+    -- Startup load_settings() restores chat_family & chat_size via set_chat_font and registers settings.chat command
+    chat_font_cur = {family = "", size = 0}
+    local n_before_load = #chat_font_calls
+    SET.load_settings()
+    assert(#chat_font_calls > n_before_load and chat_font_cur.family == "Inter" and chat_font_cur.size == 17,
+        "load_settings restores chat_family & chat_size via set_chat_font")
+    assert(side2.commands.get("settings.chat") ~= nil, "settings.chat command registered")
+
+    -- Inherit UI Font + Inherit size buttons reset back to "" and 0
+    SET.toggle(chat_st, "chat")
+    chat_st.scroll_chat.scroll = 0
+    click_id(chat_st, "chat_font_inherit")
+    click_id(chat_st, "chat_sz_inherit")
+    assert(chat_font_cur.family == "" and chat_font_cur.size == 0, "Inherit resets chat font to '', 0")
+end)
+
+-- Verify hidden chat_* settings stay out of the generic Behavior tab
+drawn = {}
+chat_st.tab = "behavior"
+chat_st.scroll_beh = {scroll = 0}
+run_frame(function() SET.draw(chat_st, side2.draw, {x = 0, y = 0, w = 1200, h = 800}) end)
+local beh_txt = table.concat(drawn, "\n")
+assert(not beh_txt:find("Reading Column Width", 1, true) and not beh_txt:find("Max Thumbnail Height", 1, true),
+    "chat_* settings stay hidden from generic Behavior tab")
+
+print("ui_round2: modifier-filtered whichkey, results close, shaders/config/chat settings tabs and global sidebar toggle verified")

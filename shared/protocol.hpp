@@ -19,6 +19,7 @@ constexpr uint16_t fold_server_revision = 2;
 constexpr uint16_t transcript_server_revision = 3;
 constexpr uint16_t config_server_revision = 4;
 constexpr uint16_t wire_v5_server_revision = 5;
+constexpr uint16_t image_fetch_server_revision = 6;
 
 enum WireCap : uint64_t {
   WireCapNone = 0,
@@ -27,6 +28,7 @@ enum WireCap : uint64_t {
   WireCapTranscriptPush = 1ULL << 2,
   WireCapFleetMesh = 1ULL << 3,
   WireCapHeartbeat = 1ULL << 4,
+  WireCapImageFetch = 1ULL << 5,
 };
 constexpr size_t max_frame = 16 * 1024 * 1024;
 using Bytes = std::vector<uint8_t>;
@@ -987,6 +989,21 @@ struct FleetBind {
   std::string peer_id;
   FIELDS(peer_id)
 };
+
+// --- Protocol Revision 6 additive extensions ---
+struct ImageFetch {
+  std::string path;
+  std::string cwd;
+  uint32_t max_bytes{2 * 1024 * 1024};
+  FIELDS(path, cwd, max_bytes)
+};
+struct ImageData {
+  std::string path;
+  std::string mime_type;
+  std::string bytes;
+  uint64_t mtime_ms{};
+  FIELDS(path, mime_type, bytes, mtime_ms)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -1018,7 +1035,8 @@ using Message = std::variant<
     ConfigChanged, ClientNegotiate, ServerCapabilities, EventSeqMarker,
     CompactTerminalFrame, Ping, Pong, TranscriptWatch, TranscriptUnwatch,
     TranscriptUpdate, FleetPeersList, FleetPeersListing, FleetPeerUpsert,
-    FleetPeerRemove, FleetPeerReconnect, FleetPeerUpdated, FleetBind>;
+    FleetPeerRemove, FleetPeerReconnect, FleetPeerUpdated, FleetBind,
+    ImageFetch, ImageData>;
 struct Packet {
   RequestId request_id;
   Message message;

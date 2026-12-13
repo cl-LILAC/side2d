@@ -619,7 +619,7 @@ constexpr uint32_t max_tail_bytes = 1024 * 1024;
 constexpr uint32_t max_watch_bytes = 2 * 1024 * 1024;
 constexpr uint64_t phone_wire_caps =
     WireCapCompactFrames | WireCapEventReplay | WireCapTranscriptPush |
-    WireCapHeartbeat;
+    WireCapHeartbeat | WireCapImageFetch;
 
 volatile sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
@@ -1461,6 +1461,10 @@ void Server::send_hello(Conn &c, uint16_t version) {
           return;
         }
         if (j.err_code == "version") {
+          if (version > wire_v5_server_revision) {
+            send_hello(c, wire_v5_server_revision);
+            return;
+          }
           if (version > transcript_server_revision) {
             send_hello(c, transcript_server_revision);
             return;
@@ -1525,7 +1529,7 @@ json Server::inbox(Conn &c, Job &j, size_t ti, size_t ai, size_t pi, size_t wi) 
 
 void Server::start_daemon(Conn &c) {
   c.server_capabilities = 0;
-  send_hello(c, wire_v5_server_revision);
+  send_hello(c, image_fetch_server_revision);
   rearm(c);
 }
 
@@ -2130,6 +2134,39 @@ void Server::handle_json(Conn &c, std::string_view text) {
       } else {
         respond(c, type, id, json::object());
       }
+    } else if (type == "image.fetch") {
+      std::string path = str("path");
+      if (path.empty()) {
+        fail(c, type, id, "bad_request", "path is required");
+        return;
+      }
+      if (c.hello.version < image_fetch_server_revision) {
+        fail(c, type, id, "version", "daemon does not support image.fetch");
+        return;
+      }
+      std::string cwd = str("cwd");
+      uint64_t raw_max = u64("max_bytes", 2 * 1024 * 1024);
+      uint32_t max_bytes =
+          raw_max == 0
+              ? uint32_t{2 * 1024 * 1024}
+              : uint32_t(std::clamp<uint64_t>(raw_max, 1024, 4 * 1024 * 1024));
+      job(c, type, id, {ImageFetch{std::move(path), std::move(cwd), max_bytes}},
+          [this, &c](Job &jb) {
+            if (jb.failed[0]) {
+              fail(c, jb.request, jb.id, jb.err_code, jb.err_msg);
+              return;
+            }
+            const auto &d = std::get<ImageData>(jb.parts[0]);
+            json out{{"type", "image.data"},
+                     {"host", host_name},
+                     {"path", d.path},
+                     {"mime_type", d.mime_type},
+                     {"data_base64", base64(d.bytes)},
+                     {"mtime_ms", d.mtime_ms}};
+            if (!jb.id.is_null())
+              out["id"] = jb.id;
+            send_json(c, out);
+          });
     } else {
       fail(c, type, id, "unknown_type", "unsupported request type: " + type);
     }
@@ -2514,6 +2551,10 @@ void Server::send_upstream_hello(Upstream &u, uint16_t version) {
                    return;
                  }
                  if (j.err_code == "version") {
+                   if (version > wire_v5_server_revision) {
+                     send_upstream_hello(*up, wire_v5_server_revision);
+                     return;
+                   }
                    if (version > transcript_server_revision) {
                      send_upstream_hello(*up, transcript_server_revision);
                      return;
@@ -2617,7 +2658,7 @@ void Server::connect_upstream(Upstream &u) {
 
   upstream_by_fd[u.fd.fd] = &u;
   watch(u.fd.fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP, EPOLL_CTL_ADD);
-  send_upstream_hello(u, wire_v5_server_revision);
+  send_upstream_hello(u, image_fetch_server_revision);
 }
 
 void Server::disconnect_upstream(Upstream &u, bool schedule_retry) {
@@ -3393,6 +3434,48 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
         }
       }
       respond(c, type, id, json::object());
+    } else if (type == "image.fetch") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      std::string path = str("path");
+      if (path.empty()) {
+        fail(c, type, id, "bad_request", "path is required");
+        return;
+      }
+      if (u->hello.version < image_fetch_server_revision) {
+        fail(c, type, id, "version", "daemon does not support image.fetch");
+        return;
+      }
+      std::string cwd = str("cwd");
+      uint64_t raw_max = u64("max_bytes", 2 * 1024 * 1024);
+      uint32_t max_bytes =
+          raw_max == 0
+              ? uint32_t{2 * 1024 * 1024}
+              : uint32_t(std::clamp<uint64_t>(raw_max, 1024, 4 * 1024 * 1024));
+      std::string uname = u->spec.name;
+      upstream_job(
+          *u, type, id, {ImageFetch{std::move(path), std::move(cwd), max_bytes}},
+          [this, cid, uname](Job &jb) {
+            auto cit = conns.find(cid);
+            if (cit == conns.end() || cit->second->dead)
+              return;
+            auto &conn = *cit->second;
+            if (jb.failed[0]) {
+              fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
+              return;
+            }
+            const auto &d = std::get<ImageData>(jb.parts[0]);
+            json out{{"type", "image.data"},
+                     {"host", uname},
+                     {"path", d.path},
+                     {"mime_type", d.mime_type},
+                     {"data_base64", base64(d.bytes)},
+                     {"mtime_ms", d.mtime_ms}};
+            if (!jb.id.is_null())
+              out["id"] = jb.id;
+            send_json(conn, out);
+          });
     } else {
       fail(c, type, id, "unknown_type", "unsupported request type: " + type);
     }

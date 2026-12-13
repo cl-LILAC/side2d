@@ -230,7 +230,17 @@ enum Op {
   HostAttention,
   AstRange,
   TermSend,
-  DiagnosticsList
+  DiagnosticsList,
+  ImageLoadFile,
+  ImageLoadBase64,
+  ImageLoadBytes,
+  ImageInfoOp,
+  DrawImage,
+  ChatText,
+  MeasureChat,
+  SetChatFont,
+  GetChatFont,
+  FetchImage
 };
 const char *agent_state_str(AgentState s) {
   switch (s) {
@@ -465,6 +475,19 @@ void push_transcript_update(lua_State *l, const TranscriptUpdate &upd) {
   lua_setfield(l, -2, "file_size");
   lua_pushboolean(l, upd.truncated);
   lua_setfield(l, -2, "truncated");
+}
+void push_image_info(lua_State *l, const ImageInfo &info) {
+  lua_createtable(l, 0, 5);
+  lua_pushnumber(l, info.id);
+  lua_setfield(l, -2, "id");
+  lua_pushinteger(l, info.width);
+  lua_setfield(l, -2, "w");
+  lua_pushinteger(l, info.height);
+  lua_setfield(l, -2, "h");
+  lua_pushboolean(l, info.ok);
+  lua_setfield(l, -2, "ok");
+  push(l, info.error);
+  lua_setfield(l, -2, "err");
 }
 void push_row(lua_State *l, const Row &row, uint32_t y) {
   lua_newtable(l);
@@ -1291,6 +1314,83 @@ int binding(lua_State *l) {
       lua_pushnumber(l, u.font->line);
       return 2;
     }
+    case ChatText: {
+      auto &c = canvas(l);
+      auto x = num(l, 1), y = num(l, 2);
+      float w = u.font->chat_text(&c, x, y, str(l, 3),
+                                  Tint(luaL_checknumber(l, 4)),
+                                  bool(lua_toboolean(l, 5)),
+                                  bool(lua_toboolean(l, 6)));
+      lua_pushnumber(l, w);
+      return 1;
+    }
+    case MeasureChat: {
+      canvas(l);
+      lua_pushnumber(l, u.font->chat_text(nullptr, 0, 0, str(l, 1), 0,
+                                          bool(lua_toboolean(l, 2)),
+                                          bool(lua_toboolean(l, 3))));
+      lua_pushnumber(l, u.font->chat_line);
+      return 2;
+    }
+    case ImageLoadFile: {
+      auto path = str(l, 1);
+      if (!u.images) {
+        push_image_info(l, ImageInfo{0, 0, 0, false, "image cache unavailable"});
+        return 1;
+      }
+      push_image_info(l, u.images->load_file(path));
+      return 1;
+    }
+    case ImageLoadBase64: {
+      auto key = str(l, 1);
+      size_t n = 0;
+      const char *p = luaL_checklstring(l, 2, &n);
+      if (!u.images) {
+        push_image_info(l, ImageInfo{0, 0, 0, false, "image cache unavailable"});
+        return 1;
+      }
+      push_image_info(l, u.images->load_base64(key, std::string_view(p, n)));
+      return 1;
+    }
+    case ImageLoadBytes: {
+      auto key = str(l, 1);
+      size_t n = 0;
+      const char *p = luaL_checklstring(l, 2, &n);
+      if (!u.images) {
+        push_image_info(l, ImageInfo{0, 0, 0, false, "image cache unavailable"});
+        return 1;
+      }
+      push_image_info(l, u.images->load_bytes(key, std::string_view(p, n)));
+      return 1;
+    }
+    case ImageInfoOp: {
+      auto key = str(l, 1);
+      if (!u.images) {
+        lua_pushnil(l);
+        return 1;
+      }
+      auto info = u.images->info(key);
+      if (!info.ok && info.id == 0 && info.error.empty()) {
+        lua_pushnil(l);
+        return 1;
+      }
+      push_image_info(l, info);
+      return 1;
+    }
+    case DrawImage: {
+      auto &c = canvas(l);
+      double id_num = luaL_checknumber(l, 1);
+      uint32_t id = (std::isfinite(id_num) && id_num > 0.0 &&
+                     id_num <= double(UINT32_MAX))
+                        ? uint32_t(id_num)
+                        : 0u;
+      auto r = rect(l, 2);
+      float radius = std::max(0.f, float(luaL_optnumber(l, 6, 0.0)));
+      Tint tint = lua_isnoneornil(l, 7) ? 0xffffffffu
+                                        : Tint(luaL_checknumber(l, 7));
+      c.image(r, id, radius, tint);
+      break;
+    }
     case PushClip:
       canvas(l).push(rect(l, 1));
       break;
@@ -1728,6 +1828,35 @@ int binding(lua_State *l) {
       }
       return 1;
     }
+    case FetchImage: {
+      if (ws.welcome.version < image_fetch_server_revision ||
+          !(ws.server_capabilities & WireCapImageFetch)) {
+        lua_pushnil(l);
+        push(l, "daemon does not support image_fetch");
+        return 2;
+      }
+      auto path = str(l, 1);
+      std::string cwd = lua_isnoneornil(l, 2) ? std::string{} : str(l, 2);
+      uint32_t max_bytes = 2 * 1024 * 1024;
+      if (!lua_isnoneornil(l, 3)) {
+        double mb = luaL_checknumber(l, 3);
+        if (!std::isfinite(mb) || mb < 1.0)
+          throw Problem(ErrorCode::Invalid, "invalid max_bytes");
+        max_bytes = uint32_t(std::clamp<double>(mb, 1.0, double(max_frame)));
+      }
+      auto res = std::get<ImageData>(
+          ws.request(ImageFetch{std::move(path), std::move(cwd), max_bytes}));
+      lua_createtable(l, 0, 4);
+      push(l, res.path);
+      lua_setfield(l, -2, "path");
+      push(l, res.mime_type);
+      lua_setfield(l, -2, "mime_type");
+      push(l, res.bytes);
+      lua_setfield(l, -2, "bytes");
+      lua_pushnumber(l, double(res.mtime_ms));
+      lua_setfield(l, -2, "mtime_ms");
+      return 1;
+    }
     case TermStatus: {
       SessionId sid{uint64_t(luaL_checkinteger(l, 1))};
       auto it = ws.statuses.find(sid);
@@ -2061,6 +2190,31 @@ int binding(lua_State *l) {
       u.windows.invalidate();
       return 0;
     }
+    case GetChatFont: {
+      lua_createtable(l, 0, 2);
+      push(l, u.chat_font_family);
+      lua_setfield(l, -2, "family");
+      lua_pushinteger(l, u.chat_font_size);
+      lua_setfield(l, -2, "size");
+      return 1;
+    }
+    case SetChatFont: {
+      if (lua_isnoneornil(l, 1)) {
+        u.chat_font_family.clear();
+      } else if (lua_isstring(l, 1)) {
+        u.chat_font_family = str(l, 1);
+      } else {
+        throw std::runtime_error("expected string or nil for chat font family");
+      }
+      if (lua_isnoneornil(l, 2)) {
+        u.chat_font_size = 0;
+      } else {
+        int sz = int(luaL_checkinteger(l, 2));
+        u.chat_font_size = sz <= 0 ? 0 : std::clamp(sz, 10, 32);
+      }
+      u.windows.invalidate();
+      return 0;
+    }
     case SetTheme: {
       luaL_checktype(l, 1, LUA_TTABLE);
       ThemePalette copy = theme();
@@ -2215,6 +2369,7 @@ int binding(lua_State *l) {
       field("cell", u.font ? u.font->cell : 8);
       field("line", u.font ? u.font->line : 18);
       field("ui_line", u.font ? u.font->ui_line : 16);
+      field("chat_line", u.font ? u.font->chat_line : 16);
       lua_pushboolean(l, u.panes->save_prompt);
       lua_setfield(l, -2, "save_prompt");
       push(l, ws.buffer.path);
@@ -2236,11 +2391,13 @@ int binding(lua_State *l) {
         !u.panes->ws().healthy()) {
       u.hosts->notify_disconnect(u.hosts->active_id(), e.what());
       if (op != FindTranscript && op != TailTranscript &&
-          op != WatchTranscript && op != UnwatchTranscript)
+          op != WatchTranscript && op != UnwatchTranscript &&
+          op != FetchImage)
         return 0;
     }
     if (op == FindTranscript || op == TailTranscript ||
-        op == WatchTranscript || op == UnwatchTranscript) {
+        op == WatchTranscript || op == UnwatchTranscript ||
+        op == FetchImage) {
       lua_pushnil(l);
       lua_pushstring(l, e.what());
       return 2;
@@ -2261,8 +2418,10 @@ void table(lua_State *l, Ui *u, const char *name,
   lua_setfield(l, -2, name);
 }
 } // namespace
-Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
-    : path(std::move(script)), panes(&p), windows(win), hosts(h), current(win.active) {
+Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h,
+       ImageCache *img)
+    : path(std::move(script)), panes(&p), windows(win), hosts(h),
+      current(win.active), images(img) {
   if (!hosts)
     standalone_host_label = system_hostname();
   L = luaL_newstate();
@@ -2301,6 +2460,8 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"list_fonts", ListFonts},
          {"get_font", GetFont},
          {"set_font", SetFont},
+         {"get_chat_font", GetChatFont},
+         {"set_chat_font", SetChatFont},
          {"set_theme", SetTheme},
          {"set_min_contrast", SetMinContrast},
          {"config_dir", ConfigDir},
@@ -2390,6 +2551,13 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"measure_text", Measure},
          {"mono_text", MonoText},
          {"measure_mono", MeasureMono},
+         {"chat_text", ChatText},
+         {"measure_chat", MeasureChat},
+         {"image_load_file", ImageLoadFile},
+         {"image_load_base64", ImageLoadBase64},
+         {"image_load_bytes", ImageLoadBytes},
+         {"image_info", ImageInfoOp},
+         {"image", DrawImage},
          {"push_clip", PushClip},
          {"pop_clip", PopClip},
          {"terminal", Terminal},
@@ -2402,6 +2570,7 @@ Ui::Ui(Panes &p, Windows &win, std::string script, HostManager *h)
          {"transcript_watch", WatchTranscript},
          {"transcript_unwatch", UnwatchTranscript},
          {"transcript_drain", DrainTranscript},
+         {"image_fetch", FetchImage},
          {"buffers", Buffers},
          {"terminal", Attach},
          {"terminal_create", TermCreate},

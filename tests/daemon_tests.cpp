@@ -182,12 +182,14 @@ void codec(Fixture &f) {
             ErrorCode::Limit,
         "oversized frame");
   Client fresh(f.socket);
-  check(fresh.welcome.version == wire_v5_server_revision,
+  check(fresh.welcome.version == image_fetch_server_revision,
         "v1 client receives advertised extension revision");
-  for (auto revision : {fold_server_revision, transcript_server_revision,
-                        config_server_revision, wire_v5_server_revision}) {
+  for (auto revision :
+       {fold_server_revision, transcript_server_revision,
+        config_server_revision, wire_v5_server_revision,
+        image_fetch_server_revision}) {
     Client extended(f.socket, revision);
-    check(extended.welcome.version == wire_v5_server_revision,
+    check(extended.welcome.version == image_fetch_server_revision,
           "Hello accepts each additive revision");
   }
 
@@ -303,12 +305,12 @@ void codec(Fixture &f) {
 }
 
 void wire_v5(Fixture &f, const std::string &daemon_exe) {
-  Client a(f.socket, wire_v5_server_revision);
-  check(a.welcome.version == wire_v5_server_revision,
-        "wire_v5 welcome advertises revision 5");
+  Client a(f.socket, image_fetch_server_revision);
+  check(a.welcome.version == image_fetch_server_revision,
+        "wire_v5 welcome advertises revision 6");
 
-  constexpr uint64_t core_caps =
-      WireCapCompactFrames | WireCapEventReplay | WireCapHeartbeat;
+  constexpr uint64_t core_caps = WireCapCompactFrames | WireCapEventReplay |
+                                 WireCapHeartbeat | WireCapImageFetch;
   auto caps = a.call<ServerCapabilities>(
       ClientNegotiate{core_caps | (uint64_t{1} << 60), 0, 0, 0});
   check((caps.capabilities & core_caps) == core_caps,
@@ -440,6 +442,95 @@ void wire_v5(Fixture &f, const std::string &daemon_exe) {
     twc.call<Ack>(TranscriptUnwatch{tfile.string()});
   }
 
+  // Protocol v6 ImageFetch end-to-end tests.
+  {
+    static constexpr uint8_t tiny_png_raw[] = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
+        0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+    std::string png_bytes(reinterpret_cast<const char *>(tiny_png_raw),
+                          sizeof tiny_png_raw);
+    fs::path img_dir = fs::path(f.root) / "imgs";
+    fs::create_directories(img_dir);
+    fs::path img_path = img_dir / "pixel.png";
+    {
+      std::ofstream out(img_path, std::ios::binary);
+      out.write(png_bytes.data(), std::streamsize(png_bytes.size()));
+    }
+    auto canon_img = fs::canonical(img_path).string();
+
+    // Fetch by absolute path.
+    auto abs_img = a.call<ImageData>(ImageFetch{img_path.string(), "", 0});
+    check(abs_img.path == canon_img && abs_img.mime_type == "image/png" &&
+              abs_img.bytes == png_bytes && abs_img.mtime_ms > 0,
+          "ImageFetch by absolute path returns exact PNG");
+
+    // Fetch by file:// URI.
+    auto uri_img =
+        a.call<ImageData>(ImageFetch{"file://" + img_path.string(), "", 0});
+    check(uri_img.path == canon_img && uri_img.mime_type == "image/png" &&
+              uri_img.bytes == png_bytes,
+          "ImageFetch strips file:// prefix");
+
+    // Fetch by relative path + cwd.
+    auto rel_img =
+        a.call<ImageData>(ImageFetch{"pixel.png", img_dir.string(), 0});
+    check(rel_img.path == canon_img && rel_img.mime_type == "image/png" &&
+              rel_img.bytes == png_bytes,
+          "ImageFetch by relative path + cwd returns exact PNG");
+
+    // Non-image text file rejected with Invalid.
+    fs::path txt_path = img_dir / "note.txt";
+    {
+      std::ofstream out(txt_path);
+      out << "not an image file\n";
+    }
+    auto bad_txt = a.request(ImageFetch{txt_path.string(), "", 0});
+    auto *txt_err = std::get_if<ErrorResponse>(&bad_txt);
+    check(txt_err && txt_err->code == ErrorCode::Invalid,
+          "ImageFetch rejects non-image text file with Invalid");
+
+    // Oversized file > max_bytes rejected with Limit.
+    fs::path big_path = img_dir / "big.png";
+    {
+      std::ofstream out(big_path, std::ios::binary);
+      out.write(png_bytes.data(), std::streamsize(png_bytes.size()));
+      std::string pad(2048, '\0');
+      out.write(pad.data(), std::streamsize(pad.size()));
+    }
+    auto bad_big = a.request(ImageFetch{big_path.string(), "", 1024});
+    auto *big_err = std::get_if<ErrorResponse>(&bad_big);
+    check(big_err && big_err->code == ErrorCode::Limit,
+          "ImageFetch rejects oversized file with Limit");
+
+    // Forbidden system path (/etc/passwd) rejected with Invalid.
+    auto bad_etc = a.request(ImageFetch{"/etc/passwd", "", 0});
+    auto *etc_err = std::get_if<ErrorResponse>(&bad_etc);
+    check(etc_err && etc_err->code == ErrorCode::Invalid,
+          "ImageFetch rejects /etc/passwd with Invalid");
+
+    // Sensitive dotfile (~/.ssh/id_rsa) rejected with Invalid even if it holds PNG bytes.
+    fs::path ssh_dir = fs::path(f.root) / ".ssh";
+    fs::create_directories(ssh_dir);
+    fs::path ssh_key = ssh_dir / "id_rsa";
+    {
+      std::ofstream out(ssh_key, std::ios::binary);
+      out.write(png_bytes.data(), std::streamsize(png_bytes.size()));
+    }
+    auto bad_ssh_abs = a.request(ImageFetch{ssh_key.string(), "", 0});
+    auto *ssh_abs_err = std::get_if<ErrorResponse>(&bad_ssh_abs);
+    check(ssh_abs_err && ssh_abs_err->code == ErrorCode::Invalid,
+          "ImageFetch rejects $HOME/.ssh/id_rsa with Invalid");
+
+    auto bad_ssh_tilde = a.request(ImageFetch{"~/.ssh/id_rsa", "", 0});
+    auto *ssh_tilde_err = std::get_if<ErrorResponse>(&bad_ssh_tilde);
+    check(ssh_tilde_err && ssh_tilde_err->code == ErrorCode::Invalid,
+          "ImageFetch rejects ~/.ssh/id_rsa with Invalid");
+  }
+
   // Wired FleetMesh + FleetBind multiplexer between two real daemons.
   Fixture peer_f(daemon_exe, false, true);
   Client peer_direct(peer_f.socket, wire_v5_server_revision);
@@ -563,8 +654,8 @@ void wire_v5(Fixture &f, const std::string &daemon_exe) {
   {
     ui::Workspace ws(f.socket, [] {});
     check(ws.local_socket_path == f.socket, "Workspace records local_socket_path");
-    check(ws.welcome.version == wire_v5_server_revision,
-          "Workspace negotiates v5");
+    check(ws.welcome.version == image_fetch_server_revision,
+          "Workspace negotiates v6");
     check((ws.server_capabilities & core_caps) == core_caps,
           "Workspace records negotiated server_capabilities");
     check(!ws.replay_gap && ws.last_event_seq >= stale_seq + 520,

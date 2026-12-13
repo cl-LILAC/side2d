@@ -119,23 +119,22 @@ void Workspace::init_connection(std::stop_token stop) {
     auto hello = [&](uint16_t revision) {
       return std::get<Welcome>(request_sync(Hello{revision, "side2"}));
     };
-    try {
-      welcome = hello(wire_v5_server_revision);
-    } catch (const Problem &e) {
-      if (e.code != ErrorCode::Version)
-        throw;
+    constexpr uint16_t revisions[] = {image_fetch_server_revision,
+                                      wire_v5_server_revision,
+                                      config_server_revision, protocol_version};
+    for (size_t i = 0; i < std::size(revisions); ++i) {
       try {
-        welcome = hello(config_server_revision);
-      } catch (const Problem &e2) {
-        if (e2.code != ErrorCode::Version)
+        welcome = hello(revisions[i]);
+        break;
+      } catch (const Problem &e) {
+        if (e.code != ErrorCode::Version || i + 1 == std::size(revisions))
           throw;
-        welcome = hello(protocol_version);
       }
     }
     if (welcome.version >= wire_v5_server_revision) {
       constexpr uint64_t want_caps =
           WireCapCompactFrames | WireCapEventReplay | WireCapTranscriptPush |
-          WireCapFleetMesh | WireCapHeartbeat;
+          WireCapFleetMesh | WireCapHeartbeat | WireCapImageFetch;
       auto caps = std::get<ServerCapabilities>(
           request_sync(ClientNegotiate{want_caps, 16, 1024 * 1024, 0}));
       server_capabilities = caps.capabilities;

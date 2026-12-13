@@ -58,6 +58,8 @@ shared.picked = shared.picked or {}     -- sid -> harness chosen in the inline p
 shared.found = shared.found or {}       -- sid -> last transcript_find result
 shared.forced = shared.forced or {}     -- sid -> chat requested on an undetected pane
 shared.titles = shared.titles or {}     -- sid -> tab title (cached once a second)
+shared.img_cache = shared.img_cache or {} -- "host\0key" -> {status="ok"|"error", id, w, h, err, resolved_path}
+shared.img_cache_order = shared.img_cache_order or {}
 shared.clock = shared.clock or 0        -- virtual ms clock advanced by the poll loop
 shared.gen = (shared.gen or 0) + 1      -- poll loops from older module loads stop
 local GEN = shared.gen
@@ -67,6 +69,95 @@ shared.loop = false
 -- small helpers
 ---------------------------------------------------------------------------
 local function settings() return side2._settings or {} end
+
+local function draw_chat_text(x, y, s, c, bold, italic)
+    if d.chat_text then
+        return d.chat_text(x, y, s, c, bold, italic)
+    end
+    return d.text(x, y, s, c, bold)
+end
+
+local function measure_chat(s, bold, italic)
+    if d.measure_chat then
+        return d.measure_chat(s, bold, italic)
+    end
+    return d.measure_text(s)
+end
+
+local function chat_prefs()
+    local s = settings()
+    local density = s.chat_density
+    if density ~= "compact" and density ~= "comfortable" and density ~= "spacious" then
+        density = "comfortable"
+    end
+    local max_w_key = s.chat_max_width
+    if max_w_key ~= "narrow" and max_w_key ~= "medium" and max_w_key ~= "wide" and max_w_key ~= "full" then
+        max_w_key = "medium"
+    end
+    local style = s.chat_style
+    if style ~= "bubbles" and style ~= "cards" and style ~= "flat" then
+        style = "bubbles"
+    end
+    local thinking_mode = s.chat_thinking_mode
+    if thinking_mode ~= "collapsed" and thinking_mode ~= "expanded" and thinking_mode ~= "hidden" then
+        thinking_mode = "collapsed"
+    end
+    local tool_mode = s.chat_tool_mode
+    if tool_mode ~= "collapsed" and tool_mode ~= "expanded" and tool_mode ~= "compact" then
+        tool_mode = "collapsed"
+    end
+    local image_paths = s.chat_image_paths
+    if image_paths ~= "off" and image_paths ~= "local" and image_paths ~= "all" then
+        image_paths = "all"
+    end
+    local img_max_h = tonumber(s.chat_image_max_height)
+    if not img_max_h or img_max_h < 48 then img_max_h = 240 end
+    local code_max = tonumber(s.chat_code_max_lines)
+    if code_max == nil then code_max = 24 end
+    code_max = math.max(0, math.floor(code_max))
+    return {
+        density = density,
+        dscale = density == "compact" and 0.72 or (density == "spacious" and 1.35 or 1.0),
+        max_width_key = max_w_key,
+        max_width = max_w_key == "narrow" and 680 or (max_w_key == "medium" and 860 or (max_w_key == "wide" and 1120 or nil)),
+        style = style,
+        show_timestamps = s.chat_show_timestamps == true,
+        thinking_mode = thinking_mode,
+        tool_mode = tool_mode,
+        inline_images = s.chat_inline_images ~= false,
+        image_paths = image_paths,
+        image_max_height = img_max_h,
+        code_max_lines = code_max,
+    }
+end
+M._chat_prefs = chat_prefs
+
+local function prefs_cache_key(p)
+    return table.concat({
+        p.density, p.max_width_key, p.style,
+        p.show_timestamps and "1" or "0",
+        p.thinking_mode, p.tool_mode,
+        p.inline_images and "1" or "0",
+        p.image_paths, tostring(p.image_max_height), tostring(p.code_max_lines),
+    }, "|")
+end
+
+local function dpx(base, ctx)
+    local sc = (ctx and ctx.dscale) or 1.0
+    if sc == 1.0 then return base end
+    return math.max(1, math.floor(base * sc + 0.5))
+end
+
+local function is_expanded(st, uid, default_open)
+    local v = st.expanded and st.expanded[uid]
+    if v ~= nil then return v end
+    return default_open and true or false
+end
+
+function M.clear_image_cache()
+    shared.img_cache = {}
+    shared.img_cache_order = {}
+end
 
 local function after(ms, fn)
     local a = (ui and ui.after) or (side2.system and side2.system.after)
@@ -638,15 +729,16 @@ local function ensure_loop()
 end
 
 ---------------------------------------------------------------------------
--- text measurement + wrapping (cached; proportional UI font and mono font)
+-- text measurement + wrapping (cached; independent chat font and mono font)
 ---------------------------------------------------------------------------
 local wcache, wcache_n, font_key = {}, 0, nil
 
 local function check_font()
-    local mw, lh = d.measure_text("Mg")
+    local mw, lh = measure_chat("Mg")
     local cw, mlh = 7, lh
     if d.measure_mono then cw, mlh = d.measure_mono("M") end
-    local key = ("%g/%g/%g/%g"):format(mw, lh, cw, mlh or lh)
+    local umw, ulh = d.measure_text("Mg")
+    local key = ("%g/%g/%g/%g/%g/%g"):format(mw, lh, cw, mlh or lh, umw, ulh)
     if key ~= font_key then
         font_key = key
         wcache, wcache_n = {}, 0
@@ -654,14 +746,32 @@ local function check_font()
     return lh, cw, (mlh or lh), key
 end
 
-local function tw(s)
-    local w = wcache[s]
+local function tw(s, bold, italic)
+    local ck = (bold and "B:" or "") .. (italic and "I:" or "") .. s
+    local w = wcache[ck]
     if w then return w end
-    w = d.measure_text(s)
+    w = measure_chat(s, bold, italic)
     if wcache_n > 20000 then wcache, wcache_n = {}, 0 end
-    wcache[s] = w
+    wcache[ck] = w
     wcache_n = wcache_n + 1
     return w
+end
+
+local function truncate_chat(text, max_w)
+    if not text or max_w <= 8 then return "" end
+    if tw(text) <= max_w then return text end
+    local ell = "…"
+    local ell_w = tw(ell)
+    if max_w <= ell_w then return "" end
+    local avail = max_w - ell_w
+    local lo, hi = 0, #text
+    while lo < hi do
+        local mid = math.floor((lo + hi + 1) / 2)
+        while mid > lo and (text:byte(mid + 1) or 0) >= 128 and (text:byte(mid + 1) or 0) < 192 do mid = mid - 1 end
+        if mid <= lo then break end
+        if tw(text:sub(1, mid)) <= avail then lo = mid else hi = mid - 1 end
+    end
+    return text:sub(1, lo) .. ell
 end
 
 local function utf8_len(s)
@@ -688,7 +798,7 @@ local function fit_bytes(tok, avail)
         local mid = math.floor((lo + hi + 1) / 2)
         while mid > lo and (tok:byte(mid + 1) or 0) >= 128 and (tok:byte(mid + 1) or 0) < 192 do mid = mid - 1 end
         if mid <= lo then break end
-        if d.measure_text(tok:sub(1, mid)) <= avail then lo = mid else hi = mid - 1 end
+        if measure_chat(tok:sub(1, mid)) <= avail then lo = mid else hi = mid - 1 end
     end
     return math.max(first, lo)
 end
@@ -835,16 +945,38 @@ local function parse_inline(s, markdown)
         local pos = 1
         local n = #str
         while pos <= n do
-            local a = str:find("[`%[%*_~\\]", pos)
+            local a = str:find("[`!%[%*_~\\]", pos)
             if not a then
                 emit_plain(str:sub(pos), cur)
                 return
             end
             if a > pos then emit_plain(str:sub(pos, a - 1), cur) end
             local ch = str:sub(a, a)
-            if ch == "\\" and a < n and str:sub(a + 1, a + 1):match("[%*_~`%[%]\\]") then
+            if ch == "\\" and a < n and str:sub(a + 1, a + 1):match("[%*_~`%[%]\\!]") then
                 append(str:sub(a + 1, a + 1), nil, cur)
                 pos = a + 2
+            elseif ch == "!" then
+                local _, b, alt, dest = str:find("^!%[([^%]]*)%]%(([^%)]+)%)", a)
+                if b then
+                    if dest:lower():match("^https?://") then
+                        local lbl = (alt ~= "" and alt) or "image"
+                        append("[image: " .. lbl .. "]", nil, merge_style(cur, {url = dest}))
+                        pos = b + 1
+                    else
+                        local desc = HT.parse_markdown_image(alt, dest)
+                        if desc then
+                            local lbl = (alt ~= "" and alt) or (desc.path and desc.path:match("([^/]+)$")) or "image"
+                            append("[image: " .. lbl .. "]", desc.path and file_ref(desc.path, true) or nil, merge_style(cur, {code = true}))
+                            pos = b + 1
+                        else
+                            append("!", nil, cur)
+                            pos = a + 1
+                        end
+                    end
+                else
+                    append("!", nil, cur)
+                    pos = a + 1
+                end
             elseif ch == "`" then
                 local ticks = str:match("^(`+)", a)
                 local tlen = #ticks
@@ -1022,6 +1154,41 @@ local function is_hr_line(line)
     return #stripped >= 3 and stripped:match("^%" .. ch .. "+$") ~= nil
 end
 
+local function split_line_images(line)
+    if not line:find("![", 1, true) then return nil end
+    local segs, pos, n, found = {}, 1, #line, false
+    local text_start = 1
+    while pos <= n do
+        local a = line:find("[`!]", pos)
+        if not a then break end
+        local ch = line:sub(a, a)
+        if ch == "`" then
+            local ticks = line:match("^(`+)", a)
+            local ci = line:find(ticks, a + #ticks, true)
+            pos = ci and (ci + #ticks) or (a + #ticks)
+        else
+            local _, b, alt, target = line:find("^!%[([^%]]*)%]%(([^%)]+)%)", a)
+            if b then
+                local desc = HT.parse_markdown_image(alt, target)
+                if desc then
+                    found = true
+                    local pre = line:sub(text_start, a - 1):gsub("^%s+", ""):gsub("%s+$", "")
+                    if pre ~= "" then segs[#segs + 1] = {kind = "text", text = pre} end
+                    segs[#segs + 1] = {kind = "image", img = desc}
+                    text_start = b + 1
+                end
+                pos = b + 1
+            else
+                pos = a + 1
+            end
+        end
+    end
+    if not found then return nil end
+    local tail = line:sub(text_start):gsub("^%s+", ""):gsub("%s+$", "")
+    if tail ~= "" then segs[#segs + 1] = {kind = "text", text = tail} end
+    return segs
+end
+
 local function md_blocks(text)
     local blocks = {}
     local code
@@ -1090,15 +1257,31 @@ local function md_blocks(text)
                                 text = num_rest,
                             }
                         else
-                            local last = blocks[#blocks]
-                            if line:match("^%s*$") then
-                                if last and last.kind ~= "gap" then
-                                    blocks[#blocks + 1] = {kind = "gap"}
+                            local img_segs = split_line_images(line)
+                            if img_segs then
+                                for _, seg in ipairs(img_segs) do
+                                    if seg.kind == "image" then
+                                        blocks[#blocks + 1] = {kind = "image", img = seg.img}
+                                    else
+                                        local last = blocks[#blocks]
+                                        if last and last.kind == "para" then
+                                            last.text = last.text .. "\n" .. seg.text
+                                        else
+                                            blocks[#blocks + 1] = {kind = "para", text = seg.text}
+                                        end
+                                    end
                                 end
-                            elseif last and last.kind == "para" then
-                                last.text = last.text .. "\n" .. line
                             else
-                                blocks[#blocks + 1] = {kind = "para", text = line}
+                                local last = blocks[#blocks]
+                                if line:match("^%s*$") then
+                                    if last and last.kind ~= "gap" then
+                                        blocks[#blocks + 1] = {kind = "gap"}
+                                    end
+                                elseif last and last.kind == "para" then
+                                    last.text = last.text .. "\n" .. line
+                                else
+                                    blocks[#blocks + 1] = {kind = "para", text = line}
+                                end
                             end
                         end
                     end
@@ -1284,7 +1467,7 @@ local function linked_lines(ops, text, x, y, width, ctx, uid, style)
                                     if st.url then url = st.url end
                                 end
                             end
-                            local sw = is_code and (utf8_len(sub) * ctx.cw) or tw(sub)
+                            local sw = is_code and (utf8_len(sub) * ctx.cw) or tw(sub, is_bold, is_italic)
                             if is_code then
                                 ops[#ops + 1] = {k = "rect", x = cx - 2, y = y + 1, w = sw + 4, h = height - 2,
                                     c = "code_bg", r = 3}
@@ -1294,7 +1477,7 @@ local function linked_lines(ops, text, x, y, width, ctx, uid, style)
                                 local run_col = tint or (url and "accent") or (is_strike and "dim")
                                     or (is_italic and not is_bold and "italic_ink") or style.color
                                 ops[#ops + 1] = {k = "text", x = cx, y = y, s = sub,
-                                    c = run_col, bold = is_bold}
+                                    c = run_col, bold = is_bold, italic = is_italic}
                             end
                             if is_strike then
                                 ops[#ops + 1] = {k = "rect", x = cx, y = y + math.floor(height * 0.52),
@@ -1326,7 +1509,7 @@ local function linked_lines(ops, text, x, y, width, ctx, uid, style)
     return y
 end
 
-local function layout_code(ops, lines, y, w, ctx, uid, n, lang)
+local function layout_code(ops, lines, y, w, ctx, uid, n, lang, st)
     local pad = 10
     local hdr_h = ctx.lh + 8
     local box = {k = "border", x = 0, y = y, w = w, bg = "input_bg", r = 6, bc = "divider"}
@@ -1336,21 +1519,233 @@ local function layout_code(ops, lines, y, w, ctx, uid, n, lang)
     ops[#ops + 1] = {k = "rect", x = 1, y = y + hdr_h, w = w - 2, h = 1, c = "divider"}
     local lbl = (lang and lang ~= "") and lang or "code"
     ops[#ops + 1] = {k = "text", x = pad, y = y + 4, s = lbl, c = "dim"}
-    local text = table.concat(lines, "\n")
+    local full_text = table.concat(lines, "\n")
+    local code_key = ("code_%d_%d"):format(uid, n)
+    local limit = ctx.prefs and ctx.prefs.code_max_lines or 24
+    local code_open = st and st.code_expanded and st.code_expanded[code_key] == true
+    local needs_toggle = (limit > 0 and #lines > limit)
+    local display_text = full_text
+    if needs_toggle and not code_open then
+        display_text = table.concat(lines, "\n", 1, limit)
+    end
     local is_diff = (lang == "diff" or lang == "patch")
-    local bottom, truncated = linked_lines(ops, text, pad, y + hdr_h + 6, w - pad * 2, ctx, uid, {
-        mono = true, color = "ink", max_rows = 60,
+    local bottom = linked_lines(ops, display_text, pad, y + hdr_h + 6, w - pad * 2, ctx, uid, {
+        mono = true, color = "ink",
         diff = is_diff, syntax = not is_diff,
     })
-    if truncated then
-        ops[#ops + 1] = {k = "text", x = pad, y = bottom, s = "…", c = "dim"}
-        bottom = bottom + ctx.mlh
+    if needs_toggle then
+        local tbar_y = bottom + 4
+        local tbar_h = ctx.lh + 8
+        ops[#ops + 1] = {k = "rect", x = 1, y = tbar_y, w = w - 2, h = 1, c = "divider"}
+        ops[#ops + 1] = {k = "rect", x = 1, y = tbar_y + 1, w = w - 2, h = tbar_h - 1, c = "code_hdr", r = 5}
+        local tlabel = code_open and "▴ Show fewer lines" or ("▾ Show all %d lines"):format(#lines)
+        ops[#ops + 1] = {k = "text", x = pad, y = tbar_y + 4, s = tlabel, c = "accent"}
+        ops[#ops + 1] = {
+            k = "hit", id = ("code_toggle_%d_%d"):format(uid, n),
+            x = 1, y = tbar_y, w = w - 2, h = tbar_h,
+            act = "toggle_code", code_key = code_key, uid = uid, hover = true,
+        }
+        bottom = tbar_y + tbar_h
     end
-    local h = bottom - y + pad - 2
+    local h = bottom - y + (needs_toggle and 1 or (pad - 2))
     box.h = h
     ops[#ops + 1] = {k = "copy", id = ("copy_%d_%d"):format(uid, n), x = w - 60, y = y + 2, w = 54, h = hdr_h - 4,
-        text = text, always = true}
+        text = full_text, always = true}
     return h
+end
+
+---------------------------------------------------------------------------
+-- inline image resolution, caching & layout
+---------------------------------------------------------------------------
+local MAX_IMG_CACHE = 256
+local MAX_DECODES_PER_FRAME = 2
+
+local function img_cache_put(cache_key, entry)
+    if shared.img_cache[cache_key] == nil then
+        shared.img_cache_order[#shared.img_cache_order + 1] = cache_key
+        while #shared.img_cache_order > MAX_IMG_CACHE do
+            local oldest = table.remove(shared.img_cache_order, 1)
+            if oldest then shared.img_cache[oldest] = nil end
+        end
+    end
+    shared.img_cache[cache_key] = entry
+    return entry
+end
+
+local function img_basename(img)
+    if type(img.path) == "string" and img.path ~= "" then
+        return img.path:match("([^/]+)$") or img.path
+    end
+    if type(img.alt) == "string" and img.alt ~= "" then return img.alt end
+    return "image"
+end
+
+local function resolve_img_path(path, cwd)
+    if type(path) ~= "string" or path == "" then return "" end
+    if path:sub(1, 1) == "/" then return path end
+    if cwd and cwd ~= "" then
+        return cwd:gsub("/+$", "") .. "/" .. path:gsub("^%./", "")
+    end
+    return path
+end
+
+local function resolve_image(img, st, ctx)
+    local host = host_name()
+    local remote = (host ~= "local")
+    local resolved = img.kind == "path" and resolve_img_path(img.path, st and st.cwd) or nil
+    local cache_key = host .. "\0" .. (img.kind == "path" and ("path:" .. resolved) or (img.key or ""))
+    local cached = shared.img_cache[cache_key]
+    if cached then return cached end
+
+    -- Fast probe via d.image_info (no decode cost if already resident in native cache)
+    if d.image_info then
+        local probe_key = img.kind == "path" and (not remote and resolved or nil) or img.key
+        if probe_key then
+            local ok, info = pcall(d.image_info, probe_key)
+            if ok and type(info) == "table" and info.ok and info.id and (info.w or 0) > 0 and (info.h or 0) > 0 then
+                return img_cache_put(cache_key, {
+                    status = "ok", id = info.id, w = info.w, h = info.h, resolved_path = resolved,
+                })
+            end
+        end
+    end
+
+    local budget = ctx.decode_budget
+    if budget then
+        if budget.used >= budget.limit then
+            budget.more = true
+            return {status = "pending"}
+        end
+        budget.used = budget.used + 1
+    end
+
+    if img.kind == "base64" then
+        if d.image_load_base64 and type(img.data) == "string" and #img.data > 0 then
+            local ok, res = pcall(d.image_load_base64, img.key or "b64", img.data)
+            if ok and type(res) == "table" and res.ok and res.id and (res.w or 0) > 0 and (res.h or 0) > 0 then
+                return img_cache_put(cache_key, {status = "ok", id = res.id, w = res.w, h = res.h})
+            end
+            return img_cache_put(cache_key, {
+                status = "error",
+                err = (ok and type(res) == "table" and res.err) or (not ok and tostring(res)) or "decode failed",
+            })
+        end
+        return img_cache_put(cache_key, {status = "error", err = "unsupported"})
+    elseif img.kind == "path" then
+        if not remote then
+            if d.image_load_file then
+                local ok, res = pcall(d.image_load_file, resolved)
+                if ok and type(res) == "table" and res.ok and res.id and (res.w or 0) > 0 and (res.h or 0) > 0 then
+                    return img_cache_put(cache_key, {
+                        status = "ok", id = res.id, w = res.w, h = res.h, resolved_path = resolved,
+                    })
+                end
+                return img_cache_put(cache_key, {
+                    status = "error",
+                    err = (ok and type(res) == "table" and res.err) or (not ok and tostring(res)) or "load failed",
+                    resolved_path = resolved,
+                })
+            end
+            return img_cache_put(cache_key, {status = "error", err = "unsupported", resolved_path = resolved})
+        else
+            local fetch_fn = state_fn("image_fetch")
+            if fetch_fn and d.image_load_bytes then
+                local ok, fetched, ferr = pcall(fetch_fn, img.path, st and st.cwd)
+                if ok and type(fetched) == "table" and type(fetched.bytes) == "string" and #fetched.bytes > 0 then
+                    local fpath = fetched.path or resolved
+                    local bkey = host .. ":" .. fpath .. ":" .. tostring(fetched.mtime_ms or 0)
+                    local lok, res = pcall(d.image_load_bytes, bkey, fetched.bytes)
+                    if lok and type(res) == "table" and res.ok and res.id and (res.w or 0) > 0 and (res.h or 0) > 0 then
+                        return img_cache_put(cache_key, {
+                            status = "ok", id = res.id, w = res.w, h = res.h, resolved_path = fpath,
+                        })
+                    end
+                    return img_cache_put(cache_key, {
+                        status = "error",
+                        err = (lok and type(res) == "table" and res.err) or "decode failed",
+                        resolved_path = fpath,
+                    })
+                end
+                return img_cache_put(cache_key, {
+                    status = "error",
+                    err = (not ok and tostring(fetched)) or ferr or "fetch failed",
+                    resolved_path = resolved,
+                })
+            end
+            return img_cache_put(cache_key, {status = "error", err = "fetch unavailable", resolved_path = resolved})
+        end
+    end
+    return img_cache_put(cache_key, {status = "error", err = "unknown image kind"})
+end
+
+local function layout_image(ops, img, x, y, max_w, ctx, uid, img_idx, st)
+    local prefs = ctx.prefs or chat_prefs()
+    local label = img_basename(img)
+    local can_draw = prefs.inline_images and (d.image ~= nil)
+    if can_draw and img.kind == "path" then
+        if prefs.image_paths == "off" then
+            can_draw = false
+        elseif prefs.image_paths == "local" and is_remote() then
+            can_draw = false
+        end
+    end
+
+    local function draw_pill_fallback(text)
+        local pill_s = truncate_chat(text, math.max(40, max_w - 16))
+        local pw = math.min(max_w, tw(pill_s) + 16)
+        local ph = ctx.lh + 6
+        ops[#ops + 1] = {k = "border", x = x, y = y, w = pw, h = ph, bg = "chip_bg", r = 6, bc = "divider"}
+        ops[#ops + 1] = {k = "text", x = x + 8, y = y + 3, s = pill_s, c = "muted"}
+        return ph + dpx(4, ctx)
+    end
+
+    if not can_draw then
+        return draw_pill_fallback("[image: " .. label .. "]")
+    end
+
+    local res = resolve_image(img, st, ctx)
+    if res.status == "pending" then
+        ctx.has_pending_img = true
+        local pw = math.min(max_w, 220)
+        local ph = math.min(prefs.image_max_height or 240, ctx.lh + 32)
+        ops[#ops + 1] = {k = "border", x = x, y = y, w = pw, h = ph, bg = "input_bg", r = 8, bc = "divider"}
+        ops[#ops + 1] = {k = "text", x = x + 12, y = y + math.floor((ph - ctx.lh) / 2), s = "Loading image…", c = "dim"}
+        return ph + dpx(4, ctx)
+    end
+
+    if res.status ~= "ok" then
+        return draw_pill_fallback("[image: " .. label .. "]")
+    end
+
+    local pad = 4
+    local avail_w = math.max(16, max_w - pad * 2)
+    local max_h = math.max(32, prefs.image_max_height or 240)
+    local iw, ih = math.max(1, res.w), math.max(1, res.h)
+    local scale = math.min(1.0, avail_w / iw, max_h / ih)
+    local draw_w = math.max(16, math.floor(iw * scale + 0.5))
+    local draw_h = math.max(16, math.floor(ih * scale + 0.5))
+    local box_w = math.min(max_w, draw_w + pad * 2)
+    local box_h = draw_h + pad * 2
+    local title = (type(img.alt) == "string" and img.alt ~= "" and img.alt) or label
+
+    ops[#ops + 1] = {k = "border", x = x, y = y, w = box_w, h = box_h, bg = "input_bg", r = 8, bc = "divider"}
+    ops[#ops + 1] = {k = "image", id = res.id, x = x + pad, y = y + pad, w = draw_w, h = draw_h, r = 6}
+    ops[#ops + 1] = {
+        k = "hit",
+        id = ("img_%d_%d"):format(uid, img_idx),
+        x = x, y = y, w = box_w, h = box_h,
+        act = "lightbox",
+        img_info = {
+            id = res.id,
+            w = res.w,
+            h = res.h,
+            title = title,
+            path = res.resolved_path or img.path,
+        },
+    }
+    local cap_text = truncate_chat(("%s · %d×%d"):format(title, res.w, res.h), math.max(24, max_w - 4))
+    ops[#ops + 1] = {k = "text", x = x + 2, y = y + box_h + 3, s = cap_text, c = "dim"}
+    return box_h + 3 + ctx.lh + dpx(4, ctx)
 end
 
 local function layout_table(ops, block, y, w, ctx, uid)
@@ -1432,18 +1827,23 @@ local function layout_table(ops, block, y, w, ctx, uid)
     return total_h
 end
 
-local function layout_markdown(ops, text, y, w, ctx, uid, fg)
+local function layout_markdown(ops, text, y, w, ctx, uid, fg, st, img_counter)
     local start = y
     local n = 0
+    local img_n = img_counter and img_counter.n or 0
     for _, b in ipairs(md_blocks(text)) do
         if b.kind == "gap" then
-            y = y + math.floor(ctx.lh * 0.5)
+            y = y + math.floor(ctx.lh * 0.5 * (ctx.dscale or 1.0))
         elseif b.kind == "hr" then
-            y = y + 6
+            y = y + dpx(6, ctx)
             ops[#ops + 1] = {k = "rect", x = 0, y = y, w = w, h = 1, c = "divider"}
-            y = y + 7
+            y = y + dpx(7, ctx)
+        elseif b.kind == "image" and b.img then
+            img_n = img_n + 1
+            y = y + dpx(4, ctx)
+            y = y + layout_image(ops, b.img, 0, y, w, ctx, uid, img_n, st)
         elseif b.kind == "quote" then
-            y = y + 3
+            y = y + dpx(3, ctx)
             local qy = y
             local bg = {k = "rect", x = 0, y = qy, w = w, h = 0, c = "quote_bg", r = 4}
             local bar = {k = "rect", x = 0, y = qy, w = 3, h = 0, c = "accent", r = 2}
@@ -1452,19 +1852,19 @@ local function layout_markdown(ops, text, y, w, ctx, uid, fg)
             local bottom = linked_lines(ops, b.source, 12, qy + 5, math.max(32, w - 20), ctx, uid, {color = "muted"})
             local qh = (bottom - qy) + 5
             bg.h, bar.h = qh, qh
-            y = qy + qh + 5
+            y = qy + qh + dpx(5, ctx)
         elseif b.kind == "heading" then
             local lvl = b.level or 1
-            y = y + (lvl == 1 and 8 or lvl == 2 and 6 or 4)
+            y = y + dpx(lvl == 1 and 8 or lvl == 2 and 6 or 4, ctx)
             local hcol = (lvl == 1 or lvl == 3) and "accent" or fg
             y = linked_lines(ops, b.source, 0, y, w, ctx, uid, {color = hcol, bold = true})
             if lvl <= 2 then
                 y = y + 2
                 ops[#ops + 1] = {k = "rect", x = 0, y = y, w = lvl == 1 and w or math.min(w, 180), h = 1,
                     c = lvl == 1 and "divider" or "accent_dim"}
-                y = y + 5
+                y = y + dpx(5, ctx)
             else
-                y = y + 3
+                y = y + dpx(3, ctx)
             end
         elseif b.kind == "bullet" then
             local indent = (b.depth or 0) * 14
@@ -1472,41 +1872,180 @@ local function layout_markdown(ops, text, y, w, ctx, uid, fg)
             ops[#ops + 1] = {k = "text", x = indent, y = y, s = b.mark, c = b.mark_color or "accent"}
             local tx = indent + mw
             y = linked_lines(ops, b.source, tx, y, math.max(32, w - tx), ctx, uid, {color = fg})
-            y = y + 2
+            y = y + dpx(2, ctx)
         elseif b.text then
             y = linked_lines(ops, b.source, 0, y, w, ctx, uid, {color = fg})
-            y = y + 3
+            y = y + dpx(3, ctx)
         elseif b.kind == "table" and b.headers then
-            y = y + 4
-            y = y + layout_table(ops, b, y, w, ctx, uid) + 6
+            y = y + dpx(4, ctx)
+            y = y + layout_table(ops, b, y, w, ctx, uid) + dpx(6, ctx)
         elseif b.kind == "code" or b.kind == "table" then
             n = n + 1
-            y = y + 4
-            y = y + layout_code(ops, b.lines, y, w, ctx, uid, n, b.lang) + 6
+            y = y + dpx(4, ctx)
+            y = y + layout_code(ops, b.lines, y, w, ctx, uid, n, b.lang, st) + dpx(6, ctx)
         end
     end
+    if img_counter then img_counter.n = img_n end
     return y - start
+end
+
+local function shift_ops(dst, src, dx, dy)
+    for _, op in ipairs(src) do
+        op.x = (op.x or 0) + dx
+        op.y = (op.y or 0) + dy
+        dst[#dst + 1] = op
+    end
 end
 
 local function layout_entry(e, w, ctx, st, prev)
     local ops = {}
     local h = 0
     local lh = ctx.lh
+    local prefs = ctx.prefs or chat_prefs()
+    local style = prefs.style
+    local show_ts = prefs.show_timestamps and type(e.timestamp) == "string" and e.timestamp ~= ""
+    local img_counter = {n = 0}
+    local has_imgs = type(e.images) == "table" and #e.images > 0
+
+    local function append_attached_images(dst, x, cy, max_w)
+        if not has_imgs then return cy end
+        for _, img in ipairs(e.images) do
+            img_counter.n = img_counter.n + 1
+            cy = cy + dpx(4, ctx)
+            cy = cy + layout_image(dst, img, x, cy, max_w, ctx, e.uid, img_counter.n, st)
+        end
+        return cy
+    end
+
     if e.role == "user" then
-        local maxw = math.max(120, math.floor(w * 0.82))
-        local rows = wrap(inline(e.text), maxw - 28)
-        local bw = 0
-        for _, row in ipairs(rows) do bw = math.max(bw, tw(row)) end
-        bw = math.min(maxw, bw + 28)
-        local bx = w - bw
-        local bubble = {k = "border", x = bx, y = 0, w = bw, bg = "active_bg", r = 10, bc = "accent_dim"}
-        ops[#ops + 1] = bubble
-        h = linked_lines(ops, e.text, bx + 14, 8, bw - 28, ctx, e.uid, {color = "ink"}) + 8
-        bubble.h = h
+        local vpad = dpx(8, ctx)
+        if style == "cards" then
+            local hdr_h = lh + dpx(10, ctx)
+            local card = {k = "border", x = 0, y = 0, w = w, bg = "panel_bg", r = 8, bc = "accent_dim"}
+            ops[#ops + 1] = card
+            ops[#ops + 1] = {k = "rect", x = 1, y = 1, w = w - 2, h = hdr_h - 1, c = "code_hdr", r = 7}
+            ops[#ops + 1] = {k = "rect", x = 1, y = hdr_h, w = w - 2, h = 1, c = "divider"}
+            local hy = math.floor((hdr_h - lh) / 2)
+            ops[#ops + 1] = {k = "text", x = 12, y = hy, s = "You", c = "accent", bold = true}
+            if show_ts then
+                ops[#ops + 1] = {k = "text", x = w - tw(e.timestamp) - 12, y = hy, s = e.timestamp, c = "dim"}
+            end
+            local cy = hdr_h + vpad
+            local inner_w = math.max(60, w - 24)
+            if e.text and e.text ~= "" then
+                local body_ops = {}
+                local bh = layout_markdown(body_ops, e.text, 0, inner_w, ctx, e.uid, "ink", st, img_counter)
+                shift_ops(ops, body_ops, 12, cy)
+                cy = cy + bh
+            end
+            cy = append_attached_images(ops, 12, cy, inner_w)
+            h = cy + vpad
+            card.h = h
+        elseif style == "flat" then
+            local bar = {k = "rect", x = 0, y = 0, w = 3, h = lh, c = "accent", r = 1}
+            ops[#ops + 1] = bar
+            ops[#ops + 1] = {k = "text", x = 12, y = 0, s = "You", c = "accent", bold = true}
+            if show_ts then
+                ops[#ops + 1] = {k = "text", x = 12 + tw("You", true) + 10, y = 0, s = e.timestamp, c = "dim"}
+            end
+            local cy = lh + dpx(3, ctx)
+            local inner_w = math.max(60, w - 12)
+            if e.text and e.text ~= "" then
+                local body_ops = {}
+                local bh = layout_markdown(body_ops, e.text, 0, inner_w, ctx, e.uid, "ink", st, img_counter)
+                shift_ops(ops, body_ops, 12, cy)
+                cy = cy + bh
+            end
+            cy = append_attached_images(ops, 12, cy, inner_w)
+            h = math.max(lh, cy)
+            bar.h = h
+        else -- "bubbles" (default)
+            local top_y = 0
+            if show_ts then
+                ops[#ops + 1] = {k = "text", x = w - tw(e.timestamp) - 4, y = 0, s = e.timestamp, c = "dim"}
+                top_y = lh + 2
+            end
+            local maxw = math.max(120, math.floor(w * 0.82))
+            local has_md_img = e.text and e.text:find("![", 1, true) ~= nil
+            local bw = 0
+            if e.text and e.text ~= "" then
+                local rows = wrap(inline(e.text), maxw - 28)
+                for _, row in ipairs(rows) do bw = math.max(bw, tw(row)) end
+            end
+            if has_imgs or has_md_img then
+                bw = math.max(bw, math.min(maxw - 28, 360))
+            end
+            bw = math.min(maxw, math.max(48, bw + 28))
+            local bx = w - bw
+            local bubble = {k = "border", x = bx, y = top_y, w = bw, bg = "active_bg", r = 10, bc = "accent_dim"}
+            ops[#ops + 1] = bubble
+            local cy = top_y + vpad
+            local inner_w = math.max(40, bw - 28)
+            if e.text and e.text ~= "" then
+                if has_md_img then
+                    local body_ops = {}
+                    local bh = layout_markdown(body_ops, e.text, 0, inner_w, ctx, e.uid, "ink", st, img_counter)
+                    shift_ops(ops, body_ops, bx + 14, cy)
+                    cy = cy + bh
+                else
+                    cy = linked_lines(ops, e.text, bx + 14, cy, inner_w, ctx, e.uid, {color = "ink"})
+                end
+            end
+            cy = append_attached_images(ops, bx + 14, cy, inner_w)
+            local bh = (cy - top_y) + vpad
+            bubble.h = bh
+            h = top_y + bh
+        end
     elseif e.role == "assistant" then
-        h = layout_markdown(ops, e.text, 0, w, ctx, e.uid, "ink")
+        local vpad = dpx(8, ctx)
+        if style == "cards" then
+            local hdr_h = lh + dpx(10, ctx)
+            local card = {k = "border", x = 0, y = 0, w = w, bg = "panel_bg", r = 8, bc = "divider"}
+            ops[#ops + 1] = card
+            ops[#ops + 1] = {k = "rect", x = 1, y = 1, w = w - 2, h = hdr_h - 1, c = "code_hdr", r = 7}
+            ops[#ops + 1] = {k = "rect", x = 1, y = hdr_h, w = w - 2, h = 1, c = "divider"}
+            local hy = math.floor((hdr_h - lh) / 2)
+            ops[#ops + 1] = {k = "circle", x = 14, y = math.floor(hdr_h / 2), r = 4, c = ctx.hcolor}
+            ops[#ops + 1] = {k = "text", x = 25, y = hy, s = ctx.label, c = "muted", bold = true}
+            if show_ts then
+                ops[#ops + 1] = {k = "text", x = w - tw(e.timestamp) - 12, y = hy, s = e.timestamp, c = "dim"}
+            end
+            local cy = hdr_h + vpad
+            local inner_w = math.max(60, w - 24)
+            if e.text and e.text ~= "" then
+                local body_ops = {}
+                local bh = layout_markdown(body_ops, e.text, 0, inner_w, ctx, e.uid, "ink", st, img_counter)
+                shift_ops(ops, body_ops, 12, cy)
+                cy = cy + bh
+            end
+            cy = append_attached_images(ops, 12, cy, inner_w)
+            h = cy + vpad
+            card.h = h
+        elseif style == "flat" then
+            local bar = {k = "rect", x = 0, y = 0, w = 2, h = lh, c = ctx.hcolor, r = 1}
+            ops[#ops + 1] = bar
+            local cy = 0
+            local inner_w = math.max(60, w - 12)
+            if e.text and e.text ~= "" then
+                local body_ops = {}
+                local bh = layout_markdown(body_ops, e.text, 0, inner_w, ctx, e.uid, "ink", st, img_counter)
+                shift_ops(ops, body_ops, 12, cy)
+                cy = cy + bh
+            end
+            cy = append_attached_images(ops, 12, cy, inner_w)
+            h = math.max(lh, cy)
+            bar.h = h
+        else -- "bubbles" (default)
+            local cy = 0
+            if e.text and e.text ~= "" then
+                cy = cy + layout_markdown(ops, e.text, cy, w, ctx, e.uid, "ink", st, img_counter)
+            end
+            cy = append_attached_images(ops, 0, cy, w)
+            h = cy
+        end
     elseif e.role == "thinking" then
-        local open = st.expanded[e.uid]
+        local default_open = (prefs.thinking_mode == "expanded")
+        local open = is_expanded(st, e.uid, default_open)
         local has = e.text ~= ""
         local label = "Thinking"
         if e.duration_ms and e.duration_ms > 0 then label = label .. ("  %.1fs"):format(e.duration_ms / 1000) end
@@ -1515,22 +2054,28 @@ local function layout_entry(e, w, ctx, st, prev)
             label = (open and "▾ " or "▸ ") .. label .. " · " .. (breaks + 1) .. (breaks == 0 and " line" or " lines")
         end
         ops[#ops + 1] = {k = "text", x = 0, y = 0, s = label, c = "dim"}
-        if has then ops[#ops + 1] = {k = "hit", id = "think_" .. e.uid, x = 0, y = 0, w = math.min(w, tw(label) + 12), h = lh, act = "expand", uid = e.uid} end
+        if has then
+            ops[#ops + 1] = {
+                k = "hit", id = "think_" .. e.uid, x = 0, y = 0,
+                w = math.min(w, tw(label) + 12), h = lh,
+                act = "expand", uid = e.uid, default_open = default_open,
+            }
+        end
         h = lh
         if open and has then
             local th_ops = {}
-            local th_h = layout_markdown(th_ops, e.text, 0, math.max(40, w - 14), ctx, e.uid, "muted")
+            local th_h = layout_markdown(th_ops, e.text, 0, math.max(40, w - 14), ctx, e.uid, "muted", st, img_counter)
             ops[#ops + 1] = {k = "rect", x = 2, y = lh + 4, w = 2, h = math.max(lh, th_h), c = "divider"}
-            for _, op in ipairs(th_ops) do
-                op.x = (op.x or 0) + 12
-                op.y = (op.y or 0) + lh + 4
-                ops[#ops + 1] = op
-            end
+            shift_ops(ops, th_ops, 12, lh + 4)
             h = lh + 8 + math.max(lh, th_h)
         end
     elseif e.role == "tool" then
-        local open = st.expanded[e.uid]
-        local hh = lh + 12
+        local tool_mode = prefs.tool_mode
+        local default_open = (tool_mode == "expanded")
+        local open = is_expanded(st, e.uid, default_open)
+        local compact = (tool_mode == "compact")
+        local hh = compact and (lh + dpx(4, ctx)) or (lh + dpx(12, ctx))
+        local ty = math.floor((hh - lh) / 2)
         local glyph, gcol = "⋯", "attention"
         if e.done then
             if e.is_error then glyph, gcol = "✗", "exited" else glyph, gcol = "✓", "running" end
@@ -1545,8 +2090,9 @@ local function layout_entry(e, w, ctx, st, prev)
                 local box = {k = "rect", x = 10, y = hh + bh, w = w - 20, c = "input_bg", r = 5}
                 body[#body + 1] = box
                 local bottom = linked_lines(body, text, 18, box.y + 6, w - 36, ctx, e.uid, {
-                    mono=true, diff = diff or text:match("^@@") or text:find("\n@@", 1, true),
-                    color=title == "Output" and e.is_error and "exited" or "ink"})
+                    mono = true, diff = diff or text:match("^@@") or text:find("\n@@", 1, true),
+                    color = title == "Output" and e.is_error and "exited" or "ink",
+                })
                 box.h = bottom - box.y + 6
                 bh = bh + box.h + 4
             end
@@ -1554,36 +2100,63 @@ local function layout_entry(e, w, ctx, st, prev)
             local patch = (e.name or ""):match("apply_patch$") ~= nil
             section("Input", e.input, patch)
             section("Output", e.output or (e.done and "" or "(running…)"), patch or e.diff ~= nil)
+            if has_imgs then
+                local iy = hh + bh + 4
+                iy = append_attached_images(body, 12, iy, math.max(60, w - 24))
+                bh = iy - hh
+            end
             bh = bh + 6
         end
         h = hh + bh
-        ops[#ops + 1] = {k = "border", x = 0, y = 0, w = w, h = h, bg = "panel_bg", r = 7, bc = open and "border_hi" or "divider"}
-        ops[#ops + 1] = {k = "hit", id = "tool_" .. e.uid, x = 0, y = 0, w = w, h = hh, act = "expand", uid = e.uid, hover = true}
-        ops[#ops + 1] = {k = "text", x = 10, y = 6, s = glyph, c = gcol}
         local name = e.name or "tool"
-        local nx = 10 + tw(glyph) + 8
-        ops[#ops + 1] = {k = "text", x = nx, y = 6, s = name, c = "accent", bold = true}
-        local sx = nx + tw(name) + 10
-        local chev = open and "▾" or "▸"
-        local count = 0
-        for _, v in ipairs({e.input or "", e.output or ""}) do
-            if v ~= "" then local _, n = v:gsub("\n", ""); count = count + n + 1 end
+        if compact and not open then
+            local summary = e.target or e.summary or ""
+            local gx = 8
+            local nx = gx + tw(glyph) + 6
+            local sx = nx + tw(name, true) + 8
+            local pill_w = sx + 8
+            local trunc_sum
+            if summary ~= "" and w - sx - 16 > 20 then
+                trunc_sum = truncate_chat(summary, w - sx - 16)
+                pill_w = math.min(w, sx + tw(trunc_sum) + 12)
+            end
+            ops[#ops + 1] = {k = "border", x = 0, y = 0, w = pill_w, h = hh, bg = "chip_bg", r = math.floor(hh / 2), bc = "divider"}
+            ops[#ops + 1] = {k = "hit", id = "tool_" .. e.uid, x = 0, y = 0, w = pill_w, h = hh, act = "expand", uid = e.uid, default_open = default_open, hover = true}
+            ops[#ops + 1] = {k = "text", x = gx, y = ty, s = glyph, c = gcol}
+            ops[#ops + 1] = {k = "text", x = nx, y = ty, s = name, c = "accent", bold = true}
+            if trunc_sum then
+                ops[#ops + 1] = {k = "text", x = sx, y = ty, s = trunc_sum, c = "muted"}
+                local ref = e.target and file_ref(e.target, true)
+                if ref then ops[#ops + 1] = {k = "link", id = "target_" .. e.uid, ref = ref, x = sx, y = ty, w = tw(trunc_sum), h = lh} end
+            end
+        else
+            ops[#ops + 1] = {k = "border", x = 0, y = 0, w = w, h = h, bg = "panel_bg", r = 7, bc = open and "border_hi" or "divider"}
+            ops[#ops + 1] = {k = "hit", id = "tool_" .. e.uid, x = 0, y = 0, w = w, h = hh, act = "expand", uid = e.uid, default_open = default_open, hover = true}
+            ops[#ops + 1] = {k = "text", x = 10, y = ty, s = glyph, c = gcol}
+            local nx = 10 + tw(glyph) + 8
+            ops[#ops + 1] = {k = "text", x = nx, y = ty, s = name, c = "accent", bold = true}
+            local sx = nx + tw(name, true) + 10
+            local chev = open and "▾" or "▸"
+            local count = 0
+            for _, v in ipairs({e.input or "", e.output or ""}) do
+                if v ~= "" then local _, n = v:gsub("\n", ""); count = count + n + 1 end
+            end
+            local count_label = count .. (count == 1 and " line" or " lines")
+            local end_x = w - tw(chev) - 18
+            if end_x - sx > tw(count_label) + 30 then
+                end_x = end_x - tw(count_label) - 6
+                ops[#ops + 1] = {k = "text", x = end_x, y = ty, s = count_label, c = "dim"}
+            end
+            local summary, room = e.target or e.summary, end_x - sx - 6
+            if summary and summary ~= "" and room > 12 then
+                local label = truncate_chat(summary, room)
+                ops[#ops + 1] = {k = "text", x = sx, y = ty, s = label, c = "muted"}
+                local ref = e.target and file_ref(e.target, true)
+                if ref then ops[#ops + 1] = {k = "link", id = "target_" .. e.uid, ref = ref, x = sx, y = ty, w = tw(label), h = lh} end
+            end
+            ops[#ops + 1] = {k = "text", x = w - tw(chev) - 10, y = ty, s = chev, c = "dim"}
+            for _, op in ipairs(body) do ops[#ops + 1] = op end
         end
-        local count_label = count .. (count == 1 and " line" or " lines")
-        local end_x = w - tw(chev) - 18
-        if end_x - sx > tw(count_label) + 30 then
-            end_x = end_x - tw(count_label) - 6
-            ops[#ops + 1] = {k = "text", x = end_x, y = 6, s = count_label, c = "dim"}
-        end
-        local summary, room = e.target or e.summary, end_x - sx - 6
-        if summary and summary ~= "" and room > 12 then
-            local label = T.truncate(summary, room)
-            ops[#ops + 1] = {k = "text", x = sx, y = 6, s = label, c = "muted"}
-            local ref = e.target and file_ref(e.target, true)
-            if ref then ops[#ops + 1] = {k = "link", id = "target_" .. e.uid, ref = ref, x = sx, y = 6, w = tw(label), h = lh} end
-        end
-        ops[#ops + 1] = {k = "text", x = w - tw(chev) - 10, y = 6, s = chev, c = "dim"}
-        for _, op in ipairs(body) do ops[#ops + 1] = op end
     elseif e.role == "system" then
         local rows = wrap(e.text, w - 16)
         local more = #rows - 4
@@ -1604,33 +2177,49 @@ local function layout_entry(e, w, ctx, st, prev)
     return {h = h, ops = ops}
 end
 
-local function gap_before(e, prev)
+local function gap_before(e, prev, ctx)
     if not prev then return 0 end
-    if prev.role == "header" then return 6 end
-    if e.role == "tool" and prev.role == "tool" then return 4 end
-    if e.role == "user" or prev.role == "user" then return 16 end
-    if e.role == "assistant" and prev.role == "assistant" then return 8 end
-    return 10
+    local base
+    if prev.role == "header" then base = 6
+    elseif e.role == "tool" and prev.role == "tool" then base = 4
+    elseif e.role == "user" or prev.role == "user" then base = 16
+    elseif e.role == "assistant" and prev.role == "assistant" then base = 8
+    else base = 10 end
+    return dpx(base, ctx)
 end
 
-local function visible(e, entries, i)
-    -- Empty reasoning stubs are noise, except as the live "thinking" tail.
-    if e.role == "thinking" and e.text == "" then return i == #entries end
+local function visible(e, entries, i, prefs)
+    if e.role == "thinking" then
+        if prefs and prefs.thinking_mode == "hidden" then return false end
+        -- Empty reasoning stubs are noise, except as the live "thinking" tail.
+        if e.text == "" then return i == #entries end
+    end
     return true
 end
 
 ---------------------------------------------------------------------------
 -- draw helpers
 ---------------------------------------------------------------------------
+local function req_raf()
+    local f = (ui and ui.request_animation_frame) or (d and d.request_animation_frame)
+    if f then f() end
+end
+
 local function run_ops(st, ops, ox, oy, clip)
     for _, op in ipairs(ops) do
         local k = op.k
         local y = oy + op.y
         if k == "text" then
-            if y + 40 >= clip.y and y <= clip.y + clip.h then d.text(ox + op.x, y, op.s, color(op.c), op.bold) end
+            if y + 40 >= clip.y and y <= clip.y + clip.h then
+                draw_chat_text(ox + op.x, y, op.s, color(op.c), op.bold, op.italic)
+            end
         elseif k == "mono" then
             if y + 40 >= clip.y and y <= clip.y + clip.h then
-                if d.mono_text then d.mono_text(ox + op.x, y, op.s, color(op.c)) else d.text(ox + op.x, y, op.s, color(op.c)) end
+                if d.mono_text then d.mono_text(ox + op.x, y, op.s, color(op.c)) else draw_chat_text(ox + op.x, y, op.s, color(op.c)) end
+            end
+        elseif k == "image" then
+            if y + op.h > clip.y and y < clip.y + clip.h and d.image then
+                d.image(op.id, ox + op.x, y, op.w, op.h, op.r or 6, op.tint)
             end
         elseif k == "tint" then
             if y + op.h > clip.y and y < clip.y + clip.h then
@@ -1681,11 +2270,29 @@ local function run_ops(st, ops, ox, oy, clip)
                     if ui.set_cursor then ui.set_cursor("pointer") end
                     if op.hover then d.rect(ox + op.x + 1, y + 1, op.w - 2, op.h - 2, with_alpha(T.theme.hover_bg, 0x99), 6) end
                 end
-                if hit.clicked and op.act == "expand" then
-                    st.expanded[op.uid] = not st.expanded[op.uid]
-                    -- Keep the header in place when opening a large result at the live edge.
-                    st.follow, st.to_bottom, st.check_follow = false, false, true
-                    d.request_animation_frame()
+                if hit.clicked then
+                    if op.act == "expand" then
+                        st.expanded[op.uid] = not is_expanded(st, op.uid, op.default_open)
+                        -- Keep the header in place when opening a large result at the live edge.
+                        st.follow, st.to_bottom, st.check_follow = false, false, true
+                        req_raf()
+                    elseif op.act == "toggle_code" and op.code_key then
+                        st.code_expanded = st.code_expanded or {}
+                        st.code_expanded[op.code_key] = not st.code_expanded[op.code_key]
+                        st.entry_code_rev = st.entry_code_rev or {}
+                        st.entry_code_rev[op.uid] = (st.entry_code_rev[op.uid] or 0) + 1
+                        st.follow, st.to_bottom, st.check_follow = false, false, true
+                        req_raf()
+                    elseif op.act == "lightbox" and op.img_info then
+                        shared.lightbox = {
+                            id = op.img_info.id,
+                            w = op.img_info.w,
+                            h = op.img_info.h,
+                            title = op.img_info.title,
+                            path = op.img_info.path,
+                        }
+                        req_raf()
+                    end
                 end
             end
         elseif k == "copy" then
@@ -1698,7 +2305,7 @@ local function run_ops(st, ops, ox, oy, clip)
                         d.rect(ox + op.x, y, op.w, op.h, T.theme.hover_bg, 4)
                     end
                     local lbl = copied and "Copied" or "Copy"
-                    d.text(ox + op.x + math.floor((op.w - tw(lbl)) / 2), y + 2, lbl,
+                    draw_chat_text(ox + op.x + math.floor((op.w - tw(lbl)) / 2), y + 2, lbl,
                         copied and T.theme.running or (hit.hovered and T.theme.ink or T.theme.dim))
                 end
                 if hit.clicked then
@@ -1712,11 +2319,11 @@ end
 
 local function pill(id, x, y, label, fg, bg, border)
     local w = tw(label) + 18
-    local _, lh = d.measure_text("M")
+    local _, lh = measure_chat("M")
     local h = lh + 6
     local hit = ui.hit(id, x, y, w, h)
     d.border(x, y, w, h, hit.hovered and T.theme.hover_bg or bg, math.floor(h / 2), 1, border or bg)
-    d.text(x + 9, y + 3, label, fg)
+    draw_chat_text(x + 9, y + 3, label, fg)
     if hit.hovered and ui.set_cursor then ui.set_cursor("pointer") end
     return hit, w, h
 end
@@ -1990,14 +2597,14 @@ local function draw_composer(st, sid, r, focused, ctx, rows)
     st.comp_top = math.max(1, math.min(st.comp_top, math.max(1, #rows - max_rows + 1)))
     d.push_clip(r.x + 2, r.y + 2, r.w - 76, r.h - 4)
     if c.text == "" then
-        d.text(tx, ty, ("Message %s…   Enter send · Shift+Enter newline · %s terminal"):format(ctx.label, toggle_shortcut()), th.dim)
+        draw_chat_text(tx, ty, ("Message %s…   Enter send · Shift+Enter newline · %s terminal"):format(ctx.label, toggle_shortcut()), th.dim)
     end
     for i = st.comp_top, math.min(#rows, st.comp_top + max_rows - 1) do
         local row = rows[i]
         local y = ty + (i - st.comp_top) * lh
-        if row.s ~= "" then d.text(tx, y, (row.s:gsub("%s+$", "")), th.ink) end
+        if row.s ~= "" then draw_chat_text(tx, y, (row.s:gsub("%s+$", "")), th.ink) end
         if focused and i == crow then
-            local cx = tx + d.measure_text(c.text:sub(row.a + 1, c.cursor))
+            local cx = tx + measure_chat(c.text:sub(row.a + 1, c.cursor))
             d.rect(cx, y, 2, lh, th.accent, 1)
         end
     end
@@ -2026,6 +2633,8 @@ function M.init(st)
     st.scroll = 0
     st.follow = true
     st.expanded = {}
+    st.code_expanded = {}
+    st.entry_code_rev = {}
     st.comp = {text = "", cursor = 0}
     st.cache = {}
 end
@@ -2042,14 +2651,14 @@ local function draw_header(st, sid, r, ctx, rs, status_key)
     d.rect(r.x, r.y + r.h - 1, r.w, 1, th.divider)
     local y = r.y + math.floor((r.h - lh) / 2)
     -- harness badge
-    local bw = tw(ctx.label) + 26
+    local bw = tw(ctx.label, true) + 26
     d.border(r.x + 10, y - 3, bw, lh + 6, with_alpha(ctx.hcolor, 0x22), math.floor((lh + 6) / 2), 1, with_alpha(ctx.hcolor, 0x88))
     d.circle(r.x + 21, y + math.floor(lh / 2), 4, ctx.hcolor)
-    d.text(r.x + 30, y, ctx.label, th.ink, true)
+    draw_chat_text(r.x + 30, y, ctx.label, th.ink, true)
     local x = r.x + 10 + bw + 10
     -- right side: Raw PTY button, status pill
     local raw_label = "Raw PTY (" .. toggle_shortcut() .. ")"
-    local rw = tw(raw_label) + 20
+    local rw = math.max(tw(raw_label), d.measure_text(raw_label)) + 20
     local rb = T.button("hv_raw", {x = r.x + r.w - rw - 8, y = y - 4, w = rw, h = lh + 8}, raw_label, {
         bg = th.hover_bg, fg = th.muted, radius = 6,
     })
@@ -2064,7 +2673,7 @@ local function draw_header(st, sid, r, ctx, rs, status_key)
     local sx = r.x + r.w - rw - 16 - sw
     d.border(sx, y - 3, sw, lh + 6, with_alpha(scol, 0x1c), math.floor((lh + 6) / 2), 1, with_alpha(scol, 0x66))
     d.circle(sx + 12, y + math.floor(lh / 2), 4, scol)
-    d.text(sx + 21, y, slabel, scol)
+    draw_chat_text(sx + 21, y, slabel, scol)
     -- model · session
     local meta = rs and rs.reader and rs.reader.meta or {}
     local bits = {}
@@ -2074,7 +2683,7 @@ local function draw_header(st, sid, r, ctx, rs, status_key)
     if rs and rs.how == "cwd" then bits[#bits + 1] = "latest in " .. T.short_path(rs.cwd) end
     local info = table.concat(bits, "  ·  ")
     local room = sx - x - 10
-    if info ~= "" and room > 40 then d.text(x, y, T.truncate(info, room), th.dim) end
+    if info ~= "" and room > 40 then draw_chat_text(x, y, truncate_chat(info, room), th.dim) end
 end
 
 -- Why there is nothing to show yet. Returns title, subtitle.
@@ -2135,12 +2744,12 @@ local function draw_notice(st, sid, area, ctx, msg, sub, harness)
     d.shadow(cx, cy, card_w, card_h, 10, 12, th.shadow)
     d.border(cx, cy, card_w, card_h, th.panel_bg, 10, 1, th.panel_border)
     local y = cy + 16
-    local m = T.truncate(msg, card_w - 24)
-    d.text(cx + math.max(12, math.floor((card_w - tw(m)) / 2)), y, m, th.ink, true)
+    local m = truncate_chat(msg, card_w - 24)
+    draw_chat_text(cx + math.max(12, math.floor((card_w - tw(m, true)) / 2)), y, m, th.ink, true)
     y = y + lh + 6
     if sub then
-        local sb = T.truncate(sub, card_w - 24)
-        d.text(cx + math.max(12, math.floor((card_w - tw(sb)) / 2)), y, sb, th.dim)
+        local sb = truncate_chat(sub, card_w - 24)
+        draw_chat_text(cx + math.max(12, math.floor((card_w - tw(sb)) / 2)), y, sb, th.dim)
         y = y + lh
     end
     y = y + 18
@@ -2171,17 +2780,101 @@ local function draw_notice(st, sid, area, ctx, msg, sub, harness)
     end
 end
 
+local function draw_lightbox(st, r, ctx)
+    local lb = shared.lightbox
+    if not lb then
+        st.lightbox_card_r, st.lightbox_close_r, st.lightbox_copy_r = nil, nil, nil
+        return
+    end
+    local th = T.theme
+    local lh = ctx.lh
+    d.rect(r.x, r.y, r.w, r.h, th.overlay or 0x060a0ecc)
+    local bg_hit = ui.hit("hv_lb_backdrop", r.x, r.y, r.w, r.h)
+
+    local margin = math.min(24, math.floor(math.min(r.w, r.h) * 0.06))
+    local hdr_h = lh + 16
+    local pad = 12
+    local max_cw = math.max(160, r.w - margin * 2)
+    local max_ch = math.max(120, r.h - margin * 2)
+    local avail_iw = math.max(40, max_cw - pad * 2)
+    local avail_ih = math.max(40, max_ch - hdr_h - pad * 2)
+    local iw, ih = math.max(1, lb.w or 1), math.max(1, lb.h or 1)
+    local scale = math.min(avail_iw / iw, avail_ih / ih, 4.0)
+    local draw_w = math.max(16, math.floor(iw * scale + 0.5))
+    local draw_h = math.max(16, math.floor(ih * scale + 0.5))
+    local card_w = math.min(max_cw, math.max(math.min(max_cw, 320), draw_w + pad * 2))
+    local card_h = math.min(max_ch, hdr_h + draw_h + pad * 2)
+    local cx = r.x + math.floor((r.w - card_w) / 2)
+    local cy = r.y + math.floor((r.h - card_h) / 2)
+
+    st.lightbox_card_r = {x = cx, y = cy, w = card_w, h = card_h}
+    ui.hit("hv_lb_card", cx, cy, card_w, card_h)
+
+    d.shadow(cx, cy, card_w, card_h, 10, 16, th.shadow)
+    d.border(cx, cy, card_w, card_h, th.panel_bg, 10, 1, th.border_hi)
+    d.rect(cx + 1, cy + 1, card_w - 2, hdr_h - 1, th.header_bg or th.panel_bg, 9)
+    d.rect(cx + 1, cy + hdr_h, card_w - 2, 1, th.divider)
+
+    local hy = cy + math.floor((hdr_h - lh) / 2)
+    local close_w = math.max(lh + 12, d.measure_text("✕") + 16)
+    local close_r = {x = cx + card_w - close_w - 8, y = cy + 4, w = close_w, h = hdr_h - 8}
+    st.lightbox_close_r = close_r
+    local close_hit = T.button("hv_lb_close", close_r, "✕", {
+        bg = th.hover_bg, fg = th.ink, radius = 6,
+    })
+
+    local right_x = close_r.x - 8
+    st.lightbox_copy_r = nil
+    local copy_hit
+    if type(lb.path) == "string" and lb.path ~= "" then
+        local clbl = lb.copied and "Copied" or "Copy Path"
+        local cw = math.max(tw(clbl), d.measure_text(clbl)) + 18
+        local copy_r = {x = right_x - cw, y = cy + 4, w = cw, h = hdr_h - 8}
+        st.lightbox_copy_r = copy_r
+        copy_hit = T.button("hv_lb_copy", copy_r, clbl, {
+            bg = th.hover_bg, fg = lb.copied and th.running or th.ink, radius = 6,
+        })
+        right_x = copy_r.x - 10
+    end
+
+    local title = ("%s  ·  %d×%d"):format(lb.title or "Image", lb.w or 0, lb.h or 0)
+    local room = right_x - (cx + 12)
+    if room > 24 then
+        draw_chat_text(cx + 12, hy, truncate_chat(title, room), th.ink, true)
+    end
+
+    local ix = cx + math.floor((card_w - draw_w) / 2)
+    local iy = cy + hdr_h + math.floor((card_h - hdr_h - draw_h) / 2)
+    if d.image and lb.id then
+        d.image(lb.id, ix, iy, draw_w, draw_h, 6)
+    end
+
+    if copy_hit and copy_hit.clicked then
+        clipboard_set(lb.path)
+        lb.copied = true
+        notify("Copied image path: " .. lb.path)
+    elseif close_hit.clicked or bg_hit.clicked then
+        shared.lightbox = nil
+        req_raf()
+    end
+end
+
 -- Pane draw: mounted by M.draw_leaf via ui.mount.
 function M.draw(st, dd, r, sid, node, summary, info)
     if not st._hv then M.init(st) end
     local th = T.theme
     local lh, cw, mlh = check_font()
+    local prefs = chat_prefs()
+    local pkey = prefs_cache_key(prefs)
+    local cur_host = host_name()
     local v = view(sid)
     if st.session_view ~= v then
         M.init(st)
         v.comp = v.comp or {text = "", cursor = 0}
         v.expanded = v.expanded or {}
-        st.comp, st.expanded, st.session_view = v.comp, v.expanded, v
+        v.code_expanded = v.code_expanded or {}
+        st.comp, st.expanded, st.code_expanded, st.session_view = v.comp, v.expanded, v.code_expanded, v
+        st.entry_code_rev = {}
         st.hist_idx, st.pending, st.last_reader, st.unseen, st.to_bottom = nil, nil, nil, false, false
     end
     st.sid, st.rect = sid, r
@@ -2193,8 +2886,14 @@ function M.draw(st, dd, r, sid, node, summary, info)
     local reader = rs and rs.reader
     st.cwd = reader and reader.meta.cwd or rs and rs.cwd
     local harness = rs and rs.harness or M.harness_of(node, summary, status_of(sid), sid)
-    local ctx = {lh = lh, cw = cw, mlh = mlh, label = harness and (HT.LABELS[harness] or harness) or "Agent",
-        hcolor = harness_color(harness), harness = harness}
+    local decode_budget = {used = 0, limit = MAX_DECODES_PER_FRAME, more = false}
+    local ctx = {
+        lh = lh, cw = cw, mlh = mlh,
+        label = harness and (HT.LABELS[harness] or harness) or "Agent",
+        hcolor = harness_color(harness), harness = harness,
+        prefs = prefs, dscale = prefs.dscale,
+        decode_budget = decode_budget,
+    }
     info = info or api_info()
     local focused = info.focus == "terminal" and info.session == sid
     st.focused = focused
@@ -2210,22 +2909,30 @@ function M.draw(st, dd, r, sid, node, summary, info)
 
     local hh = lh + 18
     local pad = 14
-    local rows = composer_rows(st.comp.text, r.w - pad * 2 - 94)
+    local avail_comp_w = math.max(120, r.w - pad * 2)
+    local col_comp_w = prefs.max_width and math.min(avail_comp_w, prefs.max_width) or avail_comp_w
+    local comp_x = r.x + pad + math.floor((avail_comp_w - col_comp_w) / 2)
+    local rows = composer_rows(st.comp.text, math.max(40, col_comp_w - 94))
     local comp_h = math.min(6, math.max(1, #rows)) * lh + 18
     local header_r = {x = r.x, y = r.y, w = r.w, h = hh}
-    local comp_r = {x = r.x + pad, y = r.y + r.h - comp_h - pad, w = r.w - pad * 2, h = comp_h}
+    local comp_r = {x = comp_x, y = r.y + r.h - comp_h - pad, w = col_comp_w, h = comp_h}
     local banner_h = skey == "blocked" and (lh + 16) or 0
     local stream_r = {x = r.x, y = r.y + hh, w = r.w, h = math.max(10, comp_r.y - (r.y + hh) - 8 - banner_h)}
     st.stream_r = stream_r
 
     draw_header(st, sid, header_r, ctx, rs, skey)
 
-    -- stream layout
-    local content_w = math.max(80, stream_r.w - pad * 2 - 8)
+    -- stream layout (constrained & centered by chat_max_width)
+    local avail_w = math.max(80, stream_r.w - pad * 2 - 8)
+    local content_w = prefs.max_width and math.min(avail_w, prefs.max_width) or avail_w
+    local ox = stream_r.x + pad + math.floor((avail_w - content_w) / 2)
+    st.content_w, st.content_x = content_w, ox
+
     local entries = reader and reader.entries or {}
     local cache = st.cache
-    if cache.w ~= content_w or cache.font ~= font_key or cache.reader ~= reader then
-        st.cache = {w = content_w, font = font_key, reader = reader, items = {}}
+    if cache.w ~= content_w or cache.font ~= font_key or cache.reader ~= reader
+        or cache.prefs ~= pkey or cache.host ~= cur_host then
+        st.cache = {w = content_w, font = font_key, reader = reader, prefs = pkey, host = cur_host, items = {}}
         cache = st.cache
     end
     local items = cache.items
@@ -2236,37 +2943,52 @@ function M.draw(st, dd, r, sid, node, summary, info)
         end
         cache.dropped = reader.dropped
     end
-    local y = 12
+    local y = dpx(12, ctx)
     local laid = {}
     if reader and (reader.dropped > 0 or reader.truncated_head) then
         laid[#laid + 1] = {y = y, l = {h = lh, ops = {{k = "text", x = math.floor((content_w - tw("Earlier history not shown")) / 2), y = 0,
             s = "Earlier history not shown", c = "dim"}}}}
-        y = y + lh + 12
+        y = y + lh + dpx(12, ctx)
     end
     local prev
     local users = 0
-    local turn_header = {h = lh, ops = {
-        {k = "circle", x = 5, y = math.floor(lh / 2), r = 4, c = ctx.hcolor},
-        {k = "text", x = 16, y = 0, s = ctx.label, c = "muted", bold = true},
-    }}
+    local function make_turn_header(ts)
+        local hops = {
+            {k = "circle", x = 5, y = math.floor(lh / 2), r = 4, c = ctx.hcolor},
+            {k = "text", x = 16, y = 0, s = ctx.label, c = "muted", bold = true},
+        }
+        if prefs.show_timestamps and type(ts) == "string" and ts ~= "" then
+            hops[#hops + 1] = {k = "text", x = 16 + tw(ctx.label, true) + 10, y = 0, s = ts, c = "dim"}
+        end
+        return {h = lh, ops = hops}
+    end
     for i, e in ipairs(entries) do
         if e.role == "user" then users = users + 1 end
-        if visible(e, entries, i) then
+        if visible(e, entries, i, prefs) then
             -- agent turn header before the first reply item after a prompt
-            if e.role ~= "user" and e.role ~= "meta" and e.role ~= "system" and (not prev or prev.role == "user") then
-                y = y + (prev and 16 or 0)
-                laid[#laid + 1] = {y = y, l = turn_header}
+            -- (in "cards" style, assistant cards already include their own role header bar)
+            local skip_hdr = (prefs.style == "cards" and e.role == "assistant")
+            if not skip_hdr and e.role ~= "user" and e.role ~= "meta" and e.role ~= "system"
+                and (not prev or prev.role == "user") then
+                y = y + (prev and dpx(16, ctx) or 0)
+                laid[#laid + 1] = {y = y, l = make_turn_header(e.timestamp)}
                 y = y + lh
                 prev = {role = "header"}
             end
-            local ex = st.expanded[e.uid] and true or false
+            local default_open = (e.role == "thinking" and prefs.thinking_mode == "expanded")
+                or (e.role == "tool" and prefs.tool_mode == "expanded")
+            local ex = is_expanded(st, e.uid, default_open)
+            local crev = (st.entry_code_rev and st.entry_code_rev[e.uid]) or 0
             local c = items[e.uid]
-            if not c or c.v ~= e.v or c.ex ~= ex or c.prev_role ~= (prev and prev.role) then
+            if not c or c.v ~= e.v or c.ex ~= ex or c.prev_role ~= (prev and prev.role)
+                or c.code_rev ~= crev or c.has_pending_img then
+                ctx.has_pending_img = false
                 c = layout_entry(e, content_w, ctx, st, prev)
-                c.v, c.ex, c.prev_role = e.v, ex, prev and prev.role
+                c.v, c.ex, c.prev_role, c.code_rev = e.v, ex, prev and prev.role, crev
+                c.has_pending_img = ctx.has_pending_img
                 items[e.uid] = c
             end
-            y = y + gap_before(e, prev)
+            y = y + gap_before(e, prev, ctx)
             laid[#laid + 1] = {y = y, l = c, uid = e.uid}
             y = y + c.h
             prev = e
@@ -2277,18 +2999,18 @@ function M.draw(st, dd, r, sid, node, summary, info)
     if st.pending and users > st.pending.users then st.pending = nil end
     if st.pending then
         local pl = layout_entry({role = "user", text = st.pending.text, uid = -1}, content_w, ctx, st, prev)
-        y = y + 16
+        y = y + dpx(16, ctx)
         laid[#laid + 1] = {y = y, l = pl, faded = true}
         y = y + pl.h
     end
     -- live working indicator
     if skey == "working" and (not prev or prev.role ~= "thinking" or prev.text ~= "") then
-        y = y + 10
+        y = y + dpx(10, ctx)
         local dots = ("●"):rep(1 + (math.floor(os.clock() * 3) % 3))
         laid[#laid + 1] = {y = y, l = {h = lh, ops = {{k = "text", x = 0, y = 0, s = ctx.label .. " is working " .. dots, c = "dim"}}}}
         y = y + lh
     end
-    local content_h = y + 16
+    local content_h = y + dpx(16, ctx)
 
     -- empty state: explain why, offer the agent picker and the way back
     st.notice = nil
@@ -2311,7 +3033,7 @@ function M.draw(st, dd, r, sid, node, summary, info)
     if st.follow then
         if st.to_bottom and max_scroll - st.scroll > 2 then
             st.scroll = st.scroll + math.ceil((max_scroll - st.scroll) * 0.45)
-            d.request_animation_frame()
+            req_raf()
         else
             st.scroll, st.to_bottom = max_scroll, false
         end
@@ -2330,7 +3052,6 @@ function M.draw(st, dd, r, sid, node, summary, info)
 
     st.hit_rects = {}
     d.push_clip(stream_r.x, stream_r.y, stream_r.w, stream_r.h)
-    local ox = stream_r.x + pad
     local oy = stream_r.y - st.scroll
     st.anchor_uid = nil
     for _, it in ipairs(laid) do
@@ -2361,7 +3082,7 @@ function M.draw(st, dd, r, sid, node, summary, info)
         st.jump_r = {x = jx, y = jy, w = w, h = lh + 10}
         if hit.clicked then
             st.follow, st.to_bottom, st.unseen = true, true, false
-            d.request_animation_frame()
+            req_raf()
         end
     end
 
@@ -2370,9 +3091,10 @@ function M.draw(st, dd, r, sid, node, summary, info)
         local br = {x = comp_r.x, y = comp_r.y - banner_h - 4, w = comp_r.w, h = banner_h}
         d.border(br.x, br.y, br.w, br.h, with_alpha(th.attention, 0x1e), 8, 1, with_alpha(th.attention, 0x88))
         local msg = "Waiting for approval in the terminal"
-        d.text(br.x + 12, br.y + 8, T.truncate(msg, br.w - 150), th.attention)
+        draw_chat_text(br.x + 12, br.y + 8, truncate_chat(msg, br.w - 150), th.attention)
         local bl = "Open terminal"
-        local b = T.button("hv_blocked_raw", {x = br.x + br.w - tw(bl) - 30, y = br.y + 4, w = tw(bl) + 22, h = lh + 8}, bl, {
+        local bw_btn = math.max(tw(bl), d.measure_text(bl)) + 22
+        local b = T.button("hv_blocked_raw", {x = br.x + br.w - bw_btn - 8, y = br.y + 4, w = bw_btn, h = lh + 8}, bl, {
             bg = th.hover_bg, fg = th.ink, radius = 6,
         })
         if b.clicked then M.set_mode(sid, "raw"); focus_leaf(sid) end
@@ -2380,10 +3102,25 @@ function M.draw(st, dd, r, sid, node, summary, info)
 
     st.comp_rows = draw_composer(st, sid, comp_r, focused, ctx, rows)
     st.comp_r = comp_r
+
+    if shared.lightbox then
+        draw_lightbox(st, r, ctx)
+    else
+        st.lightbox_card_r, st.lightbox_close_r, st.lightbox_copy_r = nil, nil, nil
+    end
+
+    if decode_budget.more then
+        req_raf()
+    end
 end
 
 function M.on_event(st, ev)
     if not st or not st._hv then
+        if shared.lightbox and ev.kind == "key" and ev.key == "Escape" then
+            shared.lightbox = nil
+            req_raf()
+            return true
+        end
         -- Root-level hook: Alt+V fallback when there is no command registry.
         if not (side2.commands and side2.commands.get and side2.commands.get("harness.toggle_view"))
             and ev.kind == "key" and ev.alt and not ev.ctrl and (ev.key == "V" or ev.key == "v") then
@@ -2393,6 +3130,29 @@ function M.on_event(st, ev)
     end
     local r = st.rect
     if not r then return false end
+    if shared.lightbox then
+        if ev.kind == "key" then
+            if ev.key == "Escape" then
+                shared.lightbox = nil
+                req_raf()
+            end
+            return true
+        elseif ev.kind == "text" then
+            return true
+        elseif ev.kind == "wheel" then
+            if T.inside(r, ev.x, ev.y) then return true end
+            return false
+        elseif ev.kind == "down" then
+            if (ev.button or 1) == 1 and T.inside(r, ev.x, ev.y) then
+                if st.lightbox_card_r and not T.inside(st.lightbox_card_r, ev.x, ev.y) then
+                    shared.lightbox = nil
+                    req_raf()
+                end
+                return true
+            end
+            return false
+        end
+    end
     local sid = st.sid
     if ev.kind == "wheel" then
         if not T.inside(r, ev.x, ev.y) then return false end
@@ -2434,7 +3194,7 @@ function M.draw_pill(dd, r, sid)
     local th = T.theme
     local _, lh = d.measure_text("M")
     local seg = {"Chat", "Terminal"}
-    local w1, w2 = tw(seg[1]) + 16, tw(seg[2]) + 16
+    local w1, w2 = d.measure_text(seg[1]) + 16, d.measure_text(seg[2]) + 16
     local w, h = w1 + w2 + 4, lh + 6
     local x, y = r.x + r.w - w - 12, r.y + 8
     if r.w < w + 40 or r.h < h + 20 then return nil end

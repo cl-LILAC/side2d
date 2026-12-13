@@ -26,5 +26,10 @@ void main() {
         vec2 nearest=a+ab*clamp(dot(pos-a,ab)/max(dot(ab,ab),0.0001),0,1);
         alpha=clamp(stroke*0.5+0.5-distance(pos,nearest),0,1);
     }
+    if(kind==6u){
+        vec4 texel=texture(atlas,uv);
+        outColor=vec4(texel.rgb*tint.rgb,texel.a*tint.a*alpha);
+        return;
+    }
     outColor=vec4(tint.rgb,tint.a*alpha);
 }
