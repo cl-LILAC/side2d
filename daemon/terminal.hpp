@@ -30,12 +30,15 @@ class Terminal {
   std::deque<CommandBlock> commands;
   std::string input;
   std::vector<TerminalSignal> signals;
+  bool render_held_{};
+  uint64_t render_hold_started_ms_{};
   Row read_row(uint32_t y, GhosttyPointTag tag) const;
   Row read_render_row(uint32_t y);
   void add_signal(SignalKind kind, std::optional<int32_t> status = {},
                   std::string title = {}, std::string body = {});
 
 public:
+  static constexpr uint64_t kSyncHoldTimeoutMs = 350;
   TerminalSummary summary;
   bool attention{}, unread{};
   Fd master;
@@ -45,7 +48,12 @@ public:
   ~Terminal();
   Terminal(const Terminal &) = delete;
   void feed(std::span<const uint8_t>);
-  std::optional<TerminalFrame> capture();
+  std::optional<TerminalFrame> capture(bool force = false);
+  bool is_render_held(uint64_t now_ms);
+  uint64_t render_hold_deadline_ms() const {
+    return render_held_ ? render_hold_started_ms_ + kSyncHoldTimeoutMs : 0;
+  }
+  void release_render_hold();
   TerminalFrame attach(Generation seen) const;
   std::vector<TerminalSignal> take_signals();
   TerminalBlocks blocks(uint32_t limit) const;

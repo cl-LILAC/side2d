@@ -110,6 +110,10 @@ public:
     std::vector<std::pair<RpcReply, Message>> rpc_replies;
   };
   PumpResult pump_read();
+  uint64_t next_local_hold_deadline_ms() const {
+    return local_ ? local_->render_hold_deadline_ms() : 0;
+  }
+  PumpResult flush_local_hold_if_expired(uint64_t now_ms);
   bool has_pending_pushes() const {
     return !pushes_.empty() || !deferred_replies_.empty() || !incoming_.empty();
   }

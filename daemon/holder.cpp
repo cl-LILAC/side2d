@@ -2,6 +2,7 @@
 #include "daemon/self_exe.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
@@ -18,6 +19,17 @@
 
 namespace side2 {
 namespace {
+
+uint64_t holder_now_ms() {
+  using namespace std::chrono;
+  return uint64_t(
+      duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
+          .count());
+}
+
+constexpr size_t kPtyDrainBudget = 512 * 1024;
+constexpr uint64_t kHolderFrameIntervalMs = 16;
+constexpr uint64_t kResizeSettleMs = 45;
 
 void write_all_blocking(int fd, std::span<const uint8_t> data) {
   while (!data.empty()) {
@@ -76,6 +88,10 @@ class HolderServer {
   Bytes incoming;
   std::deque<Bytes> outgoing;
   size_t out_offset{};
+  bool dirty_{};
+  uint64_t last_publish_ms_{};
+  uint64_t next_publish_ms_{};
+  uint64_t resize_settle_until_ms_{};
 
   void watch(int fd, uint32_t events, int op = EPOLL_CTL_MOD) {
     epoll_event e{};
@@ -123,13 +139,23 @@ class HolderServer {
     out_offset = 0;
   }
 
-  void publish_term() {
-    if (auto frame = term->capture()) {
-      enqueue({{}, std::move(*frame)});
-    }
+  void publish_signals_only() {
     for (auto &s : term->take_signals()) {
       enqueue({{}, std::move(s)});
     }
+  }
+
+  void publish_term(bool force = false) {
+    if (auto frame = term->capture(force)) {
+      enqueue({{}, std::move(*frame)});
+      dirty_ = false;
+      last_publish_ms_ = holder_now_ms();
+      next_publish_ms_ = 0;
+    } else if (!term->is_render_held(holder_now_ms())) {
+      dirty_ = false;
+      next_publish_ms_ = 0;
+    }
+    publish_signals_only();
     if (term->take_agent_status_changed()) {
       enqueue({{}, term->current_agent_status()});
     }
@@ -156,6 +182,13 @@ class HolderServer {
             if constexpr (std::is_same_v<T, TerminalList>) {
               return TerminalListing{{term->summary}};
             } else if constexpr (std::is_same_v<T, TerminalAttach>) {
+              if (dirty_ && !term->is_render_held(holder_now_ms())) {
+                if (term->capture(false)) {
+                  last_publish_ms_ = holder_now_ms();
+                }
+                dirty_ = false;
+                next_publish_ms_ = 0;
+              }
               auto frame = term->attach(m.last_seen_generation);
               return frame;
             } else if constexpr (std::is_same_v<T, TerminalInputBytes>) {
@@ -175,7 +208,8 @@ class HolderServer {
               return Ack{};
             } else if constexpr (std::is_same_v<T, TerminalResize>) {
               term->resize(m);
-              publish_term();
+              publish_term(true);
+              resize_settle_until_ms_ = holder_now_ms() + kResizeSettleMs;
               return Ack{};
             } else if constexpr (std::is_same_v<T, TerminalBlocksRead>) {
               return term->blocks(m.max_blocks);
@@ -290,16 +324,48 @@ class HolderServer {
 
   void handle_pty(uint32_t events) {
     if (events & (EPOLLIN | EPOLLHUP | EPOLLERR)) {
-      uint8_t buf[16384];
-      auto n = read(term->master.fd, buf, sizeof buf);
-      if (n > 0) {
-        term->feed({buf, size_t(n)});
-        publish_term();
-      } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
+      uint8_t buf[65536];
+      size_t total_read = 0;
+      bool hit_eof = false;
+      while (total_read < kPtyDrainBudget) {
+        auto n = read(term->master.fd, buf, sizeof buf);
+        if (n > 0) {
+          term->feed({buf, size_t(n)});
+          total_read += size_t(n);
+          continue;
+        }
+        if (n < 0 && errno == EINTR)
+          continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+          break;
+        hit_eof = true;
+        break;
+      }
+      if (hit_eof) {
+        if (total_read > 0 || dirty_)
+          publish_term(true);
         epoll_ctl(loop.fd, EPOLL_CTL_DEL, term->master.fd, nullptr);
         term->master = Fd{};
         finish_if_ready();
         return;
+      }
+      if (total_read > 0) {
+        dirty_ = true;
+        publish_signals_only();
+        uint64_t now = holder_now_ms();
+        if (term->is_render_held(now)) {
+          next_publish_ms_ = term->render_hold_deadline_ms();
+        } else if (now < resize_settle_until_ms_) {
+          next_publish_ms_ = total_read >= kPtyDrainBudget
+                                 ? resize_settle_until_ms_
+                                 : std::min(resize_settle_until_ms_,
+                                            now + kHolderFrameIntervalMs);
+        } else if (last_publish_ms_ > 0 &&
+                   now < last_publish_ms_ + kHolderFrameIntervalMs) {
+          next_publish_ms_ = last_publish_ms_ + kHolderFrameIntervalMs;
+        } else {
+          publish_term(false);
+        }
       }
     }
     if (events & EPOLLOUT)
@@ -366,10 +432,27 @@ public:
       unlink(sock_path.c_str());
   }
 
+  int next_timeout_ms() const {
+    uint64_t soonest = UINT64_MAX;
+    if (dirty_ && next_publish_ms_ > 0)
+      soonest = std::min(soonest, next_publish_ms_);
+    if (term) {
+      if (uint64_t hold_dl = term->render_hold_deadline_ms(); hold_dl > 0)
+        soonest = std::min(soonest, hold_dl);
+    }
+    if (soonest == UINT64_MAX)
+      return -1;
+    uint64_t now = holder_now_ms();
+    if (soonest <= now)
+      return 0;
+    return int(std::min<uint64_t>(soonest - now, 1000));
+  }
+
   void run() {
     std::array<epoll_event, 16> events;
     while (running) {
-      int n = epoll_wait(loop.fd, events.data(), events.size(), -1);
+      int n = epoll_wait(loop.fd, events.data(), events.size(),
+                         next_timeout_ms());
       if (n < 0 && errno == EINTR)
         continue;
       if (n < 0)
@@ -390,6 +473,15 @@ public:
             write_client();
           if (client.fd >= 0 && (flags & (EPOLLHUP | EPOLLERR)))
             drop_client();
+        }
+      }
+      if (running && term && dirty_) {
+        uint64_t now = holder_now_ms();
+        if (!term->is_render_held(now) &&
+            (next_publish_ms_ == 0 || now >= next_publish_ms_)) {
+          publish_term(false);
+        } else if (term->is_render_held(now)) {
+          next_publish_ms_ = term->render_hold_deadline_ms();
         }
       }
     }
@@ -1019,11 +1111,25 @@ HeldTerminal::PumpResult HeldTerminal::drain_pushes() {
 HeldTerminal::PumpResult HeldTerminal::pump_read() {
   PumpResult res;
   if (local_) {
-    uint8_t data[16384];
-    auto n = read(local_->master.fd, data, sizeof data);
-    if (n > 0) {
-      local_->feed({data, size_t(n)});
-      if (auto frame = local_->capture()) {
+    uint8_t data[65536];
+    size_t total_read = 0;
+    bool hit_eof = false;
+    while (total_read < kPtyDrainBudget) {
+      auto n = read(local_->master.fd, data, sizeof data);
+      if (n > 0) {
+        local_->feed({data, size_t(n)});
+        total_read += size_t(n);
+        continue;
+      }
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        break;
+      hit_eof = true;
+      break;
+    }
+    if (total_read > 0 || hit_eof) {
+      if (auto frame = local_->capture(hit_eof)) {
         summary = local_->summary;
         res.frame_updated = true;
       }
@@ -1032,7 +1138,8 @@ HeldTerminal::PumpResult HeldTerminal::pump_read() {
         agent_status_ = local_->current_agent_status();
         res.agent_updated = true;
       }
-    } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
+    }
+    if (hit_eof) {
       local_->master = Fd{};
       fd.fd = -1;
       res.eof = true;
@@ -1057,6 +1164,26 @@ HeldTerminal::PumpResult HeldTerminal::pump_read() {
   auto drained = drain_pushes();
   drained.eof = res.eof;
   return drained;
+}
+
+HeldTerminal::PumpResult
+HeldTerminal::flush_local_hold_if_expired(uint64_t now_ms) {
+  PumpResult res;
+  if (!local_)
+    return res;
+  uint64_t dl = local_->render_hold_deadline_ms();
+  if (dl == 0 || now_ms < dl)
+    return res;
+  if (auto frame = local_->capture(true)) {
+    summary = local_->summary;
+    res.frame_updated = true;
+  }
+  res.signals = local_->take_signals();
+  if (local_->take_agent_status_changed()) {
+    agent_status_ = local_->current_agent_status();
+    res.agent_updated = true;
+  }
+  return res;
 }
 
 bool HeldTerminal::pump_write() {

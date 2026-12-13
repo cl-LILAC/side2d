@@ -1,6 +1,7 @@
 #include "daemon/terminal.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <fcntl.h>
 #include <map>
 #include <pty.h>
@@ -11,6 +12,12 @@
 
 namespace side2 {
 namespace {
+uint64_t steady_now_ms() {
+  using namespace std::chrono;
+  return uint64_t(
+      duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
+          .count());
+}
 void ok(GhosttyResult result) {
   if (result != GHOSTTY_SUCCESS)
     throw Problem(ErrorCode::Io,
@@ -111,6 +118,12 @@ Terminal::Terminal(SessionId id, const TerminalCreate &args, DaemonId daemon,
       if (n <= 1024 * 1024 - t->input.size())
         t->input.append((const char *)b, n);
     };
+    GhosttyTerminalRenderHoldFn render_hold = [](GhosttyTerminal, void *p,
+                                                 bool held) {
+      auto t = static_cast<Terminal *>(p);
+      t->render_held_ = held;
+      t->render_hold_started_ms_ = held ? steady_now_ms() : 0;
+    };
     ok(ghostty_terminal_set(vt, GHOSTTY_TERMINAL_OPT_BELL, (const void *)bell));
     ok(ghostty_terminal_set(vt, GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
                             (const void *)notification));
@@ -118,6 +131,8 @@ Terminal::Terminal(SessionId id, const TerminalCreate &args, DaemonId daemon,
                             (const void *)prompt));
     ok(ghostty_terminal_set(vt, GHOSTTY_TERMINAL_OPT_WRITE_PTY,
                             (const void *)reply));
+    ok(ghostty_terminal_set(vt, GHOSTTY_TERMINAL_OPT_RENDER_HOLD,
+                            (const void *)render_hold));
     capture();
     winsize size{.ws_row = args.rows, .ws_col = args.cols};
     const auto daemon_pid = getpid();
@@ -353,7 +368,31 @@ void Terminal::feed(std::span<const uint8_t> bytes) {
     agent_status.apply_report(rep);
   ghostty_terminal_vt_write(vt, bytes.data(), bytes.size());
 }
-std::optional<TerminalFrame> Terminal::capture() {
+void Terminal::release_render_hold() {
+  if (!render_held_)
+    return;
+  GhosttyTerminalModeConfig mode{};
+  mode.mode = GHOSTTY_MODE_SYNC_OUTPUT;
+  mode.value = false;
+  (void)ghostty_terminal_set(vt, GHOSTTY_TERMINAL_OPT_MODE, &mode);
+  render_held_ = false;
+  render_hold_started_ms_ = 0;
+}
+bool Terminal::is_render_held(uint64_t now_ms) {
+  if (!render_held_)
+    return false;
+  if (render_hold_started_ms_ > 0 &&
+      now_ms >= render_hold_started_ms_ + kSyncHoldTimeoutMs) {
+    release_render_hold();
+    return false;
+  }
+  return true;
+}
+std::optional<TerminalFrame> Terminal::capture(bool force) {
+  if (force)
+    release_render_hold();
+  else if (is_render_held(steady_now_ms()))
+    return {};
   ok(ghostty_render_state_update(render, vt));
   GhosttyRenderStateDirty dirty;
   ok(ghostty_render_state_get(render, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty));

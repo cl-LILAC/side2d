@@ -934,6 +934,53 @@ void terminal(Fixture &f, const std::string &self) {
   c.call<Ack>(TerminalClose{id, {}});
   check(c.call<TerminalListing>(TerminalList{}).terminals.empty(),
         "close retired session");
+
+  // DEC Mode 2026 (Synchronized Output): hold intermediate frames until
+  // CSI ? 2026 l, and release automatically after safety timeout if stuck.
+  {
+    auto sync_c = c.call<TerminalCreated>(TerminalCreate{
+        80,
+        10,
+        f.root,
+        {"/bin/sh", "-c",
+         "printf 'SYNC_INIT\\n'; sleep 0.05; "
+         "printf '\\033[?2026h\\033[2J\\033[HINTERMEDIATE_HIDDEN\\n'; "
+         "sleep 0.06; "
+         "printf '\\033[2J\\033[HFINAL_BOTTOM\\n\\033[?2026l'; "
+         "sleep 5"}});
+    auto sid2 = sync_c.session_id;
+    bool saw_intermediate = false;
+    bool saw_final = contains(sync_c.frame, "FINAL_BOTTOM");
+    if (!saw_final) {
+      for (int i = 0; i < 64 && !saw_final; ++i) {
+        auto fr = c.push<TerminalFrame>([&](auto &x) { return x.session_id == sid2; });
+        if (contains(fr, "INTERMEDIATE_HIDDEN"))
+          saw_intermediate = true;
+        if (contains(fr, "FINAL_BOTTOM"))
+          saw_final = true;
+      }
+    }
+    check(saw_final, "DEC 2026 final frame arrived");
+    check(!saw_intermediate,
+          "DEC 2026 suppressed intermediate frame during render hold");
+    c.call<Ack>(TerminalClose{sid2, SIGHUP});
+    c.push<TerminalExited>([&](auto &x) { return x.session_id == sid2; });
+    c.call<Ack>(TerminalClose{sid2, 0});
+
+    // Unterminated Mode 2026 must release via safety timeout (~350ms).
+    auto stuck_c = c.call<TerminalCreated>(TerminalCreate{
+        80,
+        10,
+        f.root,
+        {"/bin/sh", "-c",
+         "printf '\\033[?2026hSTUCK_SYNC_VISIBLE\\n'; sleep 5"}});
+    auto sid3 = stuck_c.session_id;
+    if (!contains(stuck_c.frame, "STUCK_SYNC_VISIBLE"))
+      see(c, "STUCK_SYNC_VISIBLE");
+    c.call<Ack>(TerminalClose{sid3, SIGHUP});
+    c.push<TerminalExited>([&](auto &x) { return x.session_id == sid3; });
+    c.call<Ack>(TerminalClose{sid3, 0});
+  }
 }
 void buffers(Fixture &f) {
   BufferId id;
@@ -2352,6 +2399,51 @@ void holder_survives_restart(Fixture &f) {
     std::this_thread::sleep_for(10ms);
   check(kill(shell_pid, 0) < 0 && errno == ESRCH,
         "TerminalClose cleanly terminated held shell");
+
+  // Detached holder: verify DEC Mode 2026 atomic redraw & fast burst coalescing
+  // after SIGWINCH resize (simulating zoom/unzoom on a large TUI chat log).
+  {
+    Client c4(f.socket);
+    auto bc = c4.call<TerminalCreated>(TerminalCreate{
+        80,
+        12,
+        f.root,
+        {"/bin/sh", "-c",
+         "trap 'printf \"\\033[?2026h\\033[2J\\033[H\"; "
+         "i=0; while [ $i -lt 2500 ]; do "
+         "printf \"HIST_LINE_%04d xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n\" $i; "
+         "i=$((i+1)); done; "
+         "printf \"RESIZE_BOTTOM_DONE\\n\\033[?2026l\"' WINCH; "
+         "printf 'READY_WINCH\\n'; while true; do sleep 1; done"}});
+    auto bsid = bc.session_id;
+    if (!contains(bc.frame, "READY_WINCH"))
+      see(c4, "READY_WINCH");
+    auto t0 = std::chrono::steady_clock::now();
+    c4.call<Ack>(TerminalResize{bsid, 120, 24, 8, 16});
+    int frames = 0;
+    bool saw_top_flash = false;
+    bool saw_bottom = false;
+    while (!saw_bottom) {
+      auto fr =
+          c4.push<TerminalFrame>([&](auto &x) { return x.session_id == bsid; });
+      ++frames;
+      if (contains(fr, "HIST_LINE_0000"))
+        saw_top_flash = true;
+      if (contains(fr, "RESIZE_BOTTOM_DONE"))
+        saw_bottom = true;
+      check(frames <= 32, "too many intermediate frames during SIGWINCH burst");
+    }
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    check(!saw_top_flash,
+          "held terminal suppressed top-of-history flash during SIGWINCH sync redraw");
+    check(elapsed_ms < 2000,
+          "SIGWINCH 2500-line redraw finished rapidly");
+    c4.call<Ack>(TerminalClose{bsid, SIGHUP});
+    c4.push<TerminalExited>([&](auto &x) { return x.session_id == bsid; });
+    c4.call<Ack>(TerminalClose{bsid, 0});
+  }
 }
 // Regression: after `mv -f` replaces the daemon binary in place, the running
 // side2d's /proc/self/exe reads "<path> (deleted)". New held terminals

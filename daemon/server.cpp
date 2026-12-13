@@ -2408,6 +2408,16 @@ public:
           if (t->is_held() && t->has_pending_rpcs()) {
             t->expire_rpcs(now);
             rpc_soonest = std::min(rpc_soonest, t->next_rpc_deadline_ms());
+          } else if (!t->is_held()) {
+            uint64_t hdl = t->next_local_hold_deadline_ms();
+            if (hdl > 0) {
+              if (now >= hdl) {
+                auto hres = t->flush_local_hold_if_expired(now);
+                apply_pump_result(*t, hres);
+              } else {
+                rpc_soonest = std::min(rpc_soonest, hdl);
+              }
+            }
           }
         }
         if (now >= identity_tick_ms) {
