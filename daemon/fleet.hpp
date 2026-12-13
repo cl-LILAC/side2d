@@ -16,6 +16,7 @@ class FleetMesh {
 public:
   using LocalSendFn = std::function<void(std::shared_ptr<const Bytes>)>;
   using LocalCloseFn = std::function<void(std::string reason)>;
+  using RpcReplyFn = std::function<void(Message)>;
 
   explicit FleetMesh(int epoll_fd, std::string local_host_label = {});
   ~FleetMesh();
@@ -24,6 +25,11 @@ public:
   FleetMesh &operator=(const FleetMesh &) = delete;
 
   static std::string classify_transport(const std::string &target);
+
+  std::string local_label() const;
+  bool is_local_host(const std::string &host) const;
+  std::string call_peer(const std::string &host, Message msg, RpcReplyFn reply,
+                        uint64_t timeout_ms = 15000);
 
   bool owns_fd(int fd) const;
   void handle_fd(int fd, uint32_t events);

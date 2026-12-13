@@ -1,8 +1,20 @@
 #pragma once
 #include "daemon/lua_daemon.hpp"
 #include "shared/io.hpp"
+#include <functional>
 #include <map>
+#include <string>
 namespace side2 {
+struct McpHostOps {
+  std::function<SpaceState(const SpaceCreate &, bool focus)> create_space;
+  std::function<TabState(const TabCreate &, bool focus)> create_tab;
+  std::function<FleetPeersListing()> list_fleet_peers;
+  std::function<std::string()> local_host_label;
+  std::function<bool(const std::string &)> is_local_host;
+  std::function<std::string(const std::string &host, Message msg,
+                            std::function<void(Message)> reply)>
+      call_fleet_peer;
+};
 class Mcp {
   using Call = std::function<Message(Message)>;
   using Emit = std::function<void(Message)>;
@@ -22,6 +34,7 @@ class Mcp {
   Call call;
   Emit emit;
   Send send_input;
+  McpHostOps host_ops;
   bool allow_terminal;
   EditorContext context;
   DaemonLua lua;
@@ -35,7 +48,7 @@ class Mcp {
   void finish(uint64_t, std::string, int, const std::string &);
 
 public:
-  Mcp(DaemonId, Call, Emit, bool, std::string, Send = {});
+  Mcp(DaemonId, Call, Emit, bool, std::string, Send = {}, McpHostOps = {});
   void reload();
   void rpc(uint64_t owner, const std::string &wire, Reply reply) {
     rpc(owner, {}, wire, std::move(reply));

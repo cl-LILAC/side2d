@@ -551,6 +551,7 @@ struct FleetMesh::Impl {
     Ping,
     ClientRpc,
     DropReply,
+    InternalRpc,
   };
 
   struct Inflight {
@@ -560,6 +561,8 @@ struct FleetMesh::Impl {
     bool is_attach{};
     bool newly_attached{};
     SessionId attach_sid;
+    FleetMesh::RpcReplyFn rpc_reply;
+    uint64_t deadline_ms{};
   };
 
   struct BoundClient {
@@ -705,6 +708,17 @@ struct FleetMesh::Impl {
     return text;
   }
 
+  void fail_internal_rpcs(Peer &p, const std::string &reason) {
+    std::vector<FleetMesh::RpcReplyFn> pending_replies;
+    for (auto &[_, entry] : p.inflight) {
+      if (entry.kind == InflightKind::InternalRpc && entry.rpc_reply)
+        pending_replies.push_back(std::move(entry.rpc_reply));
+    }
+    p.inflight.clear();
+    for (auto &fn : pending_replies)
+      fn(ErrorResponse{ErrorCode::Io, reason});
+  }
+
   void detach_process(Peer &p, uint64_t now) {
     if (p.sock.fd >= 0) {
       int sfd = p.sock.fd;
@@ -723,7 +737,7 @@ struct FleetMesh::Impl {
     p.tx_queue.clear();
     p.tx_offset = 0;
     p.tx_queued = 0;
-    p.inflight.clear();
+    fail_internal_rpcs(p, "peer disconnected");
     p.attach_refcount.clear();
     p.ping_waiting = false;
     p.ping_supported = false;
@@ -763,6 +777,7 @@ struct FleetMesh::Impl {
     std::vector<pid_t> pids;
     for (auto &[id, p] : peers) {
       close_bound_clients(p, "fleet shutdown");
+      fail_internal_rpcs(p, "fleet shutdown");
       if (p.sock.fd >= 0) {
         epoll_del(p.sock.fd);
         fd_map.erase(p.sock.fd);
@@ -1418,7 +1433,7 @@ struct FleetMesh::Impl {
     auto it = p.inflight.find(pkt.request_id.value);
     if (it == p.inflight.end())
       return;
-    Inflight entry = it->second;
+    Inflight entry = std::move(it->second);
     p.inflight.erase(it);
 
     switch (entry.kind) {
@@ -1442,6 +1457,10 @@ struct FleetMesh::Impl {
       }
       return;
     case InflightKind::DropReply:
+      return;
+    case InflightKind::InternalRpc:
+      if (entry.rpc_reply)
+        entry.rpc_reply(std::move(pkt.message));
       return;
     case InflightKind::ClientRpc: {
       // Keep peer summary mirrors fresh from RPC replies too.
@@ -1749,6 +1768,10 @@ struct FleetMesh::Impl {
           fold(p.ping_deadline_ms);
         else if (p.ping_supported)
           fold(p.next_ping_ms);
+        for (const auto &[__, inf] : p.inflight) {
+          if (inf.kind == InflightKind::InternalRpc && inf.deadline_ms > 0)
+            fold(inf.deadline_ms);
+        }
       } else if (p.info.state == FleetPeerState::Reconnecting) {
         fold(p.next_retry_ms);
       }
@@ -1784,6 +1807,19 @@ struct FleetMesh::Impl {
           fail_peer(p, now_ms, "handshake timed out");
         }
       } else if (p.phase == Phase::Connected) {
+        std::vector<FleetMesh::RpcReplyFn> timed_out;
+        for (auto it = p.inflight.begin(); it != p.inflight.end();) {
+          if (it->second.kind == InflightKind::InternalRpc &&
+              it->second.deadline_ms > 0 && now_ms >= it->second.deadline_ms) {
+            if (it->second.rpc_reply)
+              timed_out.push_back(std::move(it->second.rpc_reply));
+            it = p.inflight.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        for (auto &fn : timed_out)
+          fn(ErrorResponse{ErrorCode::Io, "fleet peer RPC timed out"});
         if (p.ping_waiting) {
           if (p.ping_deadline_ms > 0 && now_ms >= p.ping_deadline_ms) {
             if (p.info.last_seen_ms < p.ping_sent_ms) {
@@ -1876,6 +1912,62 @@ struct FleetMesh::Impl {
         --rc->second;
       }
     }
+  }
+
+  std::string local_label() const {
+    if (!local_host_label.empty())
+      return local_host_label;
+    auto h = system_hostname();
+    return h.empty() ? "local" : h;
+  }
+
+  bool is_local_host(const std::string &host) const {
+    auto needle = lower(trim(host));
+    if (needle.empty() || needle == "local" || needle == "localhost")
+      return true;
+    auto sh = short_host(needle);
+    auto check = [&](const std::string &cand) {
+      if (cand.empty())
+        return false;
+      auto cl = lower(trim(cand));
+      return cl == needle || (!sh.empty() && short_host(cl) == sh);
+    };
+    return check(local_host_label) || check(system_hostname());
+  }
+
+  Peer *find_peer(const std::string &host) {
+    auto trimmed = trim(host);
+    if (auto it = peers.find(trimmed); it != peers.end())
+      return &it->second;
+    auto needle = lower(trimmed);
+    for (auto &[id, p] : peers) {
+      if (lower(id) == needle || lower(p.info.label) == needle)
+        return &p;
+    }
+    return nullptr;
+  }
+
+  std::string call_peer(const std::string &host, Message msg,
+                        FleetMesh::RpcReplyFn reply, uint64_t timeout_ms) {
+    Peer *p = find_peer(host);
+    if (!p)
+      throw Problem(ErrorCode::Missing, "unknown fleet host: " + host);
+    if (p->phase != Phase::Connected ||
+        p->info.state != FleetPeerState::Connected)
+      throw Problem(ErrorCode::Io, "fleet host not connected: " + p->info.id);
+    RequestId up_id{++p->next_req_id};
+    uint64_t deadline = timeout_ms ? steady_now_ms() + timeout_ms : 0;
+    Inflight inf;
+    inf.kind = InflightKind::InternalRpc;
+    inf.rpc_reply = std::move(reply);
+    inf.deadline_ms = deadline;
+    p->inflight[up_id.value] = std::move(inf);
+    if (!queue_upstream(*p, Packet{up_id, std::move(msg)})) {
+      p->inflight.erase(up_id.value);
+      throw Problem(ErrorCode::Io,
+                    "failed to send request to fleet host: " + p->info.id);
+    }
+    return p->info.id;
   }
 
   void forward_from_client(uint64_t client_cookie, Packet &&pkt) {
@@ -1997,6 +2089,17 @@ FleetMesh::FleetMesh(int epoll_fd, std::string local_host_label)
     : impl(std::make_unique<Impl>(epoll_fd, std::move(local_host_label))) {}
 
 FleetMesh::~FleetMesh() = default;
+
+std::string FleetMesh::local_label() const { return impl->local_label(); }
+
+bool FleetMesh::is_local_host(const std::string &host) const {
+  return impl->is_local_host(host);
+}
+
+std::string FleetMesh::call_peer(const std::string &host, Message msg,
+                                 RpcReplyFn reply, uint64_t timeout_ms) {
+  return impl->call_peer(host, std::move(msg), std::move(reply), timeout_ms);
+}
 
 bool FleetMesh::owns_fd(int fd) const { return impl->fd_map.contains(fd); }
 

@@ -105,9 +105,9 @@ class Bridge:
         assert r["capabilities"]["tools"]["listChanged"]
         self.send("notifications/initialized",{},True)
 
-    def tool(self,name,**args):
+    def tool(self,_name,**args):
         self.calls+=1
-        return self.request("tools/call",{"name":name,"arguments":args})
+        return self.request("tools/call",{"name":_name,"arguments":args})
 
     def ask(self):
         return self.send("tools/call",{"name":"side2_ask_user","arguments":{"question":"Which implementation?","options":["First","Second","Third"]}})

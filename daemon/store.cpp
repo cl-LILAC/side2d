@@ -974,7 +974,7 @@ void Store::commit_workspace(WorkspaceState next) {
   atomic_file(dir + "/workspace", [&](int fd) { write_all(fd, bytes); });
   workspace_ = std::move(next);
 }
-SpaceState Store::space_create(const SpaceCreate &req) {
+SpaceState Store::space_create(const SpaceCreate &req, bool focus) {
   if (req.name.empty() || req.name.size() > 256 || !valid_utf8(req.name) ||
       req.cwd.size() > 4096 || !valid_utf8(req.cwd))
     throw Problem(ErrorCode::Invalid, "invalid space name or cwd");
@@ -986,7 +986,7 @@ SpaceState Store::space_create(const SpaceCreate &req) {
   SpaceState s{{next_space}, req.name, req.cwd, {}, {}, req.labels,
                req.meta_json};
   next.spaces.push_back(s);
-  if (!next.active_space_id.value)
+  if (focus || !next.active_space_id.value)
     next.active_space_id = s.space_id;
   commit_workspace(std::move(next));
   ++next_space;
@@ -1037,7 +1037,7 @@ const WorkspaceState &Store::space_select(SpaceId id) {
   commit_workspace(std::move(next));
   return workspace_;
 }
-TabState Store::tab_create(const TabCreate &req) {
+TabState Store::tab_create(const TabCreate &req, bool focus) {
   if (req.title.empty() || req.title.size() > 256 || !valid_utf8(req.title))
     throw Problem(ErrorCode::Invalid, "invalid tab title");
   if (workspace_.tabs.size() >= 512)
@@ -1062,8 +1062,10 @@ TabState Store::tab_create(const TabCreate &req) {
              req.nodes,  req.labels,   req.meta_json};
   next.tabs.push_back(t);
   space->tab_order.push_back(t.tab_id);
-  space->active_tab_id = t.tab_id;
-  next.active_space_id = space->space_id;
+  if (focus || !space->active_tab_id.value)
+    space->active_tab_id = t.tab_id;
+  if (focus || !next.active_space_id.value)
+    next.active_space_id = space->space_id;
   commit_workspace(std::move(next));
   ++next_tab;
   for (const auto &n : t.nodes)

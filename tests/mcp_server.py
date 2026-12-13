@@ -1,3 +1,4 @@
+from pathlib import Path
 import subprocess
 import sys
 from mcp_test_client import Bridge,Native,instance,string,u32,u64
@@ -9,7 +10,14 @@ def run(daemon):
         piped=subprocess.run([ctl,"--socket",sock,"mcp"],input=json.dumps(packet)+"\n",text=True,capture_output=True,timeout=5,check=True)
         assert json.loads(piped.stdout)["id"]==7
         names={t["name"] for t in m.request("tools/list",{})["tools"]}
-        assert names=={"side2_read_buffer","side2_propose_edit","side2_workspace_context","side2_navigate","side2_ask_user","side2_annotate","side2_terminal_read","side2_list_terminals","side2_terminal_send","side2_register_session","list_buffers"},names
+        assert names=={
+            "side2_read_buffer","side2_propose_edit","side2_workspace_context",
+            "side2_navigate","side2_ask_user","side2_annotate",
+            "side2_terminal_read","side2_list_terminals","side2_terminal_send",
+            "side2_register_session","side2_list_spaces","side2_create_space",
+            "side2_create_tab","side2_split_pane","side2_close_tab",
+            "side2_close_pane","list_buffers"
+        },names
         path=root/"source.txt"
         path.write_text("zero\nαβfunction\n")
         bid=int(subprocess.check_output([ctl,"--socket",sock,"buf-open",path]))
@@ -84,6 +92,131 @@ def run(daemon):
         subprocess.run([ctl,"--socket",sock,"report-agent",str(sid),"--state","idle","--source","hook","--harness","claude"],check=True,stdout=subprocess.DEVNULL)
         safe_ok=m.tool("side2_terminal_send",session_id=sid,text="ping",submit=True,safe=True)
         assert not safe_ok["isError"] and safe_ok["structuredContent"]["submitted"],safe_ok
-    print("MCP registry, resources, tools, prompt idempotency, cancellation and terminal policy verified")
+
+        # Workspace / space / tab / split / close MCP tools (local)
+        import os, time
+        sp1=m.tool("side2_create_space",name="alpha",cwd=str(root))["structuredContent"]
+        assert sp1["space_id"]>0 and sp1["tab_id"]>0 and sp1["session_id"]>0 and not sp1["focused"],sp1
+        sp2=m.tool("side2_create_space",name="beta",cwd=str(root),template="none")["structuredContent"]
+        assert sp2["space_id"]!=sp1["space_id"] and "tab_id" not in sp2,sp2
+        ws_after=m.tool("side2_list_spaces")["structuredContent"]
+        assert ws_after["active_space_id"]==sp1["space_id"],ws_after
+        assert len(ws_after["spaces"])==2,ws_after
+
+        # Background tab creation must NOT steal active_tab_id or active_space_id
+        tab_bg=m.tool("side2_create_tab",space_name="alpha",title="BgRunner",command="printf 'TAB_CMD_OK\\n'; sleep 5")["structuredContent"]
+        assert tab_bg["space_id"]==sp1["space_id"] and tab_bg["tab_id"]!=sp1["tab_id"] and not tab_bg["focused"],tab_bg
+        ws_bg=m.tool("side2_list_spaces")["structuredContent"]
+        alpha_sp=[s for s in ws_bg["spaces"] if s["space_id"]==sp1["space_id"]][0]
+        assert ws_bg["active_space_id"]==sp1["space_id"] and alpha_sp["active_tab_id"]==sp1["tab_id"],alpha_sp
+        for _ in range(60):
+            r=m.tool("side2_terminal_read",session_id=tab_bg["session_id"],max_rows=5)["structuredContent"]
+            if any("TAB_CMD_OK" in line for line in r["visible_lines"]): break
+            time.sleep(.02)
+        assert any("TAB_CMD_OK" in line for line in r["visible_lines"]),r
+
+        # Editor tab + focus=true switches active space/tab
+        doc=root/"notes.md"
+        doc.write_text("# hello\n")
+        tab_ed=m.tool("side2_create_tab",space_id=sp2["space_id"],kind="editor",path=str(doc),focus=True)["structuredContent"]
+        assert tab_ed["kind"]=="editor" and tab_ed["buffer_id"]>0 and tab_ed["focused"],tab_ed
+        ws_ed=m.tool("side2_list_spaces")["structuredContent"]
+        assert ws_ed["active_space_id"]==sp2["space_id"],ws_ed
+
+        # Validation errors
+        assert m.tool("side2_create_tab",cwd=str(root/"no-such-dir"))["isError"]
+        assert m.tool("side2_create_tab",argv=["/bin/sh"],command="echo hi")["isError"]
+        assert m.tool("side2_create_tab",template="bogus")["isError"]
+        assert m.tool("side2_close_pane")["isError"]
+
+        # SIDE2_SESSION_ID caller default targets caller's own space
+        env_bridge=dict(os.environ,SIDE2_SESSION_ID=str(tab_bg["session_id"]))
+        caller_b=Bridge(ctl,sock)
+        caller_b.close()
+        caller_p=subprocess.Popen([ctl,"--socket",sock,"mcp"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,bufsize=0,env=env_bridge)
+        try:
+            def c_call(req):
+                caller_p.stdin.write((json.dumps(req)+"\n").encode())
+                caller_p.stdin.flush()
+                return json.loads(caller_p.stdout.readline())
+            c_call({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}})
+            caller_p.stdin.write((json.dumps({"jsonrpc":"2.0","method":"notifications/initialized","params":{}})+"\n").encode())
+            caller_p.stdin.flush()
+            sib=c_call({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"side2_create_tab","arguments":{"title":"Sibling","argv":["/bin/sh","-c","sleep 5"]}}})["result"]["structuredContent"]
+            assert sib["space_id"]==sp1["space_id"] and sib["title"]=="Sibling",sib
+        finally:
+            caller_p.stdin.close(); caller_p.wait(timeout=5); caller_p.stdout.close()
+
+        # Split pane (background keeps original active leaf, focus=true moves active leaf)
+        sp_right=m.tool("side2_split_pane",session_id=tab_bg["session_id"],direction="right",ratio=0.4,command="printf 'SPLIT_RIGHT\\n'; sleep 5")["structuredContent"]
+        assert sp_right["tab_id"]==tab_bg["tab_id"] and sp_right["direction"]=="right" and not sp_right["focused"],sp_right
+        ws_sp=m.tool("side2_list_spaces")["structuredContent"]
+        bg_tab=[t for s in ws_sp["spaces"] for t in s["tabs"] if t["tab_id"]==tab_bg["tab_id"]][0]
+        assert len(bg_tab["panes"])==2 and bg_tab["active_leaf"]!=sp_right["leaf_index"] and bg_tab["active_leaf"] in {p["leaf_index"] for p in bg_tab["panes"]},bg_tab
+
+        sp_down=m.tool("side2_split_pane",session_id=sp_right["session_id"],direction="down",focus=True,command="printf 'SPLIT_DOWN\\n'; sleep 5")["structuredContent"]
+        assert sp_down["tab_id"]==tab_bg["tab_id"] and sp_down["direction"]=="down" and sp_down["focused"],sp_down
+        ws_sp2=m.tool("side2_list_spaces")["structuredContent"]
+        bg_tab2=[t for s in ws_sp2["spaces"] for t in s["tabs"] if t["tab_id"]==tab_bg["tab_id"]][0]
+        assert len(bg_tab2["panes"])==3 and bg_tab2["active_leaf"]==sp_down["leaf_index"],bg_tab2
+
+        # Close middle pane -> compacts tree to 2 leaves and terminates its PTY
+        cp=m.tool("side2_close_pane",session_id=sp_right["session_id"])["structuredContent"]
+        assert not cp["closed_tab"] and cp["remaining_leaves"]==2 and cp["closed_session_id"]==sp_right["session_id"],cp
+        ws_cp=m.tool("side2_list_spaces")["structuredContent"]
+        bg_tab3=[t for s in ws_cp["spaces"] for t in s["tabs"] if t["tab_id"]==tab_bg["tab_id"]][0]
+        assert len(bg_tab3["panes"])==2 and bg_tab3["active_leaf"] in {p["leaf_index"] for p in bg_tab3["panes"]},bg_tab3
+
+        # Close entire multi-pane tab
+        ct=m.tool("side2_close_tab",tab_id=tab_bg["tab_id"])["structuredContent"]
+        assert ct["tab_id"]==tab_bg["tab_id"] and set(ct["closed_sessions"])=={tab_bg["session_id"],sp_down["session_id"]},ct
+        ws_ct=m.tool("side2_list_spaces")["structuredContent"]
+        assert all(t["tab_id"]!=tab_bg["tab_id"] for s in ws_ct["spaces"] for t in s["tabs"]),ws_ct
+
+        # Close last leaf of a 1-pane tab -> closes tab
+        cp_last=m.tool("side2_close_pane",tab_id=tab_ed["tab_id"],leaf_index=0)["structuredContent"]
+        assert cp_last["closed_tab"] and cp_last["remaining_leaves"]==0,cp_last
+
+        # Multi-host Fleet MCP routing (primary -> peer1 over FleetMesh)
+        with instance(daemon,allow=True) as (peer_root,peer_sock,peer_ctl,peer_m,peer_n,_):
+            peer_cmd=[str(Path(daemon).resolve()),"ctl","--socket",str(peer_sock),"connect"]
+            spec_bytes=string("peer1")+string("Peer One")+string("")+u32(0)+u32(len(peer_cmd))+b"".join(string(c) for c in peer_cmd)+b"\x01"
+            n.call("FleetPeerUpsert",spec_bytes)
+            connected=False
+            for _ in range(100):
+                ls=m.tool("side2_list_spaces")["structuredContent"]
+                if any(h["id"]=="peer1" and h["state"]=="connected" for h in ls["fleet_hosts"]):
+                    connected=True; break
+                time.sleep(.02)
+            assert connected,ls
+
+            rsp=m.tool("side2_create_space",host="peer1",name="remote-proj",cwd=str(peer_root))["structuredContent"]
+            assert rsp["host"]=="peer1" and rsp["name"]=="remote-proj" and rsp["tab_id"]>0,rsp
+            rtab=m.tool("side2_create_tab",host="Peer One",space_name="remote-proj",title="RemoteJob",command="printf 'FLEET_MCP_OK\\n'; sleep 5")["structuredContent"]
+            assert rtab["host"]=="peer1" and rtab["title"]=="RemoteJob" and rtab["session_id"]>0,rtab
+
+            # Verify remote terminal output via host-routed side2_terminal_read
+            for _ in range(60):
+                rr=m.tool("side2_terminal_read",host="peer1",session_id=rtab["session_id"],max_rows=5)["structuredContent"]
+                if any("FLEET_MCP_OK" in line for line in rr["visible_lines"]): break
+                time.sleep(.02)
+            assert rr["host"]=="peer1" and any("FLEET_MCP_OK" in line for line in rr["visible_lines"]),rr
+
+            # Split, list, close pane, close tab remotely
+            rsplit=m.tool("side2_split_pane",host="peer1",session_id=rtab["session_id"],direction="down",command="printf 'RSPLIT\\n'; sleep 5")["structuredContent"]
+            assert rsplit["host"]=="peer1" and rsplit["tab_id"]==rtab["tab_id"],rsplit
+            rlist=m.tool("side2_list_spaces",host="peer1")["structuredContent"]
+            assert rlist["host"]=="peer1" and any(s["name"]=="remote-proj" for s in rlist["spaces"]),rlist
+            # Confirm primary did NOT receive remote-proj
+            assert all(s["name"]!="remote-proj" for s in m.tool("side2_list_spaces")["structuredContent"]["spaces"])
+            rcp=m.tool("side2_close_pane",host="peer1",session_id=rsplit["session_id"])["structuredContent"]
+            assert rcp["host"]=="peer1" and not rcp["closed_tab"] and rcp["remaining_leaves"]==1,rcp
+            rct=m.tool("side2_close_tab",host="peer1",tab_id=rtab["tab_id"])["structuredContent"]
+            assert rct["host"]=="peer1" and rct["tab_id"]==rtab["tab_id"],rct
+
+            # Unknown fleet host returns clean MCP tool error
+            bad_host=m.tool("side2_list_spaces",host="no-such-host")
+            assert bad_host["isError"] and "unknown fleet host" in bad_host["structuredContent"]["message"],bad_host
+    print("MCP registry, resources, tools, workspace/tab/pane lifecycle, fleet routing, and terminal policy verified")
 
 if __name__=="__main__": run(sys.argv[1])

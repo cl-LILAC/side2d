@@ -106,11 +106,11 @@ public:
   const LayoutSnapshot &layout() const { return layout_; }
   void layout_set(const std::string &);
   const WorkspaceState &workspace() const { return workspace_; }
-  SpaceState space_create(const SpaceCreate &);
+  SpaceState space_create(const SpaceCreate &, bool focus = false);
   SpaceState space_update(const SpaceUpdate &);
   void space_delete(SpaceId);
   const WorkspaceState &space_select(SpaceId);
-  TabState tab_create(const TabCreate &);
+  TabState tab_create(const TabCreate &, bool focus = true);
   TabState tab_update(const TabUpdate &);
   SpaceState tab_reorder(const TabReorder &);
   void tab_close(TabId);

@@ -2064,6 +2064,12 @@ class Server {
             mcp->rpc(c.cookie, c.bound_session_id, req->json, respond);
             continue;
           }
+          if (c.ready) {
+            if (auto req = std::get_if<McpRequest>(&packet.message)) {
+              mcp->rpc(c.cookie, c.bound_session_id, req->json, respond);
+              continue;
+            }
+          }
           if (c.ready && lsp->request(packet.message, respond))
             continue;
           if (c.ready && dispatch_async_holder(packet.message, respond))
@@ -2281,6 +2287,34 @@ public:
     sys_check(loop.fd >= 0 && signals.fd >= 0, "event loop");
     lsp = std::make_unique<Lsp>(store, loop.fd, std::move(commands),
                                 [this](auto &d) { emit(d); });
+    McpHostOps host_ops;
+    host_ops.create_space = [this](const SpaceCreate &req, bool focus) {
+      auto s = store.space_create(req, focus);
+      emit(WorkspaceStateUpdated{store.workspace()});
+      return s;
+    };
+    host_ops.create_tab = [this](const TabCreate &req, bool focus) {
+      TabCreate copy = req;
+      seed_pane_identities(copy.nodes);
+      auto t = store.tab_create(copy, focus);
+      emit(WorkspaceStateUpdated{store.workspace()});
+      return t;
+    };
+    host_ops.list_fleet_peers = [this]() {
+      return fleet ? fleet->list_peers() : FleetPeersListing{};
+    };
+    host_ops.local_host_label = [this]() {
+      return fleet ? fleet->local_label() : std::string("local");
+    };
+    host_ops.is_local_host = [this](const std::string &h) {
+      return fleet ? fleet->is_local_host(h) : (h.empty() || h == "local");
+    };
+    host_ops.call_fleet_peer = [this](const std::string &host, Message msg,
+                                      std::function<void(Message)> reply) {
+      if (!fleet)
+        throw Problem(ErrorCode::Io, "fleet mesh unavailable");
+      return fleet->call_peer(host, std::move(msg), std::move(reply));
+    };
     mcp = std::make_unique<Mcp>(
         id,
         [this](Message message) {
@@ -2292,7 +2326,8 @@ public:
         [this](SessionId sid, std::string bytes, bool append_cr,
                uint64_t delay_ms) {
           enqueue_terminal_send(sid, std::move(bytes), append_cr, delay_ms);
-        });
+        },
+        std::move(host_ops));
     watch(listener.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(signals.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(watcher.fd.fd, EPOLLIN, EPOLL_CTL_ADD);
@@ -2454,8 +2489,7 @@ public:
       lsp->tick();
       for (auto &[fd, c] : clients) {
         if (c.drop) {
-          if (c.bridge)
-            mcp->disconnected(c.cookie);
+          mcp->disconnected(c.cookie);
           if (c.fleet_bound && fleet)
             fleet->unbind_client(c.cookie);
           transcript_watcher.remove_client(c.cookie);
