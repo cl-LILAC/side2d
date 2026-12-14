@@ -1870,10 +1870,62 @@ void spaces(Fixture &f) {
   }
   check(found_keep, "found recovered agent tab");
 
+  // Verify human-readable workspace.json mirror exists and contains space/tab names
+  std::string state_dir = f.root + "/state";
+  {
+    std::ifstream jf(state_dir + "/workspace.json");
+    check(bool(jf), "workspace.json mirror written");
+    std::string raw((std::istreambuf_iterator<char>(jf)), {});
+    check(raw.find("\"side2-main\"") != std::string::npos &&
+              raw.find("\"Agent Split\"") != std::string::npos &&
+              raw.find("\"sess-abc-123\"") != std::string::npos,
+          "workspace.json contains readable space, tab and harness metadata");
+  }
+
+  // Corrupt binary workspace blob -> daemon must automatically recover from workspace.json
+  f.stop(SIGKILL);
+  {
+    std::ofstream bad(state_dir + "/workspace", std::ios::binary | std::ios::trunc);
+    bad << "CORRUPT_BINARY_BLOB";
+  }
+  f.start();
+  {
+    Client c3(f.socket);
+    auto ws_rec = c3.call<WorkspaceState>(WorkspaceGet{});
+    check(ws_rec.spaces.size() == 2 && ws_rec.tabs.size() == 2 &&
+              ws_rec.spaces[0].name == "side2-main" &&
+              ws_rec.active_space_id == s1_id,
+          "recovered workspace from workspace.json when binary blob corrupted");
+    bool rec_keep = false;
+    for (const auto &t : ws_rec.tabs) {
+      if (t.tab_id == t1_id && t.nodes.size() == 3 &&
+          t.nodes[1].keep.external_session_id == "sess-abc-123")
+        rec_keep = true;
+    }
+    check(rec_keep, "split tree and KeepSpec recovered from workspace.json");
+  }
+
+  // Corrupt BOTH binary workspace and workspace.json -> fall back to workspace.json.bak
+  f.stop(SIGKILL);
+  {
+    std::ofstream bad1(state_dir + "/workspace", std::ios::binary | std::ios::trunc);
+    bad1 << "CORRUPT_AGAIN";
+    std::ofstream bad2(state_dir + "/workspace.json", std::ios::trunc);
+    bad2 << "{broken json";
+  }
+  f.start();
+  {
+    Client c4(f.socket);
+    auto ws_bak = c4.call<WorkspaceState>(WorkspaceGet{});
+    check(!ws_bak.spaces.empty() && !ws_bak.tabs.empty(),
+          "recovered workspace from workspace.json.bak when both primary files corrupted");
+  }
+
   // Test TabClose & SpaceDelete
-  c2.call<Ack>(TabClose{t2_id});
-  c2.call<Ack>(SpaceDelete{s2_id});
-  auto ws_closed = c2.call<WorkspaceState>(WorkspaceGet{});
+  Client c5(f.socket);
+  c5.call<Ack>(TabClose{t2_id});
+  c5.call<Ack>(SpaceDelete{s2_id});
+  auto ws_closed = c5.call<WorkspaceState>(WorkspaceGet{});
   check(ws_closed.spaces.size() == 1 && ws_closed.tabs.size() == 1,
         "tab close and space delete");
 }

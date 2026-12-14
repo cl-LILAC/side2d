@@ -9,6 +9,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <nlohmann/json.hpp>
 #include <sys/stat.h>
 #include <utility>
 
@@ -55,6 +56,246 @@ void atomic_file(const fs::path &target,
     unlink(temp.c_str());
     throw;
   }
+}
+void check_labels(const std::vector<Label> &labels) {
+  if (labels.size() > 64)
+    throw Problem(ErrorCode::Limit, "too many labels");
+  for (const auto &l : labels) {
+    if (l.key.empty() || l.key.size() > 128 || l.value.size() > 1024 ||
+        !valid_utf8(l.key) || !valid_utf8(l.value))
+      throw Problem(ErrorCode::Invalid, "invalid label");
+  }
+}
+void check_nodes(const std::vector<SplitNode> &nodes) {
+  if (nodes.empty() || nodes.size() > 64)
+    throw Problem(ErrorCode::Invalid, "tab must contain 1..64 layout nodes");
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const auto &n = nodes[i];
+    if (n.is_split) {
+      if (n.first >= nodes.size() || n.second >= nodes.size() ||
+          n.first == i || n.second == i || n.first == n.second ||
+          n.ratio_milli < 50 || n.ratio_milli > 950)
+        throw Problem(ErrorCode::Invalid, "invalid split node");
+    } else {
+      if (!valid_utf8(n.pane_name) || !valid_utf8(n.keep.template_name) ||
+          !valid_utf8(n.keep.cwd) || !valid_utf8(n.keep.harness) ||
+          !valid_utf8(n.keep.external_session_id))
+        throw Problem(ErrorCode::Invalid, "invalid leaf metadata");
+    }
+  }
+}
+void check_meta(const std::string &meta) {
+  if (meta.size() > 65536 || !valid_utf8(meta))
+    throw Problem(ErrorCode::Invalid, "invalid UTF-8 metadata");
+}
+const char *pane_kind_str(PaneKind k) {
+  switch (k) {
+  case PaneKind::Terminal:
+    return "terminal";
+  case PaneKind::Editor:
+    return "editor";
+  case PaneKind::Custom:
+    return "custom";
+  }
+  return "terminal";
+}
+PaneKind parse_pane_kind(const std::string &s) {
+  if (s == "editor")
+    return PaneKind::Editor;
+  if (s == "custom")
+    return PaneKind::Custom;
+  return PaneKind::Terminal;
+}
+nlohmann::json workspace_to_json(const WorkspaceState &ws) {
+  using Json = nlohmann::json;
+  auto enc_labels = [](const std::vector<Label> &labels) {
+    Json arr = Json::array();
+    for (const auto &l : labels)
+      arr.push_back({{"key", l.key}, {"value", l.value}});
+    return arr;
+  };
+  Json spaces = Json::array();
+  for (const auto &s : ws.spaces) {
+    Json order = Json::array();
+    for (const auto &tid : s.tab_order)
+      order.push_back(tid.value);
+    spaces.push_back({{"space_id", s.space_id.value},
+                      {"name", s.name},
+                      {"cwd", s.cwd},
+                      {"active_tab_id", s.active_tab_id.value},
+                      {"tab_order", std::move(order)},
+                      {"labels", enc_labels(s.labels)},
+                      {"meta_json", s.meta_json}});
+  }
+  Json tabs = Json::array();
+  for (const auto &t : ws.tabs) {
+    Json nodes = Json::array();
+    for (const auto &n : t.nodes) {
+      if (n.is_split) {
+        nodes.push_back({{"is_split", true},
+                         {"vertical", n.vertical},
+                         {"ratio_milli", n.ratio_milli},
+                         {"first", n.first},
+                         {"second", n.second}});
+      } else {
+        Json jn = {{"is_split", false},
+                   {"kind", pane_kind_str(n.kind)},
+                   {"session_id", n.session_id.value},
+                   {"buffer_id", n.buffer_id.value},
+                   {"pane_name", n.pane_name}};
+        if (n.kind == PaneKind::Terminal || n.keep.enabled ||
+            !n.keep.cwd.empty() || !n.keep.harness.empty() ||
+            !n.keep.external_session_id.empty()) {
+          jn["keep"] = {{"enabled", n.keep.enabled},
+                        {"template_name", n.keep.template_name},
+                        {"cwd", n.keep.cwd},
+                        {"argv", n.keep.argv},
+                        {"harness", n.keep.harness},
+                        {"external_session_id", n.keep.external_session_id}};
+        }
+        nodes.push_back(std::move(jn));
+      }
+    }
+    tabs.push_back({{"tab_id", t.tab_id.value},
+                    {"space_id", t.space_id.value},
+                    {"title", t.title},
+                    {"pinned", t.pinned},
+                    {"active_leaf", t.active_leaf},
+                    {"nodes", std::move(nodes)},
+                    {"labels", enc_labels(t.labels)},
+                    {"meta_json", t.meta_json}});
+  }
+  return {{"version", 1},
+          {"workspace_rev", ws.workspace_rev},
+          {"active_space_id", ws.active_space_id.value},
+          {"spaces", std::move(spaces)},
+          {"tabs", std::move(tabs)}};
+}
+WorkspaceState workspace_from_json(const nlohmann::json &j) {
+  if (!j.is_object())
+    throw Problem(ErrorCode::Invalid, "workspace JSON must be an object");
+  auto dec_labels = [](const nlohmann::json &obj) {
+    std::vector<Label> out;
+    if (!obj.contains("labels") || !obj["labels"].is_array())
+      return out;
+    for (const auto &el : obj["labels"]) {
+      if (!el.is_object())
+        continue;
+      Label l{el.value("key", std::string{}), el.value("value", std::string{})};
+      if (!l.key.empty())
+        out.push_back(std::move(l));
+    }
+    check_labels(out);
+    return out;
+  };
+  WorkspaceState ws;
+  ws.workspace_rev = j.value("workspace_rev", uint64_t{0});
+  ws.active_space_id = {j.value("active_space_id", uint64_t{0})};
+  std::map<SpaceId, std::string> space_cwds;
+  if (j.contains("spaces")) {
+    if (!j["spaces"].is_array() || j["spaces"].size() > 64)
+      throw Problem(ErrorCode::Invalid, "invalid spaces array in workspace JSON");
+    for (const auto &js : j["spaces"]) {
+      if (!js.is_object())
+        throw Problem(ErrorCode::Invalid, "invalid space entry in workspace JSON");
+      SpaceState s;
+      s.space_id = {js.at("space_id").get<uint64_t>()};
+      s.name = js.at("name").get<std::string>();
+      s.cwd = js.value("cwd", std::string{});
+      s.active_tab_id = {js.value("active_tab_id", uint64_t{0})};
+      if (!s.space_id.value || s.name.empty() || s.name.size() > 256 ||
+          !valid_utf8(s.name) || s.cwd.size() > 4096 || !valid_utf8(s.cwd))
+        throw Problem(ErrorCode::Invalid, "invalid space metadata in workspace JSON");
+      if (js.contains("tab_order") && js["tab_order"].is_array()) {
+        for (const auto &tid : js["tab_order"])
+          s.tab_order.push_back({tid.get<uint64_t>()});
+      }
+      s.labels = dec_labels(js);
+      s.meta_json = js.value("meta_json", std::string{});
+      check_meta(s.meta_json);
+      space_cwds[s.space_id] = s.cwd;
+      ws.spaces.push_back(std::move(s));
+    }
+  }
+  if (j.contains("tabs")) {
+    if (!j["tabs"].is_array() || j["tabs"].size() > 512)
+      throw Problem(ErrorCode::Invalid, "invalid tabs array in workspace JSON");
+    for (const auto &jt : j["tabs"]) {
+      if (!jt.is_object())
+        throw Problem(ErrorCode::Invalid, "invalid tab entry in workspace JSON");
+      TabState t;
+      t.tab_id = {jt.at("tab_id").get<uint64_t>()};
+      t.space_id = {jt.at("space_id").get<uint64_t>()};
+      t.title = jt.at("title").get<std::string>();
+      t.pinned = jt.value("pinned", false);
+      t.active_leaf = jt.value("active_leaf", uint32_t{0});
+      if (!t.tab_id.value || !t.space_id.value || t.title.empty() ||
+          t.title.size() > 256 || !valid_utf8(t.title))
+        throw Problem(ErrorCode::Invalid, "invalid tab metadata in workspace JSON");
+      if (jt.contains("nodes") && jt["nodes"].is_array() && !jt["nodes"].empty()) {
+        for (const auto &jn : jt["nodes"]) {
+          SplitNode n;
+          n.is_split = jn.value("is_split", false);
+          if (n.is_split) {
+            n.vertical = jn.value("vertical", true);
+            n.ratio_milli = jn.value("ratio_milli", uint32_t{500});
+            n.first = jn.value("first", uint32_t{0});
+            n.second = jn.value("second", uint32_t{0});
+          } else {
+            n.kind = parse_pane_kind(jn.value("kind", std::string("terminal")));
+            n.session_id = {jn.value("session_id", uint64_t{0})};
+            n.buffer_id = {jn.value("buffer_id", uint64_t{0})};
+            n.pane_name = jn.value("pane_name", std::string{});
+            if (jn.contains("keep") && jn["keep"].is_object()) {
+              const auto &jk = jn["keep"];
+              n.keep.enabled = jk.value("enabled", false);
+              n.keep.template_name = jk.value("template_name", std::string{});
+              n.keep.cwd = jk.value("cwd", std::string{});
+              if (jk.contains("argv") && jk["argv"].is_array()) {
+                for (const auto &arg : jk["argv"])
+                  n.keep.argv.push_back(arg.get<std::string>());
+              }
+              n.keep.harness = jk.value("harness", std::string{});
+              n.keep.external_session_id =
+                  jk.value("external_session_id", std::string{});
+            }
+          }
+          t.nodes.push_back(std::move(n));
+        }
+      } else {
+        SplitNode leaf;
+        leaf.is_split = false;
+        leaf.kind = PaneKind::Terminal;
+        leaf.keep.enabled = true;
+        leaf.keep.template_name = "shell";
+        leaf.keep.cwd = space_cwds[t.space_id];
+        t.nodes.push_back(std::move(leaf));
+      }
+      check_nodes(t.nodes);
+      if (t.active_leaf >= t.nodes.size())
+        t.active_leaf = 0;
+      t.labels = dec_labels(jt);
+      t.meta_json = jt.value("meta_json", std::string{});
+      check_meta(t.meta_json);
+      ws.tabs.push_back(std::move(t));
+    }
+  }
+  return ws;
+}
+void write_workspace_json(const fs::path &target, const WorkspaceState &ws) {
+  std::string text = workspace_to_json(ws).dump(2) + "\n";
+  atomic_file(target, [&](int fd) {
+    write_all(fd, {reinterpret_cast<const uint8_t *>(text.data()), text.size()});
+  });
+}
+std::optional<WorkspaceState> load_workspace_json(const fs::path &source) {
+  std::ifstream in(source);
+  if (!in)
+    return std::nullopt;
+  std::string raw((std::istreambuf_iterator<char>(in)), {});
+  if (raw.empty() || raw.size() > 8 * 1024 * 1024)
+    return std::nullopt;
+  return workspace_from_json(nlohmann::json::parse(raw));
 }
 std::array<uint8_t, 32> sha256_bytes(std::string_view bytes) {
   static constexpr uint32_t k[] = {
@@ -597,6 +838,8 @@ Store::Store(std::string directory) : dir(std::move(directory)) {
     layout_ = {};
     quarantine(dir + "/layout", "layout", e.what());
   }
+  bool ws_loaded = false;
+  bool ws_loaded_from_json = false;
   try {
     std::ifstream ws_file(dir + "/workspace", std::ios::binary);
     if (ws_file) {
@@ -608,18 +851,60 @@ Store::Store(std::string directory) : dir(std::move(directory)) {
           ws_file.peek() != EOF)
         throw Problem(ErrorCode::Io, "truncated stored workspace");
       workspace_ = std::get<WorkspaceState>(decode(data).message);
-      for (const auto &s : workspace_.spaces)
-        next_space = std::max(next_space, s.space_id.value + 1);
-      for (const auto &t : workspace_.tabs) {
-        next_tab = std::max(next_tab, t.tab_id.value + 1);
-        for (const auto &n : t.nodes)
-          if (!n.is_split && n.kind == PaneKind::Terminal && n.session_id.value)
-            next_session_ = std::max(next_session_, n.session_id.value + 1);
-      }
+      ws_loaded = true;
     }
   } catch (const std::exception &e) {
     workspace_ = {};
     quarantine(dir + "/workspace", "workspace", e.what());
+  }
+  if (!ws_loaded) {
+    for (const char *cand : {"workspace.json", "workspace.json.bak"}) {
+      fs::path p = fs::path(dir) / cand;
+      if (!fs::exists(p))
+        continue;
+      try {
+        if (auto recovered = load_workspace_json(p)) {
+          if (recovered->spaces.empty() && std::string_view(cand) == "workspace.json" &&
+              fs::exists(fs::path(dir) / "workspace.json.bak"))
+            continue;
+          workspace_ = std::move(*recovered);
+          ws_loaded = true;
+          ws_loaded_from_json = true;
+          std::cerr << "side2d: recovered workspace from " << cand << " ("
+                    << workspace_.spaces.size() << " spaces, "
+                    << workspace_.tabs.size() << " tabs)\n";
+          break;
+        }
+      } catch (const std::exception &e) {
+        std::cerr << "side2d: failed to read " << cand << ": " << e.what()
+                  << "\n";
+      }
+    }
+  }
+  for (const auto &s : workspace_.spaces)
+    next_space = std::max(next_space, s.space_id.value + 1);
+  for (const auto &t : workspace_.tabs) {
+    next_tab = std::max(next_tab, t.tab_id.value + 1);
+    for (const auto &n : t.nodes)
+      if (!n.is_split && n.kind == PaneKind::Terminal && n.session_id.value)
+        next_session_ = std::max(next_session_, n.session_id.value + 1);
+  }
+  if (ws_loaded_from_json) {
+    try {
+      auto bytes = encode({{}, workspace_});
+      atomic_file(dir + "/workspace", [&](int fd) { write_all(fd, bytes); });
+    } catch (const std::exception &e) {
+      std::cerr << "side2d: failed to re-sync binary workspace: " << e.what()
+                << "\n";
+    }
+  } else if (ws_loaded && !workspace_.spaces.empty() &&
+             !fs::exists(fs::path(dir) / "workspace.json")) {
+    try {
+      write_workspace_json(fs::path(dir) / "workspace.json", workspace_);
+    } catch (const std::exception &e) {
+      std::cerr << "side2d: failed to initialize workspace.json: " << e.what()
+                << "\n";
+    }
   }
   try {
     load_session_seq();
@@ -935,43 +1220,18 @@ void Store::layout_set(const std::string &blob) {
   atomic_file(dir + "/layout", [&](int fd) { write_all(fd, bytes); });
   layout_ = std::move(next);
 }
-namespace {
-void check_labels(const std::vector<Label> &labels) {
-  if (labels.size() > 64)
-    throw Problem(ErrorCode::Limit, "too many labels");
-  for (const auto &l : labels) {
-    if (l.key.empty() || l.key.size() > 128 || l.value.size() > 1024 ||
-        !valid_utf8(l.key) || !valid_utf8(l.value))
-      throw Problem(ErrorCode::Invalid, "invalid label");
-  }
-}
-void check_nodes(const std::vector<SplitNode> &nodes) {
-  if (nodes.empty() || nodes.size() > 64)
-    throw Problem(ErrorCode::Invalid, "tab must contain 1..64 layout nodes");
-  for (size_t i = 0; i < nodes.size(); ++i) {
-    const auto &n = nodes[i];
-    if (n.is_split) {
-      if (n.first >= nodes.size() || n.second >= nodes.size() ||
-          n.first == i || n.second == i || n.first == n.second ||
-          n.ratio_milli < 50 || n.ratio_milli > 950)
-        throw Problem(ErrorCode::Invalid, "invalid split node");
-    } else {
-      if (!valid_utf8(n.pane_name) || !valid_utf8(n.keep.template_name) ||
-          !valid_utf8(n.keep.cwd) || !valid_utf8(n.keep.harness) ||
-          !valid_utf8(n.keep.external_session_id))
-        throw Problem(ErrorCode::Invalid, "invalid leaf metadata");
-    }
-  }
-}
-void check_meta(const std::string &meta) {
-  if (meta.size() > 65536 || !valid_utf8(meta))
-    throw Problem(ErrorCode::Invalid, "invalid UTF-8 metadata");
-}
-} // namespace
 void Store::commit_workspace(WorkspaceState next) {
   ++next.workspace_rev;
   auto bytes = encode({{}, next});
   atomic_file(dir + "/workspace", [&](int fd) { write_all(fd, bytes); });
+  try {
+    if (!workspace_.spaces.empty())
+      write_workspace_json(fs::path(dir) / "workspace.json.bak", workspace_);
+    write_workspace_json(fs::path(dir) / "workspace.json", next);
+  } catch (const std::exception &e) {
+    std::cerr << "side2d: failed to write workspace.json mirror: " << e.what()
+              << "\n";
+  }
   workspace_ = std::move(next);
 }
 SpaceState Store::space_create(const SpaceCreate &req, bool focus) {
