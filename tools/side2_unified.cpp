@@ -1,3 +1,4 @@
+#include "tools/tui.hpp"
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -20,7 +21,8 @@ void print_help() {
       << "Usage:\n"
       << "  side2d [daemon] [opts...]        Run headless daemon (default)\n"
       << "  side2d hold [opts...] -- <cmd>   Run detached terminal holder\n"
-      << "  side2d ui [launch] [--gui] ...   Launch Vulkan desktop client\n"
+      << "  side2d ui [launch] [--gui|--tui] Launch Vulkan GUI or console TUI\n"
+      << "  side2d tui [opts...] [sid]       Launch console TUI (no Vulkan/Wayland)\n"
       << "  side2d ctl <subcmd> ...          Run CLI / MCP / SSH bridge\n"
       << "  side2d connect | mcp | status | space | tab | run | read | send | "
          "interrupt | register-session | ws-serve\n\n"
@@ -42,12 +44,34 @@ bool is_ctl_subcmd(std::string_view s) {
 int main(int argc, char **argv) {
   std::string prog =
       argc > 0 ? std::filesystem::path(argv[0]).filename().string() : "side2d";
+  if (prog == "side2") {
+    bool want_tui = false;
+    std::vector<char *> fwd;
+    fwd.push_back(argv[0]);
+    for (int i = 1; i < argc; ++i) {
+      if (std::string_view(argv[i]) == "--tui")
+        want_tui = true;
+      else
+        fwd.push_back(argv[i]);
+    }
+    if (want_tui)
+      return side2::side2_tui_main(int(fwd.size()), fwd.data());
 #ifdef SIDE2_BUILD_CLIENT
-  if (prog == "side2")
     return side2_client_main(argc, argv);
+#else
+    return side2::side2_tui_main(argc, argv);
 #endif
-  if (prog == "side2ctl")
+  }
+  if (prog == "side2ctl") {
+    if (argc >= 2 && std::string_view(argv[1]) == "tui") {
+      std::vector<char *> fwd;
+      fwd.push_back(argv[0]);
+      for (int i = 2; i < argc; ++i)
+        fwd.push_back(argv[i]);
+      return side2::side2_tui_main(int(fwd.size()), fwd.data());
+    }
     return side2_ctl_main(argc, argv);
+  }
 
   if (argc < 2)
     return side2_daemon_main(argc, argv);
@@ -81,11 +105,15 @@ int main(int argc, char **argv) {
   if (is_ctl_subcmd(cmd)) {
     return side2_ctl_main(argc, argv);
   }
+  if (cmd == "tui") {
+    std::vector<char *> fwd;
+    fwd.push_back(argv[0]);
+    for (int i = 2; i < argc; ++i)
+      fwd.push_back(argv[i]);
+    return side2::side2_tui_main(int(fwd.size()), fwd.data());
+  }
   if (cmd == "ui") {
-#ifndef SIDE2_BUILD_CLIENT
-    std::cerr << "side2d: built without GUI client support\n";
-    return 1;
-#else
+    bool want_tui = false;
     std::vector<char *> fwd;
     fwd.push_back(argv[0]);
     int i = 2;
@@ -96,12 +124,17 @@ int main(int argc, char **argv) {
       if (a == "--gui")
         continue;
       if (a == "--tui") {
-        std::cerr << "side2d: --tui frontend is planned for a future pass; use "
-                     "--gui for now\n";
-        return 1;
+        want_tui = true;
+        continue;
       }
       fwd.push_back(argv[i]);
     }
+    if (want_tui)
+      return side2::side2_tui_main(int(fwd.size()), fwd.data());
+#ifndef SIDE2_BUILD_CLIENT
+    std::cerr << "side2d: built without GUI client support (try: side2d tui)\n";
+    return 1;
+#else
     return side2_client_main(int(fwd.size()), fwd.data());
 #endif
   }

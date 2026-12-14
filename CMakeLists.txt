@@ -56,7 +56,7 @@ add_executable(side2d
   daemon/holder.cpp daemon/syntax.cpp daemon/search.cpp daemon/watcher.cpp
   daemon/transcript_watch.cpp daemon/fleet.cpp
   daemon/lsp.cpp daemon/mcp.cpp daemon/lua_daemon.cpp
-  tools/side2ctl.cpp tools/mcp_bridge.cpp tools/ws_bridge.cpp)
+  tools/side2ctl.cpp tools/mcp_bridge.cpp tools/ws_bridge.cpp tools/tui.cpp)
 target_compile_definitions(side2d PRIVATE SIDE2_UNIFIED_BINARY=1)
 
 find_package(PkgConfig REQUIRED)
@@ -89,7 +89,7 @@ if(BUILD_TESTING)
     add_test(NAME lua_indicators_and_resume COMMAND "${SIDE2_TEST_LUAJIT}" tests/indicators_and_resume.lua)
     set_tests_properties(lua_indicators_and_resume PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" ENVIRONMENT "SIDE2_NO_USER_CONFIG=1")
   endif()
-  foreach(suite mcp_server mcp_benchmark cli_and_resume phone_ws_test)
+  foreach(suite mcp_server mcp_benchmark cli_and_resume phone_ws_test tui_test)
     add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:side2d>)
     set_tests_properties(${suite} PROPERTIES TIMEOUT 40 ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
   endforeach()
