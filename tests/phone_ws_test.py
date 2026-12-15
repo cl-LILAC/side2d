@@ -432,7 +432,25 @@ def check_bridge(port, sid, m, transcript, root, ctl, sock):
             and x["cols"] == 60 and x["rows"] == 20, timeout=10, what="resized frame")
     assert ws.request(16, "terminal.detach", session_id=sid)["ok"]
 
-    # 7. transcripts (daemon rev-3 TranscriptFind / TranscriptTail)
+    # 7. transcripts (daemon rev-3 TranscriptFind / TranscriptTail) & terminal.scrollback
+    bad_sb = ws.request(169, "terminal.scrollback")
+    assert not bad_sb["ok"] and bad_sb["error"]["code"] == "bad_request", bad_sb
+    assert ws.request(168, "terminal.attach", session_id=sid)["ok"]
+    assert ws.request(167, "terminal.input", session_id=sid,
+                      text="i=1; while [ $i -le 40 ]; do echo SB_SINGLE_$i; i=$((i+1)); done\r")["ok"]
+    ws.wait(
+        lambda x: x.get("type") in ("terminal.snapshot", "terminal.diff")
+        and any("SB_SINGLE_40" in row.get("text", "") for row in x.get("lines", [])),
+        what="SB_SINGLE_40",
+    )
+    sb = ws.request(166, "terminal.scrollback", session_id=sid, start_row=0, max_rows=200)
+    assert sb["ok"] and sb["result"]["session_id"] == sid and sb["result"]["start_row"] == 0, sb
+    assert sb["result"]["total"] >= 10 and len(sb["result"]["lines"]) >= 10, sb
+    assert any("SB_SINGLE_1" in row["text"] for row in sb["result"]["lines"]), sb
+    sb_page = ws.request(165, "terminal.scrollback", session_id=sid, start_row=1, max_rows=3)
+    assert sb_page["ok"] and sb_page["result"]["start_row"] == 1 and len(sb_page["result"]["lines"]) == 3, sb_page
+    assert ws.request(164, "terminal.detach", session_id=sid)["ok"]
+
     r = ws.request(17, "transcript.find", session_id=sid)  # plain shell: no harness transcript
     assert r["ok"] and r["result"]["found"] is False, r
     r = ws.request(170, "transcript.find", harness="claude", cwd="/work")
@@ -580,6 +598,18 @@ def check_fleet(port, local_sid, alpha_sid, m_alpha, root):
     assert ws.request(9, "terminal.attach", host="alpha", session_id=alpha_sid)["ok"]
     if not any(alpha_attention_cleared(e) for e in ws.events):
         ws.wait(alpha_attention_cleared, what="alpha attention cleared by terminal.attach")
+    # Fleet terminal.scrollback
+    assert ws.request(91, "terminal.input", host="alpha", session_id=alpha_sid,
+                      text="i=1; while [ $i -le 40 ]; do echo SB_FLEET_$i; i=$((i+1)); done\r")["ok"]
+    ws.wait(
+        lambda x: x.get("type") in ("terminal.snapshot", "terminal.diff")
+        and x.get("host") == "alpha"
+        and any("SB_FLEET_40" in row.get("text", "") for row in x.get("lines", [])),
+        what="SB_FLEET_40",
+    )
+    fsb = ws.request(92, "terminal.scrollback", host="alpha", session_id=alpha_sid, start_row=0, max_rows=200)
+    assert fsb["ok"] and fsb["result"]["host"] == "alpha" and fsb["result"]["session_id"] == alpha_sid, fsb
+    assert fsb["result"]["total"] >= 10 and any("SB_FLEET_1" in row["text"] for row in fsb["result"]["lines"]), fsb
     assert ws.request(10, "terminal.detach", host="alpha", session_id=alpha_sid)["ok"]
     check_creation(port, ws, root, host="alpha")
     ws.close()

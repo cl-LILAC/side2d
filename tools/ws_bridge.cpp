@@ -388,6 +388,20 @@ json row_json(const Row &row) {
   return {{"y", row.y}, {"text", text}, {"runs", runs}};
 }
 
+json scrollback_json(const ScrollbackRows &sr, uint32_t start_row,
+                     const std::string &host = {}) {
+  json lines = json::array();
+  for (const auto &r : sr.rows)
+    lines.push_back(row_json(r));
+  json out{{"session_id", sr.session_id.value},
+           {"total", sr.total},
+           {"start_row", start_row},
+           {"lines", std::move(lines)}};
+  if (!host.empty())
+    out["host"] = host;
+  return out;
+}
+
 json frame_json(const TerminalFrame &f) {
   json lines = json::array();
   for (const auto &r : f.changed)
@@ -2220,6 +2234,18 @@ void Server::handle_json(Conn &c, std::string_view text) {
       c.policy.erase(sid);
       simple(TerminalClose{SessionId{sid}, int32_t(sig)},
              [sid](Message &) -> json { return {{"session_id", sid}}; });
+    } else if (type == "terminal.scrollback") {
+      auto sid = u64("session_id");
+      if (!sid) {
+        fail(c, type, id, "bad_request", "session_id is required");
+        return;
+      }
+      auto start_row = uint32_t(std::min<uint64_t>(u64("start_row", 0), UINT32_MAX));
+      auto max_rows = uint32_t(std::clamp<uint64_t>(u64("max_rows", 200), 1, 512));
+      simple(TerminalScrollbackRead{{sid}, start_row, max_rows},
+             [start_row](Message &reply) -> json {
+               return scrollback_json(std::get<ScrollbackRows>(reply), start_row);
+             });
     } else if (type == "tab.close") {
       auto tid = u64("tab_id");
       if (!tid) {
@@ -3376,6 +3402,32 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
             else
               respond(conn, jb.request, jb.id,
                       {{"host", uname}, {"session_id", sid}});
+          });
+    } else if (type == "terminal.scrollback") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      uint64_t sid = u64("session_id");
+      if (!sid) {
+        fail(c, type, id, "bad_request", "session_id is required");
+        return;
+      }
+      auto start_row = uint32_t(std::min<uint64_t>(u64("start_row", 0), UINT32_MAX));
+      auto max_rows = uint32_t(std::clamp<uint64_t>(u64("max_rows", 200), 1, 512));
+      std::string uname = u->spec.name;
+      upstream_job(
+          *u, type, id, {TerminalScrollbackRead{{sid}, start_row, max_rows}},
+          [this, cid, uname, start_row](Job &jb) {
+            auto cit = conns.find(cid);
+            if (cit == conns.end() || cit->second->dead)
+              return;
+            auto &conn = *cit->second;
+            if (jb.failed[0])
+              fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
+            else
+              respond(conn, jb.request, jb.id,
+                      scrollback_json(std::get<ScrollbackRows>(jb.parts[0]),
+                                      start_row, uname));
           });
     } else if (type == "terminal.input" || type == "terminal.paste") {
       auto *u = target_upstream();
