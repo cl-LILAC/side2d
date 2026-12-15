@@ -109,14 +109,54 @@ bool contains_ci(std::string_view hay, std::string_view needle) {
   return to_lower(hay).find(to_lower(needle)) != std::string::npos;
 }
 
-bool has_braille_spinner(std::string_view s) {
-  // UTF-8 Braille patterns U+2800..U+28FF: E2 A0 80 .. E2 A3 BF
-  for (size_t i = 0; i + 2 < s.size(); ++i) {
-    uint8_t b0 = uint8_t(s[i]), b1 = uint8_t(s[i + 1]);
-    if (b0 == 0xE2 && b1 >= 0xA0 && b1 <= 0xA3)
-      return true;
+bool starts_with_ci(std::string_view s, std::string_view prefix) {
+  if (s.size() < prefix.size())
+    return false;
+  return to_lower(s.substr(0, prefix.size())) == to_lower(prefix);
+}
+
+bool starts_with_braille_spinner(std::string_view s) {
+  // Real terminal spinner lines start with a single Braille glyph (U+2800..U+28FF:
+  // UTF-8 E2 A0 80 .. E2 A3 BF) followed by whitespace or end-of-line.
+  // Require start-of-line so Braille glyphs quoted inside reply prose never
+  // latch screen:working.
+  if (s.size() < 3)
+    return false;
+  uint8_t b0 = uint8_t(s[0]), b1 = uint8_t(s[1]);
+  if (b0 != 0xE2 || b1 < 0xA0 || b1 > 0xA3)
+    return false;
+  if (s.size() == 3)
+    return true;
+  unsigned char next = static_cast<unsigned char>(s[3]);
+  return next == ' ' || next == '\t';
+}
+
+bool is_horizontal_rule(std::string_view s) {
+  if (s.size() < 6)
+    return false;
+  size_t glyphs = 0;
+  for (size_t i = 0; i < s.size();) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c == '-' || c == '_' || c == '=' || c == ' ') {
+      if (c != ' ')
+        ++glyphs;
+      ++i;
+      continue;
+    }
+    // UTF-8 box-drawing horizontal rules: ─ (E2 94 80), ━ (E2 94 81),
+    // ┄..┉ (E2 94 84..89), ═ (E2 95 90), ‾ (E2 80 BE)
+    if (i + 2 < s.size() && c == 0xE2) {
+      uint8_t b1 = uint8_t(s[i + 1]), b2 = uint8_t(s[i + 2]);
+      if ((b1 == 0x94 && (b2 == 0x80 || b2 == 0x81 || (b2 >= 0x84 && b2 <= 0x8B))) ||
+          (b1 == 0x95 && b2 == 0x90) || (b1 == 0x80 && b2 == 0xBE)) {
+        ++glyphs;
+        i += 3;
+        continue;
+      }
+    }
+    return false;
   }
-  return false;
+  return glyphs >= 4;
 }
 
 std::filesystem::path proc(pid_t pid) {
@@ -762,10 +802,68 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
   }
 
   if (known_harness) {
-    for (const auto &line : recent) {
-      if (has_braille_spinner(line) || contains_ci(line, "esc to interrupt") ||
-          contains_ci(line, "thinking…") || contains_ci(line, "thinking...") ||
-          contains_ci(line, "working…") || contains_ci(line, "working...")) {
+    // Only inspect the bottom status/prompt chrome (<= 6 non-empty lines) so
+    // prose above the input separator mentioning spinners or "thinking..."
+    // cannot pin screen:working.
+    const size_t chrome_n = std::min<size_t>(recent.size(), 6);
+    bool has_rule = false;
+    bool has_shortcuts_footer = false;
+    for (size_t i = 0; i < chrome_n; ++i) {
+      if (is_horizontal_rule(recent[i]))
+        has_rule = true;
+      if (i < 4 && (contains_ci(recent[i], "? for shortcuts") ||
+                    contains_ci(recent[i], "shift+tab") ||
+                    contains_ci(recent[i], "ctrl+c to exit")))
+        has_shortcuts_footer = true;
+    }
+
+    auto is_idle_prompt_line = [&](std::string_view line) -> bool {
+      if (line.starts_with("❯") || line.starts_with("›") ||
+          line.starts_with("codex>") || line.starts_with("agy>") ||
+          contains_ci(line, "try \""))
+        return true;
+      // Antigravity (`agy`) renders a plain ASCII `>` prompt between horizontal
+      // rules with `? for shortcuts` in the footer.
+      if ((line == ">" || line.starts_with("> ")) &&
+          (has_rule || has_shortcuts_footer))
+        return true;
+      return false;
+    };
+
+    // Locate any visible idle prompt in the bottom 5 lines first, and track
+    // whether the live chrome explicitly shows `esc to interrupt`.
+    std::optional<size_t> prompt_idx;
+    for (size_t i = 0; i < std::min<size_t>(recent.size(), 5); ++i) {
+      if (is_idle_prompt_line(recent[i])) {
+        prompt_idx = i;
+        break;
+      }
+    }
+
+    // Find the upper horizontal rule framing the input box (if any) so prose
+    // printed above the input box is ignored when idle.
+    std::optional<size_t> upper_rule_idx;
+    if (prompt_idx) {
+      for (size_t i = *prompt_idx + 1; i < chrome_n; ++i) {
+        if (is_horizontal_rule(recent[i])) {
+          upper_rule_idx = i;
+          break;
+        }
+      }
+    }
+
+    for (size_t i = 0; i < chrome_n; ++i) {
+      const auto &line = recent[i];
+      bool explicit_interrupt = contains_ci(line, "esc to interrupt");
+      // Ignore prose sitting strictly above the input box's upper rule unless
+      // it carries the explicit live `esc to interrupt` status hint.
+      if (upper_rule_idx && i > *upper_rule_idx && !explicit_interrupt)
+        continue;
+      if (starts_with_braille_spinner(line) || explicit_interrupt ||
+          starts_with_ci(line, "thinking…") ||
+          starts_with_ci(line, "thinking...") ||
+          starts_with_ci(line, "working…") ||
+          starts_with_ci(line, "working...")) {
         screen_state = AgentState::Working;
         screen_source = "screen:working";
         screen_detail = line.size() > 96 ? line.substr(0, 96) : line;
@@ -773,17 +871,13 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
         return;
       }
     }
-    for (size_t i = 0; i < std::min<size_t>(recent.size(), 4); ++i) {
-      const auto &line = recent[i];
-      if (line.starts_with("❯") || line.starts_with("›") ||
-          line.starts_with("codex>") || line.starts_with("agy>") ||
-          contains_ci(line, "try \"")) {
-        screen_state = AgentState::Idle;
-        screen_source = "screen:prompt";
-        screen_detail = "Ready for input";
-        recompute();
-        return;
-      }
+
+    if (prompt_idx) {
+      screen_state = AgentState::Idle;
+      screen_source = "screen:prompt";
+      screen_detail = "Ready for input";
+      recompute();
+      return;
     }
   }
 

@@ -2224,6 +2224,47 @@ void agent_status(Fixture &f) {
     tr.apply_report({SessionId{7}, AgentState::Idle, "osc7501", "stale", "", "",
                      3});
     check(tr.status().state == AgentState::Working, "stale seq rejected");
+
+    // Screen classifier: Braille glyphs in reply prose must NOT pin Working,
+    // and Antigravity (`agy`) plain `>` prompt + `? for shortcuts` must resolve Idle.
+    {
+      AgentStatusTracker agy(SessionId{9});
+      agy.set_identity("agy", "agy-1");
+      agy.observe_screen({
+          "Implemented animated Braille spinner (⠋..⠏) and thinking... preview.",
+          "────────────────────────────────────────────────────────",
+          "> ",
+          "────────────────────────────────────────────────────────",
+          "? for shortcuts   gemini-4",
+      });
+      check(agy.status().state == AgentState::Idle &&
+                agy.status().source == "screen:prompt",
+            "agy idle prompt beats Braille glyphs in reply prose");
+
+      agy.observe_screen({
+          "Previous reply text",
+          "⠋ Running Bash · ./gradlew test (esc to interrupt)",
+          "────────────────────────────────────────────────────────",
+          "> ",
+          "────────────────────────────────────────────────────────",
+          "? for shortcuts",
+      });
+      check(agy.status().state == AgentState::Working &&
+                agy.status().source == "screen:working",
+            "real leading Braille spinner + esc to interrupt sets Working");
+
+      // Prose above the upper rule starting with Braille must not pin Working when idle
+      agy.observe_screen({
+          "⠋ example spinner line in docs",
+          "────────────────────────────────────────────────────────",
+          ">",
+          "────────────────────────────────────────────────────────",
+          "? for shortcuts",
+      });
+      check(agy.status().state == AgentState::Idle &&
+                agy.status().source == "screen:prompt",
+            "Braille line above upper input rule ignored when idle");
+    }
   }
 
   // 2. End-to-end daemon OSC 7501 + AgentReport + side2ctl --safe & hook-install

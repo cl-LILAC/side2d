@@ -2009,11 +2009,16 @@ void Server::handle_json(Conn &c, std::string_view text) {
         fail(c, type, id, "bad_request", "sizing_policy must be desktop-primary or follow-active");
         return;
       }
+      bool clear_flags =
+          !(j.contains("clear_flags") && j["clear_flags"].is_boolean()) ||
+          j["clear_flags"].get<bool>();
       std::vector<Message> parts{TerminalAttach{{sid}, {0}}};
       uint16_t cols = uint16_t(u64("cols")), rows = uint16_t(u64("rows"));
       if (policy == "follow-active" && cols >= 2 && rows >= 2 && cols <= 1000 && rows <= 1000)
         parts.push_back(TerminalResize{{sid}, cols, rows, uint16_t(u64("cell_w_px", 8)),
                                        uint16_t(u64("cell_h_px", 16))});
+      if (clear_flags)
+        parts.push_back(TerminalClearFlags{{sid}});
       job(c, type, id, std::move(parts), [this, &c, sid, policy](Job &jb) {
         if (jb.failed[0]) {
           fail(c, jb.request, jb.id, jb.err_code, jb.err_msg);
@@ -2032,6 +2037,15 @@ void Server::handle_json(Conn &c, std::string_view text) {
       uint64_t sid = u64("session_id");
       c.policy.erase(sid);
       simple(TerminalDetach{{sid}}, ack);
+    } else if (type == "terminal.clear_flags") {
+      uint64_t sid = u64("session_id");
+      if (!sid) {
+        fail(c, type, id, "bad_request", "session_id is required");
+        return;
+      }
+      simple(TerminalClearFlags{{sid}}, [sid](Message &) -> json {
+        return {{"session_id", sid}};
+      });
     } else if (type == "terminal.input" || type == "terminal.paste") {
       uint64_t sid = u64("session_id");
       std::string text = str("text");
@@ -3253,11 +3267,16 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
         fail(c, type, id, "bad_request", "sizing_policy must be desktop-primary or follow-active");
         return;
       }
+      bool clear_flags =
+          !(j.contains("clear_flags") && j["clear_flags"].is_boolean()) ||
+          j["clear_flags"].get<bool>();
       std::vector<Message> parts{TerminalAttach{{sid}, {0}}};
       uint16_t cols = uint16_t(u64("cols")), rows = uint16_t(u64("rows"));
       if (policy == "follow-active" && cols >= 2 && rows >= 2 && cols <= 1000 && rows <= 1000)
         parts.push_back(TerminalResize{{sid}, cols, rows, uint16_t(u64("cell_w_px", 8)),
                                        uint16_t(u64("cell_h_px", 16))});
+      if (clear_flags)
+        parts.push_back(TerminalClearFlags{{sid}});
       std::string uname = u->spec.name;
       upstream_job(
           *u, type, id, std::move(parts),
@@ -3305,6 +3324,29 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
         }
       }
       respond(c, type, id, json::object());
+    } else if (type == "terminal.clear_flags") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      uint64_t sid = u64("session_id");
+      if (!sid) {
+        fail(c, type, id, "bad_request", "session_id is required");
+        return;
+      }
+      std::string uname = u->spec.name;
+      upstream_job(
+          *u, type, id, {TerminalClearFlags{{sid}}},
+          [this, cid, uname, sid](Job &jb) {
+            auto cit = conns.find(cid);
+            if (cit == conns.end() || cit->second->dead)
+              return;
+            auto &conn = *cit->second;
+            if (jb.failed[0])
+              fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
+            else
+              respond(conn, jb.request, jb.id,
+                      {{"host", uname}, {"session_id", sid}});
+          });
     } else if (type == "terminal.input" || type == "terminal.paste") {
       auto *u = target_upstream();
       if (!u)

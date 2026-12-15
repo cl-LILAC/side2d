@@ -526,6 +526,41 @@ def check_fleet(port, local_sid, alpha_sid, m_alpha, root):
     conflict = ws.request(132, "question.answer", **answer, text="Stop")
     assert not conflict["ok"] and conflict["error"]["code"] == "bad_request", conflict
     assert ws.request(5, "terminal.detach", host="alpha", session_id=alpha_sid)["ok"]
+    # Bell latches attention=True; terminal.clear_flags and terminal.attach both clear it.
+    assert ws.request(6, "terminal.input", host="alpha", session_id=alpha_sid, text="printf '\\a'\r")["ok"]
+    ws.wait(
+        lambda x: x.get("type") == "terminal.summary"
+        and x.get("host") == "alpha"
+        and x.get("session_id") == alpha_sid
+        and x.get("attention") is True,
+        what="alpha bell attention=True",
+    )
+    cf = ws.request(7, "terminal.clear_flags", host="alpha", session_id=alpha_sid)
+    assert cf["ok"] and cf["result"]["host"] == "alpha" and cf["result"]["session_id"] == alpha_sid, cf
+    def alpha_attention_cleared(x):
+        return (
+            x.get("type") == "terminal.summary"
+            and x.get("host") == "alpha"
+            and x.get("session_id") == alpha_sid
+            and x.get("attention") is False
+        )
+    if not any(alpha_attention_cleared(e) for e in ws.events):
+        ws.wait(alpha_attention_cleared, what="alpha attention cleared by terminal.clear_flags")
+    # Re-latch bell and verify terminal.attach clears attention by default.
+    ws.events.clear()
+    assert ws.request(8, "terminal.input", host="alpha", session_id=alpha_sid, text="printf '\\a'\r")["ok"]
+    ws.wait(
+        lambda x: x.get("type") == "terminal.summary"
+        and x.get("host") == "alpha"
+        and x.get("session_id") == alpha_sid
+        and x.get("attention") is True,
+        what="alpha second bell attention=True",
+    )
+    ws.events.clear()
+    assert ws.request(9, "terminal.attach", host="alpha", session_id=alpha_sid)["ok"]
+    if not any(alpha_attention_cleared(e) for e in ws.events):
+        ws.wait(alpha_attention_cleared, what="alpha attention cleared by terminal.attach")
+    assert ws.request(10, "terminal.detach", host="alpha", session_id=alpha_sid)["ok"]
     check_creation(port, ws, root, host="alpha")
     ws.close()
 
