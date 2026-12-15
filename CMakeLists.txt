@@ -8,7 +8,7 @@ option(SIDE2_STATIC_DEPS "Statically link third-party libraries from SIDE2_STATI
 set(SIDE2_STATIC_PREFIX "/opt/side2-static" CACHE PATH "Prefix for statically built dependencies")
 
 include(FetchContent)
-set(GHOSTTY_ZIG_BUILD_FLAGS "-j4" CACHE STRING "Limit Zig build workers" FORCE)
+set(GHOSTTY_ZIG_BUILD_FLAGS "-j4;-Dcpu=baseline" CACHE STRING "Limit Zig build workers and target portable CPU baseline" FORCE)
 if(NOT FETCHCONTENT_SOURCE_DIR_GHOSTTY AND EXISTS "${CMAKE_SOURCE_DIR}/.tools/src/ghostty/build.zig")
   set(FETCHCONTENT_SOURCE_DIR_GHOSTTY "${CMAKE_SOURCE_DIR}/.tools/src/ghostty")
 endif()
