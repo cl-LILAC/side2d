@@ -19,6 +19,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <set>
@@ -831,6 +832,25 @@ ImageData fetch_image(const ImageFetch &m) {
                    file_mtime_ms(st)};
 }
 
+struct ReapConfig {
+  uint64_t dead_orphan_ttl_s{60};
+  uint64_t dead_kept_ttl_s{48 * 3600};
+};
+
+uint64_t parse_ttl_seconds(std::string_view raw, const char *name) {
+  if (raw.empty())
+    throw std::runtime_error(std::string("empty value for ") + name);
+  for (char ch : raw)
+    if (ch < '0' || ch > '9')
+      throw std::runtime_error(
+          std::string("expected non-negative integer seconds for ") + name);
+  try {
+    return std::stoull(std::string(raw));
+  } catch (const std::exception &) {
+    throw std::runtime_error(std::string("invalid seconds for ") + name);
+  }
+}
+
 struct Client {
   Fd socket;
   uint64_t cookie{};
@@ -861,6 +881,7 @@ class Server {
   std::unique_ptr<FleetMesh> fleet;
   std::string path, state_dir;
   bool use_holders{true};
+  ReapConfig reap_cfg;
   Fd socket_lock, listener, loop, signals;
   bool bound{}, running{true};
   DaemonId id;
@@ -892,6 +913,7 @@ class Server {
   uint64_t identity_tick_ms{};
   std::map<int, SessionId> masters;
   std::map<SessionId, TerminalExited> pending_exit;
+  std::map<SessionId, uint64_t> dead_since_ms;
   struct QueuedSubmit {
     std::string text;
     bool append_cr{};
@@ -1080,6 +1102,131 @@ class Server {
     return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now().time_since_epoch())
                         .count());
+  }
+  static uint64_t wall_now_ms() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count());
+  }
+  std::string dead_since_path() const { return state_dir + "/dead_terminals"; }
+  void load_dead_since() {
+    dead_since_ms.clear();
+    std::ifstream in(dead_since_path());
+    if (!in)
+      return;
+    uint64_t sid{}, ts{};
+    while (in >> sid >> ts)
+      if (sid && ts)
+        dead_since_ms[SessionId{sid}] = ts;
+  }
+  void save_dead_since() const {
+    auto target = dead_since_path();
+    if (dead_since_ms.empty()) {
+      std::error_code ec;
+      fs::remove(target, ec);
+      return;
+    }
+    auto tmp = target + ".tmp";
+    Fd fd(open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600));
+    if (fd.fd < 0)
+      return;
+    std::ostringstream out;
+    for (const auto &[sid, ts] : dead_since_ms)
+      out << sid.value << ' ' << ts << '\n';
+    auto s = out.str();
+    const char *p = s.data();
+    size_t rem = s.size();
+    while (rem > 0) {
+      auto n = write(fd.fd, p, rem);
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n <= 0) {
+        unlink(tmp.c_str());
+        return;
+      }
+      p += n;
+      rem -= size_t(n);
+    }
+    (void)fsync(fd.fd);
+    fd = Fd{};
+    if (rename(tmp.c_str(), target.c_str()) != 0)
+      unlink(tmp.c_str());
+  }
+  bool record_terminal_dead(SessionId sid, bool persist = true) {
+    auto [it, inserted] = dead_since_ms.emplace(sid, wall_now_ms());
+    if (inserted && persist)
+      save_dead_since();
+    return inserted;
+  }
+  bool destroy_terminal(SessionId sid, bool detach_keep_panes = false,
+                        bool persist_dead = true) {
+    auto it = terminals.find(sid);
+    if (it == terminals.end())
+      return false;
+    auto &t = *it->second;
+    if (t.fd.fd >= 0) {
+      epoll_ctl(loop.fd, EPOLL_CTL_DEL, t.fd.fd, nullptr);
+      masters.erase(t.fd.fd);
+    }
+    t.close_holder();
+    for (auto &[fd, p] : clients) {
+      p.attached.erase(sid);
+      p.last_sent.erase(sid);
+      p.pending_frames.erase(sid);
+    }
+    terminals.erase(it);
+    probes.erase(sid);
+    submit_queues.erase(sid);
+    pending_exit.erase(sid);
+    bool removed_dead = dead_since_ms.erase(sid) > 0;
+    if (removed_dead && persist_dead)
+      save_dead_since();
+    if (detach_keep_panes && store.detach_reaped_terminal(sid))
+      emit(WorkspaceStateUpdated{store.workspace()});
+    return true;
+  }
+  void reap_dead_terminals() {
+    if (terminals.empty())
+      return;
+    if (reap_cfg.dead_orphan_ttl_s == 0 && reap_cfg.dead_kept_ttl_s == 0)
+      return;
+    std::set<SessionId> referenced;
+    for (const auto &tab : store.workspace().tabs)
+      for (const auto &node : tab.nodes)
+        if (!node.is_split && node.kind == PaneKind::Terminal &&
+            node.session_id.value)
+          referenced.insert(node.session_id);
+    uint64_t now = wall_now_ms();
+    bool dead_dirty = false;
+    std::vector<std::pair<SessionId, bool>> to_reap;
+    for (const auto &[sid, t] : terminals) {
+      if (t->summary.alive)
+        continue;
+      auto [dit, inserted] = dead_since_ms.emplace(sid, now);
+      if (inserted)
+        dead_dirty = true;
+      if (dit->second > now + 60000) {
+        dit->second = now;
+        dead_dirty = true;
+      }
+      bool is_ref = referenced.contains(sid);
+      uint64_t ttl_s =
+          is_ref ? reap_cfg.dead_kept_ttl_s : reap_cfg.dead_orphan_ttl_s;
+      if (ttl_s == 0)
+        continue;
+      uint64_t ttl_ms =
+          ttl_s > (UINT64_MAX / 1000) ? UINT64_MAX : ttl_s * 1000;
+      uint64_t age_ms = now > dit->second ? now - dit->second : 0;
+      if (age_ms >= ttl_ms)
+        to_reap.emplace_back(sid, is_ref);
+    }
+    for (const auto &[sid, is_ref] : to_reap) {
+      if (destroy_terminal(sid, /*detach_keep_panes=*/is_ref,
+                           /*persist_dead=*/false))
+        dead_dirty = true;
+    }
+    if (dead_dirty)
+      save_dead_since();
   }
   // Keep guesses outside the holder's tracker. Its registered identity is
   // authoritative and participates in stale-hook rejection.
@@ -1303,6 +1450,7 @@ class Server {
     if (res.agent_updated)
       publish_agent(t);
     if (res.exited) {
+      record_terminal_dead(sid);
       emit(*res.exited, sid);
       status_changed = true;
     }
@@ -1325,6 +1473,7 @@ class Server {
       return;
     t.summary.alive = false;
     t.summary.exit_status = -1;
+    record_terminal_dead(sid);
     emit(TerminalExited{sid, -1, 0}, sid);
     emit(TerminalStatusUpdate{sid, t.attention, t.unread, false, -1});
     publish_agent(t);
@@ -1350,9 +1499,11 @@ class Server {
     notify_frame(t);
     drain_holder_pushes(t);
     publish_agent(t, true);
-    if (!t.summary.alive)
+    if (!t.summary.alive) {
+      record_terminal_dead(t.summary.session_id);
       emit(TerminalStatusUpdate{t.summary.session_id, t.attention, t.unread,
                                 false, t.summary.exit_status});
+    }
     if (t.has_pending_rpcs()) {
       t.replay_pending_rpcs(now_ms());
       arm(t);
@@ -1678,16 +1829,7 @@ class Server {
               }
             } else {
             remove_dead_terminal:
-              if (t.fd.fd >= 0) {
-                epoll_ctl(loop.fd, EPOLL_CTL_DEL, t.fd.fd, nullptr);
-                masters.erase(t.fd.fd);
-              }
-              t.close_holder();
-              for (auto &[fd, p] : clients)
-                p.attached.erase(m.session_id);
-              terminals.erase(m.session_id);
-              probes.erase(m.session_id);
-              submit_queues.erase(m.session_id);
+              destroy_terminal(m.session_id, false);
             }
             return Ack{};
           } else if constexpr (std::is_same_v<T, BufferOpen>) {
@@ -2153,6 +2295,7 @@ class Server {
     int32_t exit_status = it->second.term_signal ? 128 + it->second.term_signal
                                                  : it->second.exit_code;
     t.mark_local_exited(exit_status);
+    record_terminal_dead(sid);
     emit(it->second, sid);
     emit(TerminalStatusUpdate{sid, t.attention, t.unread, false, exit_status});
     publish_agent(t);
@@ -2260,9 +2403,9 @@ class Server {
 public:
   Server(std::string socket_path, std::string state,
          std::map<std::string, std::string> commands, bool allow,
-         std::string script, bool holders = true)
+         std::string script, bool holders = true, ReapConfig reap = {})
       : store(state), path(std::move(socket_path)), state_dir(std::move(state)),
-        use_holders(holders) {
+        use_holders(holders), reap_cfg(reap) {
     sys_check(getrandom(&id.value, sizeof id.value, 0) == sizeof id.value,
               "daemon id");
     auto address_ = address(path);
@@ -2343,7 +2486,26 @@ public:
     watch(transcript_watcher.fd(), EPOLLIN, EPOLL_CTL_ADD);
     fleet = std::make_unique<FleetMesh>(loop.fd);
     fleet->load_default_config();
+    load_dead_since();
     recover_holders();
+    {
+      bool dead_dirty = false;
+      for (const auto &[sid, t] : terminals) {
+        if (!t->summary.alive)
+          dead_dirty |= record_terminal_dead(sid, false);
+      }
+      for (auto it = dead_since_ms.begin(); it != dead_since_ms.end();) {
+        auto tit = terminals.find(it->first);
+        if (tit == terminals.end() || tit->second->summary.alive) {
+          it = dead_since_ms.erase(it);
+          dead_dirty = true;
+        } else {
+          ++it;
+        }
+      }
+      if (dead_dirty)
+        save_dead_since();
+    }
     for (auto &s : store.list())
       if (!s.path.empty()) {
         try {
@@ -2442,6 +2604,7 @@ public:
                   std::min(identity_tick_ms, probes[sid].next_probe_ms);
             }
           }
+          reap_dead_terminals();
         }
         int wait = static_cast<int>(identity_tick_ms - now);
         timeout = timeout < 0 ? wait : std::min(timeout, wait);
@@ -2533,6 +2696,13 @@ int main(int argc, char **argv) {
     bool allow = false;
     bool holders = !(getenv("SIDE2_NO_HOLDERS") &&
                      std::string_view(getenv("SIDE2_NO_HOLDERS")) == "1");
+    side2::ReapConfig reap;
+    if (auto env = getenv("SIDE2_DEAD_ORPHAN_TTL"))
+      reap.dead_orphan_ttl_s =
+          side2::parse_ttl_seconds(env, "SIDE2_DEAD_ORPHAN_TTL");
+    if (auto env = getenv("SIDE2_DEAD_KEPT_TTL"))
+      reap.dead_kept_ttl_s =
+          side2::parse_ttl_seconds(env, "SIDE2_DEAD_KEPT_TTL");
     std::string script = "lua/daemon/init.lua";
     if (auto env = getenv("SIDE2_DAEMON_LUA"))
       script = env;
@@ -2583,6 +2753,12 @@ int main(int argc, char **argv) {
         configure(argv[++i]);
       else if (opt == "--state-dir")
         state = argv[++i];
+      else if (opt == "--dead-orphan-ttl")
+        reap.dead_orphan_ttl_s =
+            side2::parse_ttl_seconds(argv[++i], "--dead-orphan-ttl");
+      else if (opt == "--dead-kept-ttl")
+        reap.dead_kept_ttl_s =
+            side2::parse_ttl_seconds(argv[++i], "--dead-kept-ttl");
       else
         throw std::runtime_error("unknown option " + opt);
     }
@@ -2594,7 +2770,7 @@ int main(int argc, char **argv) {
                      "mask signals");
     side2::Server server(std::filesystem::absolute(path),
                          std::filesystem::absolute(state), std::move(commands),
-                         allow, script, holders);
+                         allow, script, holders, reap);
     server.run();
     return 0;
   } catch (const std::exception &e) {

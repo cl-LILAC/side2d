@@ -3641,9 +3641,18 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
             auto &conn = *cit->second;
             if (jb.failed[0])
               fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
-            else
+            else {
+              if (auto *up = find_upstream(uname)) {
+                if (auto tit = up->terminals.find(sid);
+                    tit != up->terminals.end() && !tit->second.alive) {
+                  up->terminals.erase(tit);
+                  up->agents.erase(sid);
+                  up->flags.erase(sid);
+                }
+              }
               respond(conn, jb.request, jb.id,
                       {{"host", uname}, {"session_id", sid}});
+            }
           });
     } else if (type == "tab.close") {
       auto *u = target_upstream();

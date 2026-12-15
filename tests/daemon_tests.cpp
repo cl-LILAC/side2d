@@ -33,11 +33,13 @@ struct Fixture {
   std::string script;
   bool use_holders{false};
   bool isolate_home{false};
+  std::vector<std::string> extra_args;
   pid_t pid{-1};
   explicit Fixture(std::string exe, bool holders = false,
-                   bool home_isolated = false)
+                   bool home_isolated = false,
+                   std::vector<std::string> args = {})
       : daemon(std::move(exe)), use_holders(holders),
-        isolate_home(home_isolated) {
+        isolate_home(home_isolated), extra_args(std::move(args)) {
     std::string tmp = fs::absolute(".side2-test-XXXXXX");
     check(mkdtemp(tmp.data()), "mkdtemp");
     root = tmp;
@@ -60,13 +62,14 @@ struct Fixture {
         unsetenv("XDG_CONFIG_HOME");
       }
       if (!script.empty()) setenv("SIDE2_DAEMON_LUA", script.c_str(), 1);
-      if (use_holders) {
-        execl(daemon.c_str(), daemon.c_str(), "--socket", socket.c_str(),
-              "--state-dir", (root + "/state").c_str(), "--holders", nullptr);
-      } else {
-        execl(daemon.c_str(), daemon.c_str(), "--socket", socket.c_str(),
-              "--state-dir", (root + "/state").c_str(), "--no-holders", nullptr);
-      }
+      std::string state_dir = root + "/state";
+      std::vector<const char *> argv_exec{
+          daemon.c_str(), "--socket", socket.c_str(), "--state-dir",
+          state_dir.c_str(), use_holders ? "--holders" : "--no-holders"};
+      for (const auto &a : extra_args)
+        argv_exec.push_back(a.c_str());
+      argv_exec.push_back(nullptr);
+      execv(daemon.c_str(), const_cast<char *const *>(argv_exec.data()));
       _exit(127);
     }
     for (int i = 0; i < 300; i++) {
@@ -2694,6 +2697,144 @@ int pty_fixture(const char *expected_cwd) {
   pause();
   return 0;
 }
+void dead_terminal_reap(const std::string &daemon_exe) {
+  auto find_term = [](Client &c, SessionId sid) -> std::optional<TerminalSummary> {
+    auto list = c.call<TerminalListing>(TerminalList{});
+    for (const auto &t : list.terminals)
+      if (t.session_id == sid)
+        return t;
+    return std::nullopt;
+  };
+  auto wait_exited = [&](Client &c, SessionId sid) {
+    for (int i = 0; i < 100; ++i) {
+      if (auto t = find_term(c, sid); t && !t->alive)
+        return;
+      std::this_thread::sleep_for(50ms);
+    }
+    throw std::runtime_error("terminal did not exit in time");
+  };
+  auto wait_reaped = [&](Client &c, SessionId sid) {
+    for (int i = 0; i < 100; ++i) {
+      if (!find_term(c, sid))
+        return;
+      std::this_thread::sleep_for(50ms);
+    }
+    throw std::runtime_error("dead terminal was not reaped in time");
+  };
+
+  // 1. Dead orphans auto-reap after orphan TTL; referenced kept panes stay
+  //    until TabClose orphans them.
+  {
+    Fixture f(daemon_exe, false, false,
+              {"--dead-orphan-ttl", "1", "--dead-kept-ttl", "3600"});
+    Client c(f.socket);
+    auto sp = c.call<SpaceState>(SpaceCreate{"ReapSpace", "/tmp", {}, ""});
+
+    auto orphan = c.call<TerminalCreated>(
+                       TerminalCreate{80, 24, "/tmp", {"/bin/sh", "-c", "true"}})
+                      .session_id;
+    auto kept = c.call<TerminalCreated>(
+                     TerminalCreate{80, 24, "/tmp", {"/bin/sh", "-c", "true"}})
+                    .session_id;
+    SplitNode leaf;
+    leaf.kind = PaneKind::Terminal;
+    leaf.session_id = kept;
+    leaf.keep.enabled = true;
+    auto tab = c.call<TabState>(
+        TabCreate{sp.space_id, "KeptTab", false, {leaf}, {}, ""});
+
+    wait_exited(c, orphan);
+    wait_exited(c, kept);
+    // Orphan gets reaped after ~1s.
+    wait_reaped(c, orphan);
+    // Kept terminal in open tab is still retained (TTL = 3600s).
+    auto kept_sum = find_term(c, kept);
+    check(kept_sum && !kept_sum->alive,
+          "referenced dead terminal should stay before dead-kept-ttl");
+
+    // Closing the tab turns the dead kept terminal into an orphan; since it
+    // already exited >1s ago, it should be reaped promptly.
+    c.call<Ack>(TabClose{tab.tab_id});
+    wait_reaped(c, kept);
+  }
+
+  // 2. Dead kept pane auto-reaps after kept TTL while preserving tab, pane,
+  //    pane_name, and KeepSpec (clearing session_id to 0 for recovery).
+  {
+    Fixture f(daemon_exe, false, false,
+              {"--dead-orphan-ttl", "3600", "--dead-kept-ttl", "1"});
+    Client c(f.socket);
+    auto sp = c.call<SpaceState>(SpaceCreate{"KeepSpace", "/tmp", {}, ""});
+    auto kept = c.call<TerminalCreated>(
+                     TerminalCreate{80, 24, "/tmp", {"/bin/sh", "-c", "true"}})
+                    .session_id;
+    SplitNode leaf;
+    leaf.kind = PaneKind::Terminal;
+    leaf.session_id = kept;
+    leaf.pane_name = "Worker A";
+    leaf.keep.enabled = true;
+    leaf.keep.harness = "codex";
+    leaf.keep.external_session_id = "sess-keep-reap";
+    leaf.keep.cwd = "/tmp";
+    auto tab = c.call<TabState>(
+        TabCreate{sp.space_id, "KeepTab", false, {leaf}, {}, ""});
+
+    wait_exited(c, kept);
+    wait_reaped(c, kept);
+
+    auto ws = c.call<WorkspaceState>(WorkspaceGet{});
+    bool found_tab = false;
+    for (const auto &t : ws.tabs) {
+      if (t.tab_id != tab.tab_id)
+        continue;
+      found_tab = true;
+      check(t.nodes.size() == 1, "kept tab pane count preserved");
+      const auto &n = t.nodes[0];
+      check(n.session_id.value == 0,
+            "reaped kept pane session_id cleared to 0");
+      check(n.pane_name == "Worker A", "reaped kept pane_name preserved");
+      check(n.keep.enabled && n.keep.harness == "codex" &&
+                n.keep.external_session_id == "sess-keep-reap",
+            "reaped kept pane KeepSpec preserved");
+    }
+    check(found_tab, "kept tab preserved after dead terminal reap");
+  }
+
+  // 3. Held terminal (--holders) persists dead_terminals across side2d restart
+  //    and reaps + unlinks holder socket cleanly.
+  {
+    Fixture f(daemon_exe, true, false,
+              {"--dead-orphan-ttl", "3600", "--dead-kept-ttl", "3600"});
+    SessionId held_sid;
+    std::string holder_sock;
+    {
+      Client c(f.socket);
+      held_sid =
+          c.call<TerminalCreated>(
+               TerminalCreate{80, 24, "/tmp", {"/bin/sh", "-c", "true"}})
+              .session_id;
+      wait_exited(c, held_sid);
+      holder_sock = f.root + "/state/holders/term-" +
+                    std::to_string(held_sid.value) + ".sock";
+      check(fs::exists(holder_sock), "holder socket exists before reap");
+      check(fs::exists(f.root + "/state/dead_terminals"),
+            "dead_terminals persisted on exit");
+    }
+    // Wait briefly so persisted timestamp ages past 1s, then restart with 1s TTL.
+    std::this_thread::sleep_for(1100ms);
+    f.stop();
+    f.extra_args = {"--dead-orphan-ttl", "1", "--dead-kept-ttl", "3600"};
+    f.start();
+    {
+      Client c(f.socket);
+      wait_reaped(c, held_sid);
+      check(!fs::exists(holder_sock), "holder socket unlinked on reap");
+      check(!fs::exists(f.root + "/state/dead_terminals"),
+            "dead_terminals cleaned when empty");
+    }
+  }
+}
+
 } // namespace
 int main(int argc, char **argv) {
   try {
@@ -2780,6 +2921,8 @@ int main(int argc, char **argv) {
       holder_self_rebuild(f, exe_dir);
     else if (suite == "holder_auto_reconnect")
       holder_auto_reconnect(f);
+    else if (suite == "dead_terminal_reap")
+      dead_terminal_reap(daemon_exe);
     else
       throw std::runtime_error("unknown suite");
     auto pid = std::to_string(f.pid);
