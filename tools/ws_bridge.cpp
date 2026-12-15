@@ -2206,6 +2206,36 @@ void Server::handle_json(Conn &c, std::string_view text) {
              [sid, name](Message &) -> json {
                return {{"session_id", sid}, {"name", name}};
              });
+    } else if (type == "terminal.close") {
+      auto sid = u64("session_id");
+      if (!sid) {
+        fail(c, type, id, "bad_request", "session_id is required");
+        return;
+      }
+      auto sig = u64("signal", 0);
+      if (sig >= 64) {
+        fail(c, type, id, "bad_request", "invalid signal");
+        return;
+      }
+      c.policy.erase(sid);
+      simple(TerminalClose{SessionId{sid}, int32_t(sig)},
+             [sid](Message &) -> json { return {{"session_id", sid}}; });
+    } else if (type == "tab.close") {
+      auto tid = u64("tab_id");
+      if (!tid) {
+        fail(c, type, id, "bad_request", "tab_id is required");
+        return;
+      }
+      simple(TabClose{TabId{tid}},
+             [tid](Message &) -> json { return {{"tab_id", tid}}; });
+    } else if (type == "space.delete") {
+      auto spid = u64("space_id");
+      if (!spid) {
+        fail(c, type, id, "bad_request", "space_id is required");
+        return;
+      }
+      simple(SpaceDelete{SpaceId{spid}},
+             [spid](Message &) -> json { return {{"space_id", spid}}; });
     } else {
       fail(c, type, id, "unknown_type", "unsupported request type: " + type);
     }
@@ -3580,6 +3610,86 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
             else
               respond(conn, jb.request, jb.id,
                       {{"host", uname}, {"session_id", sid}, {"name", name}});
+          });
+    } else if (type == "terminal.close") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      auto sid = u64("session_id");
+      if (!sid) {
+        fail(c, type, id, "bad_request", "session_id is required");
+        return;
+      }
+      auto sig = u64("signal", 0);
+      if (sig >= 64) {
+        fail(c, type, id, "bad_request", "invalid signal");
+        return;
+      }
+      std::string uname = u->spec.name;
+      c.fleet_policy.erase({uname, sid});
+      if (auto it = u->attached_phones.find(sid); it != u->attached_phones.end()) {
+        it->second.erase(cid);
+        if (it->second.empty())
+          u->attached_phones.erase(it);
+      }
+      upstream_job(
+          *u, type, id, {TerminalClose{SessionId{sid}, int32_t(sig)}},
+          [this, cid, uname, sid](Job &jb) {
+            auto cit = conns.find(cid);
+            if (cit == conns.end() || cit->second->dead)
+              return;
+            auto &conn = *cit->second;
+            if (jb.failed[0])
+              fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
+            else
+              respond(conn, jb.request, jb.id,
+                      {{"host", uname}, {"session_id", sid}});
+          });
+    } else if (type == "tab.close") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      auto tid = u64("tab_id");
+      if (!tid) {
+        fail(c, type, id, "bad_request", "tab_id is required");
+        return;
+      }
+      std::string uname = u->spec.name;
+      upstream_job(
+          *u, type, id, {TabClose{TabId{tid}}},
+          [this, cid, uname, tid](Job &jb) {
+            auto cit = conns.find(cid);
+            if (cit == conns.end() || cit->second->dead)
+              return;
+            auto &conn = *cit->second;
+            if (jb.failed[0])
+              fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
+            else
+              respond(conn, jb.request, jb.id,
+                      {{"host", uname}, {"tab_id", tid}});
+          });
+    } else if (type == "space.delete") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      auto spid = u64("space_id");
+      if (!spid) {
+        fail(c, type, id, "bad_request", "space_id is required");
+        return;
+      }
+      std::string uname = u->spec.name;
+      upstream_job(
+          *u, type, id, {SpaceDelete{SpaceId{spid}}},
+          [this, cid, uname, spid](Job &jb) {
+            auto cit = conns.find(cid);
+            if (cit == conns.end() || cit->second->dead)
+              return;
+            auto &conn = *cit->second;
+            if (jb.failed[0])
+              fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
+            else
+              respond(conn, jb.request, jb.id,
+                      {{"host", uname}, {"space_id", spid}});
           });
     } else {
       fail(c, type, id, "unknown_type", "unsupported request type: " + type);

@@ -330,6 +330,26 @@ def check_creation(port, ws, root, host=None):
     cleared_term = next(t for t in inbox_cleared["terminals"] if t.get("host") == host and t["session_id"] == custom["session_id"])
     assert cleared_term["title"] == "Build" and "pane_name" not in cleared_term, cleared_term
 
+    # Close terminal, close tab, and delete space over side2.phone.v1 (and reject bad/missing IDs)
+    for rid, method, fields in [
+        (245, "terminal.close", {}),
+        (246, "tab.close", {}),
+        (247, "space.delete", {}),
+    ]:
+        bad = ws.request(rid, method, **route, **fields)
+        assert not bad["ok"] and bad["error"]["code"] == "bad_request", bad
+
+    tc = request(248, "terminal.close", session_id=custom["session_id"])
+    assert tc["session_id"] == custom["session_id"], tc
+    tab_c = request(249, "tab.close", tab_id=custom["tab"]["tab_id"])
+    assert tab_c["tab_id"] == custom["tab"]["tab_id"], tab_c
+    ws_after_tab = request(250, "workspace.get")
+    assert all(t["tab_id"] != custom["tab"]["tab_id"] for t in ws_after_tab["tabs"]), ws_after_tab
+    sd = request(251, "space.delete", space_id=space["space_id"])
+    assert sd["space_id"] == space["space_id"], sd
+    ws_after_sp = request(252, "workspace.get")
+    assert all(s["space_id"] != space["space_id"] for s in ws_after_sp["spaces"]), ws_after_sp
+
 
 def check_bridge(port, sid, m, transcript, root, ctl, sock):
     # 1. auth: no token, wrong bearer, wrong ?token= -> 401; right token, no upgrade -> 400
