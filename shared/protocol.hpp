@@ -20,6 +20,7 @@ constexpr uint16_t transcript_server_revision = 3;
 constexpr uint16_t config_server_revision = 4;
 constexpr uint16_t wire_v5_server_revision = 5;
 constexpr uint16_t image_fetch_server_revision = 6;
+constexpr uint16_t terminal_rename_server_revision = 7;
 
 enum WireCap : uint64_t {
   WireCapNone = 0,
@@ -29,6 +30,7 @@ enum WireCap : uint64_t {
   WireCapFleetMesh = 1ULL << 3,
   WireCapHeartbeat = 1ULL << 4,
   WireCapImageFetch = 1ULL << 5,
+  WireCapTerminalRename = 1ULL << 6,
 };
 constexpr size_t max_frame = 16 * 1024 * 1024;
 using Bytes = std::vector<uint8_t>;
@@ -1004,6 +1006,12 @@ struct ImageData {
   uint64_t mtime_ms{};
   FIELDS(path, mime_type, bytes, mtime_ms)
 };
+// --- Protocol Revision 7 additive extensions ---
+struct TerminalRename {
+  SessionId session_id;
+  std::string name;
+  FIELDS(session_id, name)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -1036,7 +1044,7 @@ using Message = std::variant<
     CompactTerminalFrame, Ping, Pong, TranscriptWatch, TranscriptUnwatch,
     TranscriptUpdate, FleetPeersList, FleetPeersListing, FleetPeerUpsert,
     FleetPeerRemove, FleetPeerReconnect, FleetPeerUpdated, FleetBind,
-    ImageFetch, ImageData>;
+    ImageFetch, ImageData, TerminalRename>;
 struct Packet {
   RequestId request_id;
   Message message;

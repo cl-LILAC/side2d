@@ -135,7 +135,7 @@ void usage() {
   throw std::runtime_error(
       "commands:\n"
       "  connect | mcp | status\n"
-      "  term-list | term-new [program args...]\n"
+      "  term-list | term-new [program args...] | term-rename <id> [name]\n"
       "  buf-list | buf-open [path]\n"
       "  space ls | space new <name> [--cwd DIR] | space rm <id>\n"
       "  tab ls [--space ID] | tab new [--space ID] [--title T] [--cwd DIR] "
@@ -516,6 +516,18 @@ int main(int argc, char **argv) {
         create.argv.emplace_back(argv[i++]);
       std::cout << std::get<TerminalCreated>(call(create)).session_id.value
                 << '\n';
+    } else if (cmd == "term-rename") {
+      if (i >= argc)
+        throw std::runtime_error("term-rename requires <session_id> [name]");
+      uint64_t sid = std::stoull(argv[i++]);
+      std::string name;
+      while (i < argc) {
+        if (!name.empty())
+          name.push_back(' ');
+        name += argv[i++];
+      }
+      call(TerminalRename{SessionId{sid}, std::move(name)});
+      std::cout << "ok\n";
     } else if (cmd == "buf-open") {
       std::cout << std::get<BufferSnapshot>(
                        call(BufferOpen{i < argc ? argv[i] : ""}))

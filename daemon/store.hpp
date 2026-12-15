@@ -116,5 +116,6 @@ public:
   void tab_close(TabId);
   SpaceState tab_select(const TabSelect &);
   bool register_terminal_session(const TerminalSessionRegister &);
+  bool terminal_rename(const TerminalRename &);
 };
 } // namespace side2

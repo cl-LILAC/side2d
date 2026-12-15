@@ -182,14 +182,14 @@ void codec(Fixture &f) {
             ErrorCode::Limit,
         "oversized frame");
   Client fresh(f.socket);
-  check(fresh.welcome.version == image_fetch_server_revision,
+  check(fresh.welcome.version == terminal_rename_server_revision,
         "v1 client receives advertised extension revision");
   for (auto revision :
        {fold_server_revision, transcript_server_revision,
         config_server_revision, wire_v5_server_revision,
-        image_fetch_server_revision}) {
+        image_fetch_server_revision, terminal_rename_server_revision}) {
     Client extended(f.socket, revision);
-    check(extended.welcome.version == image_fetch_server_revision,
+    check(extended.welcome.version == terminal_rename_server_revision,
           "Hello accepts each additive revision");
   }
 
@@ -305,9 +305,9 @@ void codec(Fixture &f) {
 }
 
 void wire_v5(Fixture &f, const std::string &daemon_exe) {
-  Client a(f.socket, image_fetch_server_revision);
-  check(a.welcome.version == image_fetch_server_revision,
-        "wire_v5 welcome advertises revision 6");
+  Client a(f.socket, terminal_rename_server_revision);
+  check(a.welcome.version == terminal_rename_server_revision,
+        "wire_v5 welcome advertises revision 7");
 
   constexpr uint64_t core_caps = WireCapCompactFrames | WireCapEventReplay |
                                  WireCapHeartbeat | WireCapImageFetch;
@@ -654,7 +654,7 @@ void wire_v5(Fixture &f, const std::string &daemon_exe) {
   {
     ui::Workspace ws(f.socket, [] {});
     check(ws.local_socket_path == f.socket, "Workspace records local_socket_path");
-    check(ws.welcome.version == image_fetch_server_revision,
+    check(ws.welcome.version == terminal_rename_server_revision,
           "Workspace negotiates v6");
     check((ws.server_capabilities & core_caps) == core_caps,
           "Workspace records negotiated server_capabilities");

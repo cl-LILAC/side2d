@@ -619,7 +619,7 @@ constexpr uint32_t max_tail_bytes = 1024 * 1024;
 constexpr uint32_t max_watch_bytes = 2 * 1024 * 1024;
 constexpr uint64_t phone_wire_caps =
     WireCapCompactFrames | WireCapEventReplay | WireCapTranscriptPush |
-    WireCapHeartbeat | WireCapImageFetch;
+    WireCapHeartbeat | WireCapImageFetch | WireCapTerminalRename;
 
 volatile sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
@@ -1490,7 +1490,9 @@ json Server::inbox(Conn &c, Job &j, size_t ti, size_t ai, size_t pi, size_t wi) 
         if (!n.is_split && n.session_id.value && !where.contains(n.session_id.value))
           where[n.session_id.value] = {{"tab_id", t.tab_id.value},
                                        {"space_id", t.space_id.value},
-                                       {"title", t.title},
+                                       {"title", !n.pane_name.empty() ? n.pane_name : t.title},
+                                       {"pane_name", n.pane_name},
+                                       {"tab_title", t.title},
                                        {"keep_harness", n.keep.harness}};
   json terminals = json::array();
   if (auto *tl = std::get_if<TerminalListing>(&j.parts[ti]))
@@ -1509,6 +1511,10 @@ json Server::inbox(Conn &c, Job &j, size_t ti, size_t ai, size_t pi, size_t wi) 
         item["tab_id"] = w->second["tab_id"];
         item["space_id"] = w->second["space_id"];
         item["title"] = w->second["title"];
+        if (auto pn = w->second.value("pane_name", std::string{}); !pn.empty())
+          item["pane_name"] = pn;
+        if (auto tt = w->second.value("tab_title", std::string{}); !tt.empty())
+          item["tab_title"] = tt;
         if (!item.contains("agent") || item["agent"]["harness"] == "")
           item["harness"] = w->second["keep_harness"];
       }
@@ -1529,7 +1535,7 @@ json Server::inbox(Conn &c, Job &j, size_t ti, size_t ai, size_t pi, size_t wi) 
 
 void Server::start_daemon(Conn &c) {
   c.server_capabilities = 0;
-  send_hello(c, image_fetch_server_revision);
+  send_hello(c, terminal_rename_server_revision);
   rearm(c);
 }
 
@@ -2167,6 +2173,25 @@ void Server::handle_json(Conn &c, std::string_view text) {
               out["id"] = jb.id;
             send_json(c, out);
           });
+    } else if (type == "terminal.rename") {
+      auto sid = u64("session_id");
+      if (!sid) {
+        fail(c, type, id, "bad_request", "session_id is required");
+        return;
+      }
+      std::string name = str("name");
+      if (name.size() > 256 || !valid_utf8(name)) {
+        fail(c, type, id, "bad_request", "invalid terminal name");
+        return;
+      }
+      if (c.hello.version < terminal_rename_server_revision) {
+        fail(c, type, id, "version", "daemon does not support terminal.rename");
+        return;
+      }
+      simple(TerminalRename{SessionId{sid}, name},
+             [sid, name](Message &) -> json {
+               return {{"session_id", sid}, {"name", name}};
+             });
     } else {
       fail(c, type, id, "unknown_type", "unsupported request type: " + type);
     }
@@ -2658,7 +2683,7 @@ void Server::connect_upstream(Upstream &u) {
 
   upstream_by_fd[u.fd.fd] = &u;
   watch(u.fd.fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP, EPOLL_CTL_ADD);
-  send_upstream_hello(u, image_fetch_server_revision);
+  send_upstream_hello(u, terminal_rename_server_revision);
 }
 
 void Server::disconnect_upstream(Upstream &u, bool schedule_retry) {
@@ -2940,7 +2965,9 @@ json Server::upstream_terminals_json(const Upstream &u) const {
       if (!n.is_split && n.session_id.value && !where.contains(n.session_id.value))
         where[n.session_id.value] = {{"tab_id", t.tab_id.value},
                                      {"space_id", t.space_id.value},
-                                     {"title", t.title},
+                                     {"title", !n.pane_name.empty() ? n.pane_name : t.title},
+                                     {"pane_name", n.pane_name},
+                                     {"tab_title", t.title},
                                      {"keep_harness", n.keep.harness}};
   json out = json::array();
   for (const auto &[sid, t] : u.terminals) {
@@ -2962,6 +2989,10 @@ json Server::upstream_terminals_json(const Upstream &u) const {
       item["tab_id"] = w->second["tab_id"];
       item["space_id"] = w->second["space_id"];
       item["title"] = w->second["title"];
+      if (auto pn = w->second.value("pane_name", std::string{}); !pn.empty())
+        item["pane_name"] = pn;
+      if (auto tt = w->second.value("tab_title", std::string{}); !tt.empty())
+        item["tab_title"] = tt;
       if (!item.contains("agent") || item["agent"]["harness"] == "")
         item["harness"] = w->second["keep_harness"];
     }
@@ -3475,6 +3506,38 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
             if (!jb.id.is_null())
               out["id"] = jb.id;
             send_json(conn, out);
+          });
+    } else if (type == "terminal.rename") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      auto sid = u64("session_id");
+      if (!sid) {
+        fail(c, type, id, "bad_request", "session_id is required");
+        return;
+      }
+      std::string name = str("name");
+      if (name.size() > 256 || !valid_utf8(name)) {
+        fail(c, type, id, "bad_request", "invalid terminal name");
+        return;
+      }
+      if (u->hello.version < terminal_rename_server_revision) {
+        fail(c, type, id, "version", "daemon does not support terminal.rename");
+        return;
+      }
+      std::string uname = u->spec.name;
+      upstream_job(
+          *u, type, id, {TerminalRename{SessionId{sid}, name}},
+          [this, cid, uname, sid, name](Job &jb) {
+            auto cit = conns.find(cid);
+            if (cit == conns.end() || cit->second->dead)
+              return;
+            auto &conn = *cit->second;
+            if (jb.failed[0])
+              fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
+            else
+              respond(conn, jb.request, jb.id,
+                      {{"host", uname}, {"session_id", sid}, {"name", name}});
           });
     } else {
       fail(c, type, id, "unknown_type", "unsupported request type: " + type);

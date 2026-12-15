@@ -1498,4 +1498,26 @@ bool Store::register_terminal_session(const TerminalSessionRegister &req) {
     commit_workspace(std::move(*next));
   return next.has_value();
 }
+bool Store::terminal_rename(const TerminalRename &req) {
+  if (!req.session_id.value || req.name.size() > 256 || !valid_utf8(req.name))
+    throw Problem(ErrorCode::Invalid, "invalid terminal name");
+  std::optional<WorkspaceState> next;
+  for (size_t i = 0; i < workspace_.tabs.size(); ++i) {
+    const auto &tab = workspace_.tabs[i];
+    for (size_t j = 0; j < tab.nodes.size(); ++j) {
+      const auto &node = tab.nodes[j];
+      if (node.is_split || node.kind != PaneKind::Terminal ||
+          node.session_id != req.session_id)
+        continue;
+      if (node.pane_name == req.name)
+        continue;
+      if (!next)
+        next = workspace_;
+      next->tabs[i].nodes[j].pane_name = req.name;
+    }
+  }
+  if (next)
+    commit_workspace(std::move(*next));
+  return next.has_value();
+}
 } // namespace side2

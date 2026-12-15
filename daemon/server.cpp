@@ -852,7 +852,8 @@ class Server {
   static constexpr size_t max_event_ring = 512;
   static constexpr uint64_t supported_wire_caps =
       WireCapCompactFrames | WireCapEventReplay | WireCapTranscriptPush |
-      WireCapFleetMesh | WireCapHeartbeat | WireCapImageFetch;
+      WireCapFleetMesh | WireCapHeartbeat | WireCapImageFetch |
+      WireCapTerminalRename;
   Store store;
   Search search;
   Watcher watcher;
@@ -1549,7 +1550,7 @@ class Server {
     }
     if (auto *h = std::get_if<Hello>(&message)) {
       if (h->version < protocol_version ||
-          h->version > image_fetch_server_revision)
+          h->version > terminal_rename_server_revision)
         throw Problem(ErrorCode::Version, "unsupported protocol version");
       if (c.ready)
         throw Problem(ErrorCode::Invalid, "duplicate Hello");
@@ -1568,7 +1569,7 @@ class Server {
       }
       c.config_capable = h->version >= config_server_revision;
       c.ready = true;
-      return Welcome{id, image_fetch_server_revision, list(), store.list(),
+      return Welcome{id, terminal_rename_server_revision, list(), store.list(),
                      store.layout()};
     }
     if (!c.ready)
@@ -2001,6 +2002,14 @@ class Server {
             return Ack{};
           } else if constexpr (std::is_same_v<T, ImageFetch>) {
             return fetch_image(m);
+          } else if constexpr (std::is_same_v<T, TerminalRename>) {
+            if (!m.session_id.value)
+              throw Problem(ErrorCode::Invalid, "session_id is required");
+            if (m.name.size() > 256 || !valid_utf8(m.name))
+              throw Problem(ErrorCode::Invalid, "invalid terminal name");
+            if (store.terminal_rename(m))
+              emit(WorkspaceStateUpdated{store.workspace()});
+            return Ack{};
           } else if constexpr (std::is_same_v<T, TerminalClearFlags>) {
             auto &t = term(m.session_id);
             if (t.attention || t.unread) {

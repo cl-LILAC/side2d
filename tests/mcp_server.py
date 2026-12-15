@@ -16,7 +16,7 @@ def run(daemon):
             "side2_terminal_read","side2_list_terminals","side2_terminal_send",
             "side2_register_session","side2_list_spaces","side2_create_space",
             "side2_create_tab","side2_split_pane","side2_close_tab",
-            "side2_close_pane","list_buffers"
+            "side2_close_pane","side2_rename_terminal","list_buffers"
         },names
         path=root/"source.txt"
         path.write_text("zero\nαβfunction\n")
@@ -202,11 +202,17 @@ def run(daemon):
                 time.sleep(.02)
             assert rr["host"]=="peer1" and any("FLEET_MCP_OK" in line for line in rr["visible_lines"]),rr
 
-            # Split, list, close pane, close tab remotely
+            # Split, rename, list, close pane, close tab remotely
             rsplit=m.tool("side2_split_pane",host="peer1",session_id=rtab["session_id"],direction="down",command="printf 'RSPLIT\\n'; sleep 5")["structuredContent"]
             assert rsplit["host"]=="peer1" and rsplit["tab_id"]==rtab["tab_id"],rsplit
+            rren=m.tool("side2_rename_terminal",host="peer1",session_id=rsplit["session_id"],name="Logs Pane")["structuredContent"]
+            assert rren["host"]=="peer1" and rren["session_id"]==rsplit["session_id"] and rren["name"]=="Logs Pane",rren
             rlist=m.tool("side2_list_spaces",host="peer1")["structuredContent"]
             assert rlist["host"]=="peer1" and any(s["name"]=="remote-proj" for s in rlist["spaces"]),rlist
+            rpanes=[p for s in rlist["spaces"] for t in s["tabs"] for p in t["panes"] if p.get("session_id")==rsplit["session_id"]]
+            assert rpanes and rpanes[0].get("pane_name")=="Logs Pane",rpanes
+            rclr=m.tool("side2_rename_terminal",host="peer1",session_id=rsplit["session_id"],name="")["structuredContent"]
+            assert rclr["name"]=="",rclr
             # Confirm primary did NOT receive remote-proj
             assert all(s["name"]!="remote-proj" for s in m.tool("side2_list_spaces")["structuredContent"]["spaces"])
             rcp=m.tool("side2_close_pane",host="peer1",session_id=rsplit["session_id"])["structuredContent"]

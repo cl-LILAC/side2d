@@ -306,6 +306,30 @@ def check_creation(port, ws, root, host=None):
 
     ws.wait(has_starter, what="starter tab after phone disconnect")
 
+    # Rename a terminal pane via terminal.rename (and verify workspace.updated + inbox.list + clear)
+    ren = request(241, "terminal.rename", session_id=custom["session_id"], name="Build Logs")
+    assert ren["session_id"] == custom["session_id"] and ren["name"] == "Build Logs", ren
+    def has_renamed_pane(msg):
+        return (
+            msg.get("type") == "workspace.updated"
+            and msg.get("host") == host
+            and any(
+                p.get("session_id") == custom["session_id"] and p.get("pane_name") == "Build Logs"
+                for t in msg.get("tabs", [])
+                for p in t.get("panes", [])
+            )
+        )
+    if not any(has_renamed_pane(e) for e in ws.events):
+        ws.wait(has_renamed_pane, what="workspace.updated with pane_name")
+    inbox_after = request(242, "inbox.list")
+    renamed_term = next(t for t in inbox_after["terminals"] if t.get("host") == host and t["session_id"] == custom["session_id"])
+    assert renamed_term["title"] == "Build Logs" and renamed_term.get("pane_name") == "Build Logs", renamed_term
+    clr = request(243, "terminal.rename", session_id=custom["session_id"], name="")
+    assert clr["name"] == "", clr
+    inbox_cleared = request(244, "inbox.list")
+    cleared_term = next(t for t in inbox_cleared["terminals"] if t.get("host") == host and t["session_id"] == custom["session_id"])
+    assert cleared_term["title"] == "Build" and "pane_name" not in cleared_term, cleared_term
+
 
 def check_bridge(port, sid, m, transcript, root, ctl, sock):
     # 1. auth: no token, wrong bearer, wrong ?token= -> 401; right token, no upgrade -> 400

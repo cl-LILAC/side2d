@@ -98,7 +98,8 @@ bool is_fleet_routable(std::string_view name) {
          name == "side2_create_tab" || name == "side2_split_pane" ||
          name == "side2_close_tab" || name == "side2_close_pane" ||
          name == "side2_list_terminals" || name == "side2_terminal_read" ||
-         name == "side2_terminal_send" || name == "side2_register_session";
+         name == "side2_terminal_send" || name == "side2_register_session" ||
+         name == "side2_rename_terminal";
 }
 std::string command_title_hint(const std::string &cmd) {
   auto t = trim_str(cmd);
@@ -484,7 +485,15 @@ Json builtin_specs() {
                {"leaf_index", num},
                {"session_id", num},
                {"terminate_terminal", flag},
-               {"host", str}})});
+               {"host", str}}),
+       schema("side2_rename_terminal",
+              "Assign a persistent custom name to a terminal pane (or pass an "
+              "empty name to clear it). Optional host routes via the Fleet "
+              "peer mesh.",
+              {{"session_id", num},
+               {"name", str},
+               {"host", str}},
+              {"session_id"})});
 }
 } // namespace
 Mcp::Mcp(DaemonId id, Call call, Emit emit, bool allow, std::string file,
@@ -719,6 +728,7 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
       std::string space_name;
       TabId tab_id;
       std::string tab_title;
+      std::string pane_name;
       std::string cwd;
       std::string template_name;
     };
@@ -735,6 +745,7 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
               sp_name,
               tab.tab_id,
               tab.title,
+              node.pane_name,
               node.keep.cwd.empty() ? sp_cwd : node.keep.cwd,
               node.keep.template_name};
         }
@@ -752,6 +763,8 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
         item["space_name"] = it->second.space_name;
         item["tab_id"] = it->second.tab_id.value;
         item["tab_title"] = it->second.tab_title;
+        if (!it->second.pane_name.empty())
+          item["pane_name"] = it->second.pane_name;
         item["cwd"] = it->second.cwd;
         if (!it->second.template_name.empty())
           item["template"] = it->second.template_name;
@@ -875,6 +888,8 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
           Json p = {{"leaf_index", i}, {"kind", pane_kind_name(n.kind)}};
           if (n.kind == PaneKind::Terminal) {
             p["session_id"] = n.session_id.value;
+            if (!n.pane_name.empty())
+              p["pane_name"] = n.pane_name;
             p["cwd"] = n.keep.cwd.empty() ? sp.cwd : n.keep.cwd;
             if (!n.keep.template_name.empty())
               p["template"] = n.keep.template_name;
@@ -1345,6 +1360,18 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
             {"closed_leaf_index", idx},
             {"closed_session_id", closed_sid.value},
             {"remaining_leaves", remaining}};
+  }
+  if (name == "side2_rename_terminal") {
+    uint64_t sid = a.at("session_id").get<uint64_t>();
+    std::string new_name = trim_str(a.value("name", std::string()));
+    if (!sid)
+      throw Problem(ErrorCode::Invalid, "session_id must be positive");
+    if (new_name.size() > 256 || !valid_utf8(new_name))
+      throw Problem(ErrorCode::Invalid, "invalid terminal name");
+    call(TerminalRename{SessionId{sid}, new_name});
+    return {{"host", local_label()},
+            {"session_id", sid},
+            {"name", new_name}};
   }
   return lua.call(false, name, a);
 }
