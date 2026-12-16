@@ -11,9 +11,11 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/epoll.h>
+#include <sys/file.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -30,15 +32,165 @@ uint64_t holder_now_ms() {
 constexpr size_t kPtyDrainBudget = 512 * 1024;
 constexpr uint64_t kHolderFrameIntervalMs = 16;
 constexpr uint64_t kResizeSettleMs = 45;
+constexpr uint64_t kConnectRetryDeadlineMs = 250;
+constexpr uint64_t kLegacyRefusedRetryMs = 25;
+constexpr uint64_t kHandshakeTimeoutMs = 500;
+constexpr uint64_t kSpawnHandshakeTimeoutMs = 2000;
 
-void write_all_blocking(int fd, std::span<const uint8_t> data) {
+void set_socket_timeouts(int fd, uint64_t timeout_ms) {
+  timeval tv{};
+  tv.tv_sec = time_t(timeout_ms / 1000);
+  tv.tv_usec = suseconds_t((timeout_ms % 1000) * 1000);
+  (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+}
+
+enum class LockProbe {
+  LockedByLiveHolder,
+  NotPresent,
+  UnlockedStale,
+  Error,
+};
+
+LockProbe probe_and_lock_holder_lock(const std::string &lock_path,
+                                     Fd &held_lock) {
+  int raw = -1;
+  do {
+    raw = open(lock_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  } while (raw < 0 && errno == EINTR);
+  if (raw < 0) {
+    if (errno == ENOENT)
+      return LockProbe::NotPresent;
+    return LockProbe::Error;
+  }
+  Fd f(raw);
+  int r = -1;
+  do {
+    r = flock(f.fd, LOCK_EX | LOCK_NB);
+  } while (r < 0 && errno == EINTR);
+  if (r < 0) {
+    if (errno == EWOULDBLOCK || errno == EAGAIN)
+      return LockProbe::LockedByLiveHolder;
+    return LockProbe::Error;
+  }
+  struct stat fst {}, lst {};
+  if (fstat(f.fd, &fst) != 0 || lstat(lock_path.c_str(), &lst) != 0 ||
+      fst.st_dev != lst.st_dev || fst.st_ino != lst.st_ino) {
+    return LockProbe::Error;
+  }
+  held_lock = std::move(f);
+  return LockProbe::UnlockedStale;
+}
+
+enum class ConnectOutcome {
+  Connected,
+  TransientFailure,
+  ConfirmedDead,
+};
+
+ConnectOutcome connect_holder_socket(const std::string &sock_path, Fd &out_fd,
+                                     std::string *reason = nullptr) {
+  auto set_reason = [&](std::string msg) {
+    if (reason)
+      *reason = std::move(msg);
+  };
+  auto addr = address(sock_path);
+  const std::string lock_path = sock_path + ".lock";
+  const uint64_t deadline = holder_now_ms() + kConnectRetryDeadlineMs;
+  bool retried_legacy_refused = false;
+
+  for (;;) {
+    Fd s(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    if (s.fd < 0) {
+      set_reason(std::string("socket failed: ") + std::strerror(errno));
+      return ConnectOutcome::TransientFailure;
+    }
+    if (connect(s.fd, (sockaddr *)&addr, sizeof addr) == 0) {
+      out_fd = std::move(s);
+      return ConnectOutcome::Connected;
+    }
+    int err = errno;
+    if (err == EINTR || err == EAGAIN || err == EWOULDBLOCK) {
+      uint64_t now = holder_now_ms();
+      if (now >= deadline) {
+        set_reason(std::string("connect transient timeout: ") +
+                   std::strerror(err));
+        return ConnectOutcome::TransientFailure;
+      }
+      if (err != EINTR) {
+        uint64_t sleep_ms = std::min<uint64_t>(10, deadline - now);
+        usleep(useconds_t(sleep_ms * 1000));
+      }
+      continue;
+    }
+    if (err == ECONNREFUSED || err == ENOENT) {
+      Fd held_lock;
+      LockProbe probe = probe_and_lock_holder_lock(lock_path, held_lock);
+      if (probe == LockProbe::LockedByLiveHolder) {
+        set_reason(std::string("connect failed: ") + std::strerror(err) +
+                   " (holder lock active)");
+        return ConnectOutcome::TransientFailure;
+      }
+      if (probe == LockProbe::Error) {
+        set_reason(std::string("connect failed: ") + std::strerror(err) +
+                   " (holder lock check indeterminate)");
+        return ConnectOutcome::TransientFailure;
+      }
+      if (probe == LockProbe::UnlockedStale) {
+        if (err == ECONNREFUSED)
+          unlink(sock_path.c_str());
+        unlink(lock_path.c_str());
+        set_reason(std::string("stale holder removed: ") + std::strerror(err));
+        return ConnectOutcome::ConfirmedDead;
+      }
+      if (err == ENOENT) {
+        set_reason("holder socket gone (ENOENT)");
+        return ConnectOutcome::ConfirmedDead;
+      }
+      // Legacy holder without .lock file: confirm persistent ECONNREFUSED
+      // after a brief retry before unlinking.
+      if (!retried_legacy_refused) {
+        retried_legacy_refused = true;
+        uint64_t now = holder_now_ms();
+        if (now < deadline) {
+          uint64_t sleep_ms =
+              std::min<uint64_t>(kLegacyRefusedRetryMs, deadline - now);
+          usleep(useconds_t(sleep_ms * 1000));
+          continue;
+        }
+      }
+      unlink(sock_path.c_str());
+      set_reason("stale legacy holder removed (ECONNREFUSED)");
+      return ConnectOutcome::ConfirmedDead;
+    }
+    // Never unlink sock_path on non-stale / transient errors (EACCES, EPERM,
+    // ENOMEM, EMFILE, ENFILE, etc.).
+    set_reason(std::string("connect failed: ") + std::strerror(err));
+    return ConnectOutcome::TransientFailure;
+  }
+}
+
+void write_all_blocking(int fd, std::span<const uint8_t> data,
+                        uint64_t deadline_ms = 0) {
   while (!data.empty()) {
     auto n = send(fd, data.data(), data.size(), MSG_NOSIGNAL);
-    if (n < 0 && errno == EINTR)
+    if (n < 0 && errno == EINTR) {
+      if (deadline_ms && holder_now_ms() >= deadline_ms)
+        throw Problem(ErrorCode::Io, "holder write timeout");
       continue;
-    if (n < 0 && errno == EAGAIN) {
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      int wait_ms = 2000;
+      if (deadline_ms) {
+        uint64_t now = holder_now_ms();
+        if (now >= deadline_ms)
+          throw Problem(ErrorCode::Io, "holder write timeout");
+        wait_ms = int(std::min<uint64_t>(deadline_ms - now, 2000));
+      }
       pollfd p{fd, POLLOUT, 0};
-      int r = poll(&p, 1, 2000);
+      int r = poll(&p, 1, wait_ms);
+      if (r < 0 && errno == EINTR)
+        continue;
       if (r <= 0)
         throw Problem(ErrorCode::Io, "holder write timeout");
       continue;
@@ -49,14 +201,27 @@ void write_all_blocking(int fd, std::span<const uint8_t> data) {
   }
 }
 
-void read_exact_blocking(int fd, std::span<uint8_t> dst) {
+void read_exact_blocking(int fd, std::span<uint8_t> dst,
+                         uint64_t deadline_ms = 0) {
   while (!dst.empty()) {
     auto n = recv(fd, dst.data(), dst.size(), 0);
-    if (n < 0 && errno == EINTR)
+    if (n < 0 && errno == EINTR) {
+      if (deadline_ms && holder_now_ms() >= deadline_ms)
+        throw Problem(ErrorCode::Io, "holder read timeout");
       continue;
-    if (n < 0 && errno == EAGAIN) {
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      int wait_ms = 2500;
+      if (deadline_ms) {
+        uint64_t now = holder_now_ms();
+        if (now >= deadline_ms)
+          throw Problem(ErrorCode::Io, "holder read timeout");
+        wait_ms = int(std::min<uint64_t>(deadline_ms - now, 2500));
+      }
       pollfd p{fd, POLLIN, 0};
-      int r = poll(&p, 1, 2500);
+      int r = poll(&p, 1, wait_ms);
+      if (r < 0 && errno == EINTR)
+        continue;
       if (r <= 0)
         throw Problem(ErrorCode::Io, "holder read timeout");
       continue;
@@ -67,11 +232,11 @@ void read_exact_blocking(int fd, std::span<uint8_t> dst) {
   }
 }
 
-Packet read_packet_blocking(int fd) {
+Packet read_packet_blocking(int fd, uint64_t deadline_ms = 0) {
   uint8_t prefix[4];
-  read_exact_blocking(fd, prefix);
+  read_exact_blocking(fd, prefix, deadline_ms);
   Bytes payload(payload_size(prefix));
-  read_exact_blocking(fd, payload);
+  read_exact_blocking(fd, payload, deadline_ms);
   return decode(payload);
 }
 
@@ -79,7 +244,8 @@ Packet read_packet_blocking(int fd) {
 
 class HolderServer {
   std::string sock_path;
-  Fd listener, loop, signals;
+  std::string lock_path;
+  Fd lock_fd, listener, loop, signals;
   std::unique_ptr<Terminal> term;
   bool bound{}, running{true};
   std::optional<TerminalExited> exited;
@@ -259,6 +425,7 @@ class HolderServer {
 
   void read_client() {
     uint8_t buf[16384];
+    bool eof = false;
     for (;;) {
       auto n = recv(client.fd, buf, sizeof buf, 0);
       if (n < 0 && errno == EINTR)
@@ -266,14 +433,14 @@ class HolderServer {
       if (n < 0 && errno == EAGAIN)
         break;
       if (n <= 0) {
-        drop_client();
-        return;
+        eof = true;
+        break;
       }
       incoming.insert(incoming.end(), buf, buf + n);
     }
     size_t offset = 0;
     try {
-      while (incoming.size() - offset >= 4) {
+      while (running && incoming.size() - offset >= 4) {
         uint32_t size = payload_size({incoming.data() + offset, 4});
         if (incoming.size() - offset - 4 < size)
           break;
@@ -287,6 +454,8 @@ class HolderServer {
     }
     if (offset)
       incoming.erase(incoming.begin(), incoming.begin() + offset);
+    if (eof)
+      drop_client();
   }
 
   void write_client() {
@@ -409,27 +578,40 @@ public:
 
     auto addr = address(sock_path);
     private_directory(std::filesystem::path(sock_path).parent_path().string());
-    unlink(sock_path.c_str());
+    lock_path = sock_path + ".lock";
+    lock_fd = lock_file(lock_path);
+    try {
+      unlink(sock_path.c_str());
 
-    term = std::make_unique<Terminal>(id, args, did, daemon_sock);
+      term = std::make_unique<Terminal>(id, args, did, daemon_sock);
 
-    listener =
-        Fd(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
-    sys_check(listener.fd >= 0, "holder socket");
-    sys_check(bind(listener.fd, (sockaddr *)&addr, sizeof addr) == 0,
-              "holder bind");
-    bound = true;
-    sys_check(chmod(sock_path.c_str(), 0600) == 0 && listen(listener.fd, 4) == 0,
-              "holder listen");
+      listener =
+          Fd(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+      sys_check(listener.fd >= 0, "holder socket");
+      sys_check(bind(listener.fd, (sockaddr *)&addr, sizeof addr) == 0,
+                "holder bind");
+      bound = true;
+      sys_check(chmod(sock_path.c_str(), 0600) == 0 &&
+                    listen(listener.fd, 4) == 0,
+                "holder listen");
 
-    watch(listener.fd, EPOLLIN, EPOLL_CTL_ADD);
-    watch(signals.fd, EPOLLIN, EPOLL_CTL_ADD);
-    watch(term->master.fd, EPOLLIN, EPOLL_CTL_ADD);
+      watch(listener.fd, EPOLLIN, EPOLL_CTL_ADD);
+      watch(signals.fd, EPOLLIN, EPOLL_CTL_ADD);
+      watch(term->master.fd, EPOLLIN, EPOLL_CTL_ADD);
+    } catch (...) {
+      if (bound)
+        unlink(sock_path.c_str());
+      if (lock_fd.fd >= 0)
+        unlink(lock_path.c_str());
+      throw;
+    }
   }
 
   ~HolderServer() {
     if (bound)
       unlink(sock_path.c_str());
+    if (lock_fd.fd >= 0)
+      unlink(lock_path.c_str());
   }
 
   int next_timeout_ms() const {
@@ -553,7 +735,8 @@ void validate_dimensions(uint16_t cols, uint16_t rows) {
 }
 } // namespace
 
-void HeldTerminal::init_connected_holder(Fd conn) {
+void HeldTerminal::init_connected_holder(Fd conn,
+                                         uint64_t handshake_timeout_ms) {
   fd = std::move(conn);
   incoming_.clear();
   outgoing_.clear();
@@ -562,15 +745,19 @@ void HeldTerminal::init_connected_holder(Fd conn) {
   pushes_.clear();
   deferred_replies_.clear();
 
-  // Initial sync handshake (still blocking or poll-assisted)
-  auto listing = std::get<TerminalListing>(sync_rpc(TerminalList{}));
+  // Bound initial sync handshake with SO_RCVTIMEO/SO_SNDTIMEO and an overall
+  // deadline so a hung holder cannot stall daemon startup indefinitely.
+  set_socket_timeouts(fd.fd, handshake_timeout_ms);
+  const uint64_t deadline = holder_now_ms() + handshake_timeout_ms;
+  auto listing = std::get<TerminalListing>(sync_rpc(TerminalList{}, deadline));
   if (!listing.terminals.empty())
     summary = listing.terminals.front();
-  screen_ =
-      std::get<TerminalFrame>(sync_rpc(TerminalAttach{summary.session_id, {0}}));
+  screen_ = std::get<TerminalFrame>(
+      sync_rpc(TerminalAttach{summary.session_id, {0}}, deadline));
   summary.generation = screen_.generation;
   ring_.clear();
   ring_.push_back(screen_);
+  set_socket_timeouts(fd.fd, 0);
   // Drain any immediately queued pushes (e.g. initial AgentStatusUpdate)
   sys_check(fcntl(fd.fd, F_SETFL, O_NONBLOCK) == 0, "holder nonblock");
   auto res = pump_read();
@@ -578,13 +765,14 @@ void HeldTerminal::init_connected_holder(Fd conn) {
     throw Problem(ErrorCode::Io, "holder disconnected during handshake");
 }
 
-HeldTerminal::HeldTerminal(SessionId id, Fd conn, std::string sock_path)
+HeldTerminal::HeldTerminal(SessionId id, Fd conn, std::string sock_path,
+                           uint64_t handshake_timeout_ms)
     : sock_path_(std::move(sock_path)) {
   summary.session_id = id;
   agent_status_.session_id = id;
   agent_status_.state = AgentState::Unknown;
   agent_status_.source = "unknown";
-  init_connected_holder(std::move(conn));
+  init_connected_holder(std::move(conn), handshake_timeout_ms);
 }
 
 bool HeldTerminal::reconnect(bool *gone) {
@@ -600,22 +788,15 @@ bool HeldTerminal::reconnect(bool *gone) {
   pushes_.clear();
   deferred_replies_.clear();
 
-  auto addr = address(sock_path_);
-  Fd s(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
-  if (s.fd < 0)
-    return false;
-  if (connect(s.fd, (sockaddr *)&addr, sizeof addr) != 0) {
-    int err = errno;
-    if (err == ENOENT || err == ECONNREFUSED) {
-      if (err == ECONNREFUSED)
-        unlink(sock_path_.c_str());
-      if (gone)
-        *gone = true;
-    }
+  Fd s;
+  auto outcome = connect_holder_socket(sock_path_, s);
+  if (outcome != ConnectOutcome::Connected) {
+    if (gone && outcome == ConnectOutcome::ConfirmedDead)
+      *gone = true;
     return false;
   }
   try {
-    init_connected_holder(std::move(s));
+    init_connected_holder(std::move(s), kHandshakeTimeoutMs);
     return true;
   } catch (...) {
     fd = Fd{};
@@ -701,7 +882,8 @@ HeldTerminal::spawn_held(SessionId id, const TerminalCreate &args, DaemonId did,
   for (int attempt = 0; attempt < 500; ++attempt) {
     Fd s(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
     if (s.fd >= 0 && connect(s.fd, (sockaddr *)&addr, sizeof addr) == 0) {
-      return std::make_unique<HeldTerminal>(id, std::move(s), sock_path);
+      return std::make_unique<HeldTerminal>(id, std::move(s), sock_path,
+                                            kSpawnHandshakeTimeoutMs);
     }
     usleep(5000);
   }
@@ -709,37 +891,41 @@ HeldTerminal::spawn_held(SessionId id, const TerminalCreate &args, DaemonId did,
 }
 
 std::unique_ptr<HeldTerminal>
-HeldTerminal::reconnect_held(SessionId id, const std::string &sock_path) {
-  auto addr = address(sock_path);
-  Fd s(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
-  if (s.fd < 0)
+HeldTerminal::reconnect_held(SessionId id, const std::string &sock_path,
+                             std::string *reason) {
+  Fd s;
+  auto outcome = connect_holder_socket(sock_path, s, reason);
+  if (outcome != ConnectOutcome::Connected)
     return {};
-  if (connect(s.fd, (sockaddr *)&addr, sizeof addr) != 0) {
-    unlink(sock_path.c_str());
-    return {};
-  }
   try {
-    return std::make_unique<HeldTerminal>(id, std::move(s), sock_path);
+    return std::make_unique<HeldTerminal>(id, std::move(s), sock_path,
+                                          kHandshakeTimeoutMs);
+  } catch (const std::exception &e) {
+    if (reason)
+      *reason = std::string("handshake failed: ") + e.what();
+    return {};
   } catch (...) {
+    if (reason)
+      *reason = "handshake failed";
     return {};
   }
 }
 
-Message HeldTerminal::sync_rpc(const Message &req) {
+Message HeldTerminal::sync_rpc(const Message &req, uint64_t deadline_ms) {
   if (fd.fd < 0)
     throw Problem(ErrorCode::Io, "holder disconnected");
   // Flush any pending async outgoing writes first so ordering is preserved!
   while (!outgoing_.empty()) {
     auto &b = outgoing_.front();
     size_t rem = b.size() - out_offset_;
-    write_all_blocking(fd.fd, {b.data() + out_offset_, rem});
+    write_all_blocking(fd.fd, {b.data() + out_offset_, rem}, deadline_ms);
     out_bytes_ = out_bytes_ >= rem ? out_bytes_ - rem : 0;
     out_offset_ = 0;
     outgoing_.pop_front();
   }
   RequestId rid{next_req_++};
   auto encoded = encode({rid, req});
-  write_all_blocking(fd.fd, encoded);
+  write_all_blocking(fd.fd, encoded, deadline_ms);
 
   // First check if any packets are already buffered in incoming_
   auto take_buffered = [&]() -> std::optional<Packet> {
@@ -754,6 +940,8 @@ Message HeldTerminal::sync_rpc(const Message &req) {
   };
 
   for (;;) {
+    if (deadline_ms && holder_now_ms() >= deadline_ms)
+      throw Problem(ErrorCode::Io, "holder rpc timeout");
     Packet pkt;
     if (auto b = take_buffered()) {
       pkt = std::move(*b);
@@ -764,9 +952,19 @@ Message HeldTerminal::sync_rpc(const Message &req) {
         auto n = recv(fd.fd, buf, sizeof buf, 0);
         if (n < 0 && errno == EINTR)
           continue;
-        if (n < 0 && errno == EAGAIN) {
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+          int wait_ms = 2500;
+          if (deadline_ms) {
+            uint64_t now = holder_now_ms();
+            if (now >= deadline_ms)
+              throw Problem(ErrorCode::Io, "holder rpc timeout");
+            wait_ms = int(std::min<uint64_t>(deadline_ms - now, 2500));
+          }
           pollfd p{fd.fd, POLLIN, 0};
-          if (poll(&p, 1, 2500) <= 0)
+          int r = poll(&p, 1, wait_ms);
+          if (r < 0 && errno == EINTR)
+            continue;
+          if (r <= 0)
             throw Problem(ErrorCode::Io, "holder rpc timeout");
           continue;
         }
@@ -775,7 +973,7 @@ Message HeldTerminal::sync_rpc(const Message &req) {
         incoming_.insert(incoming_.end(), buf, buf + n);
         continue;
       }
-      pkt = read_packet_blocking(fd.fd);
+      pkt = read_packet_blocking(fd.fd, deadline_ms);
     }
     if (pkt.request_id.value == 0) {
       pushes_.push_back(std::move(pkt.message));
@@ -1032,8 +1230,14 @@ void HeldTerminal::close_holder() {
   outgoing_.clear();
   out_offset_ = 0;
   out_bytes_ = 0;
-  if (!sock_path_.empty())
+  if (!sock_path_.empty()) {
     unlink(sock_path_.c_str());
+    Fd held_lock;
+    if (probe_and_lock_holder_lock(sock_path_ + ".lock", held_lock) ==
+        LockProbe::UnlockedStale) {
+      unlink((sock_path_ + ".lock").c_str());
+    }
+  }
 }
 
 void HeldTerminal::apply_agent_report(const AgentReport &r) {

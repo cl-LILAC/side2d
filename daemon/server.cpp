@@ -1627,39 +1627,54 @@ class Server {
       throw;
     }
   }
-  template <class F> void with_holder_write(HeldTerminal &t, F &&fn) {
+  template <class F>
+  void with_holder_write(HeldTerminal &t, F &&fn,
+                         bool allow_retry_after_io = false) {
     if (t.is_held() && t.fd.fd < 0) {
       if (!try_reconnect_holder(t))
         throw Problem(ErrorCode::Io, "holder disconnected");
     }
     int before_fd = t.fd.fd;
+    auto cleanup_dead_fd = [&] {
+      if (before_fd >= 0 && t.fd.fd < 0) {
+        epoll_ctl(loop.fd, EPOLL_CTL_DEL, before_fd, nullptr);
+        masters.erase(before_fd);
+      }
+    };
     try {
       fn();
     } catch (const Problem &e) {
       if (t.is_held() && e.code == ErrorCode::Io) {
-        if (before_fd >= 0 && t.fd.fd < 0) {
-          epoll_ctl(loop.fd, EPOLL_CTL_DEL, before_fd, nullptr);
-          masters.erase(before_fd);
+        cleanup_dead_fd();
+        if (allow_retry_after_io) {
+          if (try_reconnect_holder(t)) {
+            fn();
+            arm(t);
+            return;
+          }
+          throw;
         }
+        // Reconnect only to restore future visibility (or mark a dead holder
+        // exited); never silently replay a non-idempotent write.
+        (void)try_reconnect_holder(t);
+        throw Problem(ErrorCode::Io,
+                      "holder write outcome unknown after disconnect");
+      }
+      throw;
+    }
+    if (t.is_held() && t.fd.fd < 0) {
+      cleanup_dead_fd();
+      if (allow_retry_after_io) {
         if (try_reconnect_holder(t)) {
           fn();
           arm(t);
           return;
         }
+        throw Problem(ErrorCode::Io, "holder disconnected");
       }
-      throw;
-    }
-    if (t.is_held() && t.fd.fd < 0) {
-      if (before_fd >= 0) {
-        epoll_ctl(loop.fd, EPOLL_CTL_DEL, before_fd, nullptr);
-        masters.erase(before_fd);
-      }
-      if (try_reconnect_holder(t)) {
-        fn();
-        arm(t);
-        return;
-      }
-      throw Problem(ErrorCode::Io, "holder disconnected");
+      (void)try_reconnect_holder(t);
+      throw Problem(ErrorCode::Io,
+                    "holder write outcome unknown after disconnect");
     }
     arm(t);
   }
@@ -1914,7 +1929,9 @@ class Server {
           } else if constexpr (std::is_same_v<T, TerminalResize>) {
             auto &t = term(m.session_id);
             bool changed = false;
-            with_holder_write(t, [&] { changed = t.resize(m); });
+            with_holder_write(
+                t, [&] { changed = t.resize(m); },
+                /*allow_retry_after_io=*/true);
             if (changed)
               notify_frame(t);
             return Ack{};
@@ -2100,10 +2117,13 @@ class Server {
             if (auto it = terminals.find(m.session_id); it != terminals.end()) {
               if (it->second->summary.alive) {
                 try {
-                  with_holder_write(*it->second, [&] {
-                    it->second->set_agent_identity(m.harness,
-                                                   m.external_session_id);
-                  });
+                  with_holder_write(
+                      *it->second,
+                      [&] {
+                        it->second->set_agent_identity(m.harness,
+                                                       m.external_session_id);
+                      },
+                      /*allow_retry_after_io=*/true);
                 } catch (const Problem &) {
                 }
               }
@@ -2474,14 +2494,19 @@ class Server {
       auto id_str = name.substr(5, name.size() - 10);
       uint64_t raw_id = 0;
       try {
-        raw_id = std::stoull(id_str);
+        size_t pos = 0;
+        raw_id = std::stoull(id_str, &pos);
+        if (pos != id_str.size())
+          continue;
       } catch (...) {
         continue;
       }
       if (!raw_id)
         continue;
       SessionId sid{raw_id};
-      if (auto ht = HeldTerminal::reconnect_held(sid, entry.path().string())) {
+      std::string sock_path = entry.path().string();
+      std::string reason;
+      if (auto ht = HeldTerminal::reconnect_held(sid, sock_path, &reason)) {
         store.reserve_session_id(raw_id);
         auto &probe = probes[sid];
         struct stat st{};
@@ -2503,6 +2528,19 @@ class Server {
         watch(hfd, EPOLLIN, EPOLL_CTL_ADD);
         masters.emplace(hfd, sid);
         terminals.emplace(sid, std::move(ht));
+      } else {
+        struct stat st{};
+        if (lstat(sock_path.c_str(), &st) == 0) {
+          store.reserve_session_id(raw_id);
+          std::cerr << "side2d: failed to recover holder term-" << raw_id
+                    << " (" << sock_path << "): "
+                    << (reason.empty() ? "unavailable" : reason)
+                    << " (preserved on disk; session id reserved)\n";
+        } else {
+          std::cerr << "side2d: skipped stale holder term-" << raw_id << " ("
+                    << sock_path << "): "
+                    << (reason.empty() ? "removed" : reason) << "\n";
+        }
       }
     }
   }

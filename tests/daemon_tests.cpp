@@ -4,6 +4,7 @@
 #ifdef SIDE2_TEST_DESKTOP
 #include "client/panes.hpp"
 #endif
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <deque>
@@ -12,7 +13,10 @@
 #include <fstream>
 #include <ghostty/vt/key/event.h>
 #include <iostream>
+#include <mutex>
+#include <poll.h>
 #include <sstream>
+#include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -2787,6 +2791,489 @@ void holder_auto_reconnect(Fixture &f) {
   check(c.call<TerminalListing>(TerminalList{}).terminals.empty(),
         "dead holder removed after TerminalClose");
 }
+
+void holder_recovery_nondestructive(Fixture &f) {
+  auto holders_dir = f.root + "/state/holders";
+  auto make_dead_unix_socket = [](const std::string &path) {
+    unlink(path.c_str());
+    auto addr = address(path);
+    Fd s(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    sys_check(s.fd >= 0, "test socket");
+    sys_check(bind(s.fd, (sockaddr *)&addr, sizeof addr) == 0, "test bind");
+  };
+
+  // 1. Socket guarded by an active .lock flock must NOT be unlinked on
+  //    ECONNREFUSED, and its session ID must be reserved; genuinely dead
+  //    sockets (released .lock or legacy without .lock) MUST be cleaned up;
+  //    EACCES sockets must NOT be unlinked.
+  f.stop();
+  private_directory(holders_dir);
+
+  std::string locked_sock = holders_dir + "/term-77.sock";
+  std::string locked_lock = locked_sock + ".lock";
+  make_dead_unix_socket(locked_sock);
+  Fd active_lock = lock_file(locked_lock);
+
+  std::string dead_locked_sock = holders_dir + "/term-78.sock";
+  std::string dead_locked_lock = dead_locked_sock + ".lock";
+  make_dead_unix_socket(dead_locked_sock);
+  {
+    Fd released = lock_file(dead_locked_lock);
+  } // flock released; simulates SIGKILLed holder
+
+  std::string dead_legacy_sock = holders_dir + "/term-79.sock";
+  make_dead_unix_socket(dead_legacy_sock);
+
+  std::string eacces_sock = holders_dir + "/term-80.sock";
+  bool test_eacces = (geteuid() != 0);
+  if (test_eacces) {
+    make_dead_unix_socket(eacces_sock);
+    sys_check(chmod(eacces_sock.c_str(), 0000) == 0, "chmod 0000 eacces sock");
+  }
+
+  f.start();
+  {
+    Client c(f.socket);
+    check(fs::exists(locked_sock),
+          "ECONNREFUSED socket with active .lock must NOT be unlinked");
+    check(fs::exists(locked_lock),
+          "active .lock file must NOT be unlinked");
+    check(!fs::exists(dead_locked_sock) && !fs::exists(dead_locked_lock),
+          "dead socket with released .lock must be cleaned up");
+    check(!fs::exists(dead_legacy_sock),
+          "dead legacy socket without .lock must be cleaned up");
+    if (test_eacces) {
+      check(fs::exists(eacces_sock),
+            "EACCES socket must NOT be unlinked");
+    }
+    auto created = c.call<TerminalCreated>(
+        TerminalCreate{80, 12, f.root, {"/bin/sh", "-c", "sleep 30"}});
+    uint64_t expected_min = test_eacces ? 80 : 77;
+    check(created.session_id.value > expected_min,
+          "recover_holders must reserve session IDs for unrecovered sockets");
+    c.call<Ack>(TerminalClose{created.session_id, SIGHUP});
+    c.push<TerminalExited>(
+        [&](const TerminalExited &e) { return e.session_id == created.session_id; });
+    c.call<Ack>(TerminalClose{created.session_id, 0});
+  }
+
+  if (test_eacces) {
+    (void)chmod(eacces_sock.c_str(), 0600);
+    (void)unlink(eacces_sock.c_str());
+  }
+
+  // 2. Once the .lock flock is released, restart cleans up the now-dead socket.
+  f.stop();
+  active_lock = Fd{};
+  f.start();
+  {
+    Client c(f.socket);
+    (void)c.call<TerminalListing>(TerminalList{});
+    check(!fs::exists(locked_sock) && !fs::exists(locked_lock),
+          "released .lock + ECONNREFUSED socket must be cleaned up on restart");
+  }
+
+  // 3. Real live holder temporarily hung (SIGSTOP) during restart:
+  //    daemon startup completes within bounded handshake timeout, preserves the
+  //    holder socket & .lock, reserves its session ID, and recovers it cleanly
+  //    after SIGCONT.
+  SessionId live_sid{};
+  std::string live_sock, live_lock;
+  pid_t holder_pid = -1;
+  {
+    Client c(f.socket);
+    auto created = c.call<TerminalCreated>(TerminalCreate{
+        80,
+        14,
+        f.root,
+        {"/bin/sh", "-c",
+         "echo REAL_HOLDER_ALIVE; while IFS= read -r line; do eval \"$line\"; done"}});
+    live_sid = created.session_id;
+    if (!contains(created.frame, "REAL_HOLDER_ALIVE"))
+      see(c, "REAL_HOLDER_ALIVE");
+    live_sock = holders_dir + "/term-" + std::to_string(live_sid.value) + ".sock";
+    live_lock = live_sock + ".lock";
+    check(fs::exists(live_sock), "real holder socket exists");
+    check(fs::exists(live_lock), "real holder .lock exists");
+    Fd probe = connect_local(live_sock);
+    ucred cred{};
+    socklen_t len = sizeof cred;
+    check(getsockopt(probe.fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0 &&
+              cred.pid > 0,
+          "read live holder pid");
+    holder_pid = cred.pid;
+  }
+
+  f.stop(SIGTERM);
+  check(kill(holder_pid, SIGSTOP) == 0, "pause live holder before restart");
+  auto t0 = std::chrono::steady_clock::now();
+  f.start();
+  {
+    Client c(f.socket);
+    auto terms = c.call<TerminalListing>(TerminalList{}).terminals;
+    auto elapsed = std::chrono::steady_clock::now() - t0;
+    check(elapsed < 3000ms,
+          "hung holder must not stall daemon startup indefinitely");
+    check(terms.empty(), "paused holder skipped during timed-out recovery");
+    check(fs::exists(live_sock) && fs::exists(live_lock),
+          "hung live holder socket and .lock preserved on disk");
+    auto fresh = c.call<TerminalCreated>(
+        TerminalCreate{80, 12, f.root, {"/bin/sh", "-c", "sleep 30"}});
+    check(fresh.session_id.value > live_sid.value,
+          "paused live holder session ID reserved across startup");
+    c.call<Ack>(TerminalClose{fresh.session_id, SIGHUP});
+    c.push<TerminalExited>(
+        [&](const TerminalExited &e) { return e.session_id == fresh.session_id; });
+    c.call<Ack>(TerminalClose{fresh.session_id, 0});
+  }
+  check(kill(holder_pid, SIGCONT) == 0, "resume live holder");
+
+  // Also test temporary EACCES on a real live holder socket during restart.
+  if (test_eacces) {
+    f.stop(SIGTERM);
+    sys_check(chmod(live_sock.c_str(), 0000) == 0, "chmod 0000 live holder");
+    f.start();
+    {
+      Client c(f.socket);
+      check(c.call<TerminalListing>(TerminalList{}).terminals.empty(),
+            "inaccessible live holder skipped during recovery");
+      check(fs::exists(live_sock) && fs::exists(live_lock),
+            "inaccessible live holder socket preserved");
+    }
+    sys_check(chmod(live_sock.c_str(), 0600) == 0, "restore live holder mode");
+  }
+
+  f.stop(SIGTERM);
+  f.start();
+  {
+    Client c(f.socket);
+    auto terms = c.call<TerminalListing>(TerminalList{}).terminals;
+    check(terms.size() == 1 && terms[0].session_id == live_sid && terms[0].alive,
+          "live holder recovered cleanly after pause/EACCES");
+    auto fr = c.call<TerminalFrame>(TerminalAttach{live_sid, {0}});
+    bool saw_alive = false;
+    for (const auto &ln : frame_plain_lines(fr))
+      if (ln.find("REAL_HOLDER_ALIVE") != std::string::npos)
+        saw_alive = true;
+    check(saw_alive, "recovered live holder preserved screen contents");
+    c.call<Ack>(TerminalInputBytes{live_sid, "echo AFTER_RECOVERY_OK\n"});
+    see(c, "AFTER_RECOVERY_OK");
+    c.call<Ack>(TerminalClose{live_sid, SIGHUP});
+    c.push<TerminalExited>(
+        [&](const TerminalExited &e) { return e.session_id == live_sid; });
+    c.call<Ack>(TerminalClose{live_sid, 0});
+  }
+  for (int i = 0; i < 100 && (fs::exists(live_sock) || fs::exists(live_lock));
+       ++i)
+    std::this_thread::sleep_for(10ms);
+  check(!fs::exists(live_sock) && !fs::exists(live_lock),
+        "closed holder cleaned up both socket and .lock");
+}
+
+void holder_write_no_replay(Fixture &f) {
+  f.stop();
+  std::string holders_dir = f.root + "/state/holders";
+  private_directory(holders_dir);
+  constexpr SessionId kSid{42};
+  std::string mock_sock = holders_dir + "/term-42.sock";
+  std::string mock_lock = mock_sock + ".lock";
+  unlink(mock_sock.c_str());
+
+  Fd mock_lock_fd = lock_file(mock_lock);
+  auto addr = address(mock_sock);
+  Fd listener(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+  sys_check(listener.fd >= 0, "mock holder socket");
+  sys_check(bind(listener.fd, (sockaddr *)&addr, sizeof addr) == 0,
+            "mock holder bind");
+  sys_check(chmod(mock_sock.c_str(), 0600) == 0 && listen(listener.fd, 8) == 0,
+            "mock holder listen");
+
+  std::mutex mu;
+  std::vector<std::string> inputs;
+  std::vector<TerminalKeyEvent> keys;
+  std::vector<std::string> pastes;
+  std::vector<int> signals;
+  std::vector<TerminalResize> resizes;
+  std::atomic<int> connections{0};
+  std::atomic<bool> drop_on_next_blocks{false};
+  std::atomic<bool> stop_mock{false};
+
+  std::thread mock_thread([&] {
+    TerminalSummary sum{kSid, 80, 24, true, -1, {1}};
+    while (!stop_mock.load()) {
+      pollfd lp{listener.fd, POLLIN, 0};
+      int r = poll(&lp, 1, 20);
+      if (r <= 0)
+        continue;
+      Fd conn(accept4(listener.fd, nullptr, nullptr, SOCK_CLOEXEC));
+      if (conn.fd < 0)
+        continue;
+      connections.fetch_add(1);
+      while (!stop_mock.load()) {
+        pollfd cp{conn.fd, POLLIN, 0};
+        int cr = poll(&cp, 1, 20);
+        if (cr == 0)
+          continue;
+        if (cr < 0)
+          break;
+        Packet pkt;
+        try {
+          pkt = receive_packet(conn.fd);
+        } catch (...) {
+          break;
+        }
+        bool drop_now = false;
+        Message reply = Ack{};
+        bool send_reply = pkt.request_id.value != 0;
+        std::visit(
+            [&]<class T>(const T &m) {
+              if constexpr (std::is_same_v<T, TerminalList>) {
+                reply = TerminalListing{{sum}};
+              } else if constexpr (std::is_same_v<T, TerminalAttach>) {
+                TerminalFrame fr;
+                fr.session_id = kSid;
+                fr.generation = {1};
+                fr.cols = sum.cols;
+                fr.rows = sum.rows;
+                fr.is_full_snapshot = true;
+                fr.changed.resize(sum.rows);
+                for (uint32_t y = 0; y < sum.rows; ++y)
+                  fr.changed[y].y = y;
+                reply = std::move(fr);
+              } else if constexpr (std::is_same_v<T, TerminalBlocksRead>) {
+                if (drop_on_next_blocks.exchange(false)) {
+                  // Shut down our read half BEFORE sending the reply so the
+                  // daemon's very next pipelined write on this fd is guaranteed
+                  // to fail with EPIPE!
+                  shutdown(conn.fd, SHUT_RD);
+                  drop_now = true;
+                }
+                reply = TerminalBlocks{kSid, {}, ""};
+              } else if constexpr (std::is_same_v<T, TerminalInputBytes>) {
+                std::lock_guard lk(mu);
+                inputs.push_back(m.bytes);
+              } else if constexpr (std::is_same_v<T, TerminalKeyEvent>) {
+                std::lock_guard lk(mu);
+                keys.push_back(m);
+              } else if constexpr (std::is_same_v<T, TerminalPaste>) {
+                std::lock_guard lk(mu);
+                pastes.push_back(m.utf8);
+              } else if constexpr (std::is_same_v<T, TerminalResize>) {
+                std::lock_guard lk(mu);
+                resizes.push_back(m);
+                sum.cols = m.cols;
+                sum.rows = m.rows;
+              } else if constexpr (std::is_same_v<T, TerminalClose>) {
+                if (m.signal == -1) {
+                  drop_now = true;
+                } else {
+                  std::lock_guard lk(mu);
+                  signals.push_back(m.signal);
+                }
+              }
+            },
+            pkt.message);
+        if (send_reply) {
+          try {
+            send_packet(conn.fd, {pkt.request_id, std::move(reply)});
+          } catch (...) {
+            break;
+          }
+        }
+        if (drop_now)
+          break;
+      }
+    }
+  });
+
+  struct MockCleanup {
+    Fixture &f;
+    std::atomic<bool> &stop;
+    std::thread &th;
+    Fd &listener;
+    Fd &lock_fd;
+    std::string sock;
+    std::string lock;
+    bool active{true};
+    ~MockCleanup() {
+      if (!active)
+        return;
+      f.stop();
+      stop.store(true);
+      if (th.joinable())
+        th.join();
+      listener = Fd{};
+      unlink(sock.c_str());
+      unlink(lock.c_str());
+      lock_fd = Fd{};
+    }
+  } mock_cleanup{f, stop_mock, mock_thread, listener, mock_lock_fd, mock_sock,
+                 mock_lock};
+
+  f.start();
+  {
+    Client c(f.socket);
+    auto terms = c.call<TerminalListing>(TerminalList{}).terminals;
+    check(terms.size() == 1 && terms[0].session_id == kSid && terms[0].alive,
+          "daemon recovered mock holder");
+    check(connections.load() == 1, "initial holder connection count is 1");
+
+    auto wait_input_seen = [&](const std::string &needle) {
+      for (int i = 0; i < 100; ++i) {
+        {
+          std::lock_guard lk(mu);
+          for (const auto &s : inputs)
+            if (s == needle)
+              return;
+        }
+        std::this_thread::sleep_for(10ms);
+      }
+      throw std::runtime_error("timed out waiting for mock holder input: " +
+                               needle);
+    };
+
+    auto send_pipelined = [&](Message first,
+                              Message second) -> std::pair<Message, Message> {
+      uint64_t id1 = ++c.seq;
+      uint64_t id2 = ++c.seq;
+      Bytes b1 = encode({{id1}, std::move(first)});
+      Bytes b2 = encode({{id2}, std::move(second)});
+      Bytes combined;
+      combined.reserve(b1.size() + b2.size());
+      combined.insert(combined.end(), b1.begin(), b1.end());
+      combined.insert(combined.end(), b2.begin(), b2.end());
+      size_t pos = 0;
+      while (pos < combined.size()) {
+        auto n = send(c.fd.fd, combined.data() + pos, combined.size() - pos,
+                      MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR)
+          continue;
+        sys_check(n > 0, "pipelined send");
+        pos += size_t(n);
+      }
+      std::optional<Message> r1, r2;
+      while (!r1 || !r2) {
+        auto pkt = receive_packet(c.fd.fd);
+        if (!pkt.request_id.value) {
+          c.pushes.push_back(std::move(pkt.message));
+          continue;
+        }
+        if (pkt.request_id.value == id1)
+          r1 = std::move(pkt.message);
+        else if (pkt.request_id.value == id2)
+          r2 = std::move(pkt.message);
+        else
+          check(false, "unexpected request id in pipelined response");
+      }
+      return {std::move(*r1), std::move(*r2)};
+    };
+
+    auto assert_outcome_unknown = [](const Message &resp, const char *label) {
+      auto *err = std::get_if<ErrorResponse>(&resp);
+      check(err != nullptr, label);
+      check(err->code == ErrorCode::Io,
+            "non-idempotent write disconnect must return ErrorCode::Io");
+      check(err->message.find("outcome unknown") != std::string::npos,
+            "error message must report unknown write outcome");
+    };
+
+    // Baseline healthy write succeeds once.
+    c.call<Ack>(TerminalInputBytes{kSid, "BASELINE\n"});
+    wait_input_seen("BASELINE\n");
+
+    // 1. TerminalInputBytes mid-write disconnect: MUST NOT replay!
+    drop_on_next_blocks.store(true);
+    auto [tf1, inp_resp] = send_pipelined(
+        TranscriptFind{kSid, "", "", ""},
+        TerminalInputBytes{kSid, "NEVER_DOUBLE_SEND\n"});
+    check(std::holds_alternative<TranscriptPath>(tf1),
+          "pipelined TranscriptFind completed");
+    assert_outcome_unknown(
+        inp_resp, "TerminalInputBytes mid-write drop must return Io error");
+
+    // Subsequent fresh write must succeed on the reconnected holder, and
+    // ordering proves NEVER_DOUBLE_SEND was never replayed onto the new conn.
+    c.call<Ack>(TerminalInputBytes{kSid, "AFTER_INPUT_DROP\n"});
+    wait_input_seen("AFTER_INPUT_DROP\n");
+    {
+      std::lock_guard lk(mu);
+      for (const auto &s : inputs)
+        check(s != "NEVER_DOUBLE_SEND\n",
+              "TerminalInputBytes must NOT be silently replayed after I/O drop");
+    }
+    check(connections.load() >= 2,
+          "daemon reconnected to holder after disconnect");
+
+    // 2. TerminalKeyEvent mid-write disconnect: MUST NOT replay!
+    drop_on_next_blocks.store(true);
+    auto [tf2, key_resp] = send_pipelined(
+        TranscriptFind{kSid, "", "", ""},
+        TerminalKeyEvent{kSid, GHOSTTY_KEY_ENTER, 1, 0, "\r"});
+    check(std::holds_alternative<TranscriptPath>(tf2),
+          "pipelined TranscriptFind #2 completed");
+    assert_outcome_unknown(
+        key_resp, "TerminalKeyEvent mid-write drop must return Io error");
+
+    // 3. TerminalPaste mid-write disconnect: MUST NOT replay!
+    drop_on_next_blocks.store(true);
+    auto [tf3, paste_resp] = send_pipelined(
+        TranscriptFind{kSid, "", "", ""},
+        TerminalPaste{kSid, "NEVER_REPLAY_PASTE"});
+    check(std::holds_alternative<TranscriptPath>(tf3),
+          "pipelined TranscriptFind #3 completed");
+    assert_outcome_unknown(
+        paste_resp, "TerminalPaste mid-write drop must return Io error");
+
+    // 4. TerminalClose (signal) mid-write disconnect: MUST NOT replay!
+    drop_on_next_blocks.store(true);
+    auto [tf4, sig_resp] = send_pipelined(
+        TranscriptFind{kSid, "", "", ""}, TerminalClose{kSid, SIGINT});
+    check(std::holds_alternative<TranscriptPath>(tf4),
+          "pipelined TranscriptFind #4 completed");
+    assert_outcome_unknown(
+        sig_resp, "TerminalClose signal mid-write drop must return Io error");
+
+    // Flush a marker on the reconnected socket to synchronize before checking
+    // that none of key/paste/signal were replayed.
+    c.call<Ack>(TerminalInputBytes{kSid, "SYNC_MARKER\n"});
+    wait_input_seen("SYNC_MARKER\n");
+    {
+      std::lock_guard lk(mu);
+      check(keys.empty(), "TerminalKeyEvent must NOT be replayed");
+      check(pastes.empty(), "TerminalPaste must NOT be replayed");
+      check(signals.empty(), "TerminalClose signal must NOT be replayed");
+    }
+
+    // 5. Idempotent TerminalResize MAY retry after reconnect and succeed!
+    drop_on_next_blocks.store(true);
+    auto [tf5, resize_resp] = send_pipelined(
+        TranscriptFind{kSid, "", "", ""}, TerminalResize{kSid, 100, 30, 8, 16});
+    check(std::holds_alternative<TranscriptPath>(tf5),
+          "pipelined TranscriptFind #5 completed");
+    check(std::holds_alternative<Ack>(resize_resp),
+          "idempotent TerminalResize should retry and succeed on reconnect");
+    c.call<Ack>(TerminalInputBytes{kSid, "AFTER_RESIZE\n"});
+    wait_input_seen("AFTER_RESIZE\n");
+    {
+      std::lock_guard lk(mu);
+      check(resizes.size() == 1 && resizes[0].cols == 100 &&
+                resizes[0].rows == 30,
+            "idempotent TerminalResize delivered once on reconnected holder");
+    }
+  }
+
+  // Tear down mock cleanly and leave daemon running for main() epilogue.
+  f.stop();
+  stop_mock.store(true);
+  if (mock_thread.joinable())
+    mock_thread.join();
+  listener = Fd{};
+  unlink(mock_sock.c_str());
+  unlink(mock_lock.c_str());
+  mock_lock_fd = Fd{};
+  mock_cleanup.active = false;
+  f.start();
+}
 int pty_fixture(const char *expected_cwd) {
   if (fs::current_path() != expected_cwd || !getenv("SIDE2_SESSION_ID") ||
       !getenv("SIDE2_DAEMON_ID") || !getenv("SIDE2_SOCKET") ||
@@ -3186,7 +3673,9 @@ int main(int argc, char **argv) {
     Fixture f(daemon_exe,
               suite == "holder_survives_restart" ||
                   suite == "holder_self_rebuild" ||
-                  suite == "holder_auto_reconnect",
+                  suite == "holder_auto_reconnect" ||
+                  suite == "holder_recovery_nondestructive" ||
+                  suite == "holder_write_no_replay",
               suite == "config_sync" || suite == "codec" ||
                   suite == "indicators_and_resume" || suite == "wire_v5");
     if (suite == "lsp")
@@ -3242,6 +3731,10 @@ int main(int argc, char **argv) {
       holder_self_rebuild(f, exe_dir);
     else if (suite == "holder_auto_reconnect")
       holder_auto_reconnect(f);
+    else if (suite == "holder_recovery_nondestructive")
+      holder_recovery_nondestructive(f);
+    else if (suite == "holder_write_no_replay")
+      holder_write_no_replay(f);
     else if (suite == "dead_terminal_reap")
       dead_terminal_reap(daemon_exe);
     else

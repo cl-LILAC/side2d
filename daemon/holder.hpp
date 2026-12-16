@@ -44,8 +44,8 @@ private:
   std::deque<TerminalFrame> ring_;
   AgentStatusUpdate agent_status_;
 
-  void init_connected_holder(Fd conn);
-  Message sync_rpc(const Message &req);
+  void init_connected_holder(Fd conn, uint64_t handshake_timeout_ms = 2000);
+  Message sync_rpc(const Message &req, uint64_t deadline_ms = 0);
   void enqueue_frame(Bytes encoded);
   void enqueue_async(const Message &m);
   void ingest_push(Message m, std::vector<TerminalSignal> &sigs,
@@ -58,7 +58,8 @@ public:
   Fd fd; // master PTY fd (local) or holder UNIX socket fd (held)
 
   explicit HeldTerminal(std::unique_ptr<Terminal> local);
-  HeldTerminal(SessionId id, Fd conn, std::string sock_path);
+  HeldTerminal(SessionId id, Fd conn, std::string sock_path,
+               uint64_t handshake_timeout_ms = 2000);
   ~HeldTerminal();
   HeldTerminal(const HeldTerminal &) = delete;
 
@@ -66,7 +67,8 @@ public:
   spawn_held(SessionId id, const TerminalCreate &args, DaemonId did,
              const std::string &daemon_sock, const std::string &holders_dir);
   static std::unique_ptr<HeldTerminal>
-  reconnect_held(SessionId id, const std::string &sock_path);
+  reconnect_held(SessionId id, const std::string &sock_path,
+                 std::string *reason = nullptr);
 
   bool reconnect(bool *gone = nullptr);
   bool is_held() const { return !local_; }
