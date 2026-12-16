@@ -1,5 +1,6 @@
 #include "daemon/ops.hpp"
 #include "daemon/log.hpp"
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstdlib>
@@ -320,7 +321,7 @@ static_assert(std::variant_size_v<Message> == 132,
               "update daemon/ops.cpp message classification table when adding "
               "new Message alternatives");
 
-constexpr std::array<OpSpec, 28> kWsV2Methods{{
+constexpr std::array<OpSpec, 35> kWsV2Methods{{
     {"ping", OpKind::Read, Scope::None, true},
     {"resume", OpKind::Read, Scope::None, true},
     {"workspace.get", OpKind::Read, Scope::WorkspaceRead, true},
@@ -350,6 +351,13 @@ constexpr std::array<OpSpec, 28> kWsV2Methods{{
     {"transcript.subscribe", OpKind::Read, Scope::TranscriptRead, true},
     {"transcript.unsubscribe", OpKind::IdempotentWrite, Scope::TranscriptRead,
      true},
+    {"token.issue", OpKind::Admin, Scope::AdminTokens, true},
+    {"token.list", OpKind::Read, Scope::AdminTokens, true},
+    {"token.revoke", OpKind::Admin, Scope::AdminTokens, true},
+    {"mesh.invite", OpKind::Admin, Scope::AdminMesh, true},
+    {"mesh.join", OpKind::Admin, Scope::AdminMesh, true},
+    {"mesh.list", OpKind::Read, Scope::AdminMesh, true},
+    {"mesh.revoke", OpKind::Admin, Scope::AdminMesh, true},
 }};
 
 struct NamedScope {
@@ -357,7 +365,7 @@ struct NamedScope {
   uint64_t bit;
 };
 
-constexpr std::array<NamedScope, 18> kScopeNames{{
+constexpr std::array<NamedScope, 21> kScopeNames{{
     {"workspace:read", Scope::WorkspaceRead},
     {"workspace:write", Scope::WorkspaceWrite},
     {"term:meta", Scope::TermMeta},
@@ -376,6 +384,23 @@ constexpr std::array<NamedScope, 18> kScopeNames{{
     {"config:read", Scope::ConfigRead},
     {"config:write", Scope::ConfigWrite},
     {"admin", Scope::Admin},
+    {"admin:tokens", Scope::AdminTokens},
+    {"admin:mesh", Scope::AdminMesh},
+    {"admin:update", Scope::AdminUpdate},
+}};
+
+constexpr std::array<NamedScope, 8> kScopeWildcards{{
+    {"workspace:*", Scope::WorkspaceRead | Scope::WorkspaceWrite},
+    {"term:*", Scope::TermMeta | Scope::TermRead | Scope::TermWrite |
+                   Scope::TermSignal | Scope::TermLifecycle},
+    {"buffer:*",
+     Scope::BufferRead | Scope::BufferPropose | Scope::BufferWrite},
+    {"transcript:*", Scope::TranscriptRead},
+    {"prompt:*", Scope::PromptRead | Scope::PromptAnswer},
+    {"fleet:*", Scope::FleetRead | Scope::FleetRoute},
+    {"config:*", Scope::ConfigRead | Scope::ConfigWrite},
+    {"admin:*", Scope::Admin | Scope::AdminTokens | Scope::AdminMesh |
+                    Scope::AdminUpdate},
 }};
 
 std::string lower_trim(std::string_view sv) {
@@ -404,6 +429,8 @@ uint64_t effective_scopes(uint64_t scopes) {
     scopes |= Scope::BufferPropose | Scope::BufferRead;
   if ((scopes & Scope::ConfigWrite) != 0)
     scopes |= Scope::ConfigRead;
+  if ((scopes & Scope::Admin) != 0)
+    scopes |= Scope::AdminTokens | Scope::AdminMesh | Scope::AdminUpdate;
   return scopes;
 }
 
@@ -421,11 +448,20 @@ uint64_t parse_scopes(std::string_view spec) {
     if (tok == "*" || tok == "all")
       return Scope::All;
     bool matched = false;
-    for (const auto &ns : kScopeNames) {
-      if (tok == ns.name) {
-        mask |= ns.bit;
+    for (const auto &wc : kScopeWildcards) {
+      if (tok == wc.name) {
+        mask |= wc.bit;
         matched = true;
         break;
+      }
+    }
+    if (!matched) {
+      for (const auto &ns : kScopeNames) {
+        if (tok == ns.name) {
+          mask |= ns.bit;
+          matched = true;
+          break;
+        }
       }
     }
     if (!matched) {
@@ -467,6 +503,64 @@ bool has_scopes(const CallerContext &ctx, uint64_t required_scopes) {
   return (eff & required_scopes) == required_scopes;
 }
 
+bool allows_host(const CallerContext &ctx, std::string_view host) {
+  if (ctx.allowed_hosts.empty())
+    return true;
+  if (host.empty())
+    return false;
+  return std::find(ctx.allowed_hosts.begin(), ctx.allowed_hosts.end(), host) !=
+         ctx.allowed_hosts.end();
+}
+
+bool allows_space(const CallerContext &ctx, uint64_t space_id) {
+  if (ctx.allowed_space_ids.empty())
+    return true;
+  return std::find(ctx.allowed_space_ids.begin(), ctx.allowed_space_ids.end(),
+                   space_id) != ctx.allowed_space_ids.end();
+}
+
+bool allows_session(const CallerContext &ctx, uint64_t session_id,
+                    std::optional<uint64_t> owning_space_id) {
+  if (!ctx.allowed_session_ids.empty()) {
+    if (std::find(ctx.allowed_session_ids.begin(),
+                  ctx.allowed_session_ids.end(),
+                  session_id) == ctx.allowed_session_ids.end()) {
+      return false;
+    }
+  }
+  if (!ctx.allowed_space_ids.empty()) {
+    if (!owning_space_id.has_value())
+      return false;
+    if (!allows_space(ctx, *owning_space_id))
+      return false;
+  }
+  return true;
+}
+
+void enforce_resource(const CallerContext &ctx, std::string_view host,
+                      std::optional<uint64_t> space_id,
+                      std::optional<uint64_t> session_id) {
+  if (!allows_host(ctx, host)) {
+    throw PermissionDenied("permission_denied: host '" + std::string(host) +
+                           "' is not permitted for this token");
+  }
+  if (space_id.has_value() && !allows_space(ctx, *space_id)) {
+    throw PermissionDenied("permission_denied: space " +
+                           std::to_string(*space_id) +
+                           " is not permitted for this token");
+  }
+  if (session_id.has_value() && !allows_session(ctx, *session_id, space_id)) {
+    if (!ctx.allowed_space_ids.empty() && !space_id.has_value()) {
+      throw PermissionDenied("permission_denied: session " +
+                             std::to_string(*session_id) +
+                             " has unknown owning space");
+    }
+    throw PermissionDenied("permission_denied: session " +
+                           std::to_string(*session_id) +
+                           " is not permitted for this token");
+  }
+}
+
 const OpSpec &classify_message(const Message &msg) {
   size_t idx = msg.index();
   if (idx < kMessageTable.size())
@@ -498,6 +592,9 @@ const OpSpec &authorize_message(const CallerContext &ctx, const Message &msg) {
 
 OpSpec authorize_ws_v2_method(const CallerContext &ctx, std::string_view method,
                               bool remote_host) {
+  if (ctx.v1_only) {
+    throw PermissionDenied("legacy v1 token is not permitted on side2.v2");
+  }
   auto spec = classify_ws_v2_method(method);
   if (!spec || !spec->allowed_from_client) {
     throw PermissionDenied("permission_denied: unknown or disallowed method: " +

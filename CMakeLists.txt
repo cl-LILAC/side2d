@@ -56,7 +56,7 @@ add_executable(side2d
   daemon/holder.cpp daemon/syntax.cpp daemon/search.cpp daemon/watcher.cpp
   daemon/transcript_watch.cpp daemon/transcript_parser.cpp daemon/fleet.cpp daemon/activity.cpp
   daemon/lsp.cpp daemon/mcp.cpp daemon/lua_daemon.cpp
-  daemon/ops.cpp daemon/ws_v2.cpp
+  daemon/ops.cpp daemon/ws_v2.cpp daemon/auth.cpp daemon/audit.cpp
   tools/side2ctl.cpp tools/mcp_bridge.cpp tools/ws_bridge.cpp tools/tui.cpp)
 target_compile_definitions(side2d PRIVATE SIDE2_UNIFIED_BINARY=1)
 
@@ -93,6 +93,10 @@ if(BUILD_TESTING)
   target_link_libraries(transcript_stream_tests PRIVATE side2_shared side2_json)
   add_test(NAME transcript_stream_tests COMMAND transcript_stream_tests "${PROJECT_SOURCE_DIR}/tests/fixtures/transcripts")
   set_tests_properties(transcript_stream_tests PROPERTIES TIMEOUT 20)
+  add_executable(auth_audit_tests tests/auth_audit_tests.cpp daemon/auth.cpp daemon/audit.cpp daemon/ops.cpp daemon/config_store.cpp)
+  target_link_libraries(auth_audit_tests PRIVATE side2_shared side2_json)
+  add_test(NAME auth_audit_tests COMMAND auth_audit_tests)
+  set_tests_properties(auth_audit_tests PROPERTIES TIMEOUT 15)
   add_executable(side2_daemon_tests tests/daemon_tests.cpp daemon/agent_status.cpp)
   target_link_libraries(side2_daemon_tests PRIVATE side2_shared)
   add_dependencies(side2_daemon_tests side2d)

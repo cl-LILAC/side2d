@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace side2 {
 
@@ -27,6 +28,13 @@ struct Scope {
   static constexpr uint64_t ConfigRead     = 1ULL << 15;
   static constexpr uint64_t ConfigWrite    = 1ULL << 16;
   static constexpr uint64_t Admin          = 1ULL << 17;
+  static constexpr uint64_t AdminTokens    = 1ULL << 18;
+  static constexpr uint64_t AdminMesh      = 1ULL << 19;
+  static constexpr uint64_t AdminUpdate    = 1ULL << 20;
+  static constexpr uint64_t V1LegacyAllowlist =
+      WorkspaceRead | WorkspaceWrite | TermMeta | TermRead | TermWrite |
+      TermSignal | TermLifecycle | TranscriptRead | PromptRead | PromptAnswer |
+      FleetRead | FleetRoute;
   static constexpr uint64_t All            = ~0ULL;
 };
 
@@ -45,6 +53,11 @@ struct CallerContext {
   uint64_t conn_generation{};
   uint64_t req_id{};
   std::string op_id;
+  std::string token_id;
+  bool v1_only{false};
+  std::vector<std::string> allowed_hosts;
+  std::vector<uint64_t> allowed_space_ids;
+  std::vector<uint64_t> allowed_session_ids;
 };
 
 struct OpSpec {
@@ -73,6 +86,20 @@ uint64_t default_scopes_from_env(const char *env_var);
 std::string format_scopes(uint64_t scopes);
 
 bool has_scopes(const CallerContext &ctx, uint64_t required_scopes);
+
+// Resource constraint checks (empty allowed_* list means unconstrained).
+bool allows_host(const CallerContext &ctx, std::string_view host);
+bool allows_space(const CallerContext &ctx, uint64_t space_id);
+bool allows_session(const CallerContext &ctx, uint64_t session_id,
+                    std::optional<uint64_t> owning_space_id = std::nullopt);
+
+// Enforces AND across all non-empty resource dimensions. Fails closed if
+// allowed_space_ids is non-empty and an operation targets a session whose
+// owning_space_id is unknown or not in allowed_space_ids.
+// Throws PermissionDenied on violation.
+void enforce_resource(const CallerContext &ctx, std::string_view host,
+                      std::optional<uint64_t> space_id,
+                      std::optional<uint64_t> session_id);
 
 // Declarative classification tables (default-deny for unknown/server-only ops).
 const OpSpec &classify_message(const Message &msg);
