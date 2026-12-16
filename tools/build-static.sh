@@ -71,7 +71,7 @@ mkdir -p "$ROOT/dist" "$ROOT/build-static"
     readelf -d /work/dist/side2d | grep NEEDED
     echo "=== Full ldd dist/side2d ==="
     ldd /work/dist/side2d
-    if readelf -d /work/dist/side2d | grep NEEDED | grep -E "libSDL3|libluajit|libshaderc|libharfbuzz|libfreetype|libSPIRV|libfontconfig|libvulkan"; then
+    if readelf -d /work/dist/side2d | grep NEEDED | grep -E "libSDL3|libluajit|libssl|libcrypto|libshaderc|libharfbuzz|libfreetype|libSPIRV|libfontconfig|libvulkan"; then
       echo "ERROR: non-core or graphics shared library leaked into DT_NEEDED!" >&2
       exit 1
     fi
