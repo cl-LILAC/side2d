@@ -572,10 +572,13 @@ struct FleetMesh::Impl {
     LocalSendFn send_fn;
     LocalCloseFn close_fn;
     bool hello_done{};
+    bool config_capable{};
+    bool is_mcp_bridge{};
     bool wants_compact_frames{};
     bool wants_event_replay{};
     uint64_t negotiated_caps{WireCapNone};
     std::set<SessionId> attached_sessions;
+    std::set<std::string> watched_transcripts;
   };
 
   struct Peer {
@@ -620,6 +623,7 @@ struct FleetMesh::Impl {
 
     std::set<uint64_t> bound_cookies;
     std::map<SessionId, size_t> attach_refcount;
+    std::map<std::string, size_t> transcript_watch_refcount;
   };
 
   struct FdRef {
@@ -1156,7 +1160,8 @@ struct FleetMesh::Impl {
         if (p.cached_welcome.version >= wire_v5_server_revision) {
           p.phase = Phase::WaitNegotiate;
           uint64_t want_caps = WireCapCompactFrames | WireCapEventReplay |
-                               WireCapTranscriptPush | WireCapHeartbeat;
+                               WireCapTranscriptPush | WireCapHeartbeat |
+                               WireCapLifecycleEvents;
           send_internal(p, ClientNegotiate{want_caps, 0, 0, 0},
                         InflightKind::Handshake);
         } else {
@@ -1336,7 +1341,75 @@ struct FleetMesh::Impl {
       p.dirty = true;
     } else if (const auto *lu = std::get_if<LayoutUpdated>(&msg)) {
       p.cached_welcome.layout = lu->layout;
+    } else if (const auto *lc = std::get_if<TerminalLifecycleEvent>(&msg)) {
+      if (lc->kind == TerminalLifecycleKind::Removed) {
+        std::erase_if(p.info.terminals, [&](const TerminalSummary &t) {
+          return t.session_id == lc->session_id;
+        });
+        std::erase_if(p.info.statuses, [&](const TerminalStatusUpdate &s) {
+          return s.session_id == lc->session_id;
+        });
+        std::erase_if(p.info.agent_statuses, [&](const AgentStatusUpdate &a) {
+          return a.session_id == lc->session_id;
+        });
+        p.dirty = true;
+      } else if (lc->kind == TerminalLifecycleKind::Exited) {
+        for (auto &t : p.info.terminals) {
+          if (t.session_id == lc->session_id) {
+            t.alive = false;
+            t.exit_status = lc->exit_status;
+            break;
+          }
+        }
+        for (auto &cur : p.info.statuses) {
+          if (cur.session_id == lc->session_id) {
+            cur.alive = false;
+            cur.exit_status = lc->exit_status;
+            break;
+          }
+        }
+        p.dirty = true;
+      } else if (lc->kind == TerminalLifecycleKind::Created) {
+        bool exists = false;
+        for (const auto &t : p.info.terminals) {
+          if (t.session_id == lc->session_id) {
+            exists = true;
+            break;
+          }
+        }
+        if (!exists) {
+          TerminalSummary ts{};
+          ts.session_id = lc->session_id;
+          ts.alive = true;
+          ts.exit_status = -1;
+          p.info.terminals.push_back(ts);
+          p.dirty = true;
+        }
+      }
     }
+  }
+
+  static bool should_deliver_push(const BoundClient &bc, const Message &msg) {
+    if (!bc.hello_done)
+      return false;
+    if (std::holds_alternative<McpNotification>(msg))
+      return bc.is_mcp_bridge;
+    if (bc.is_mcp_bridge)
+      return false;
+    if (std::holds_alternative<TerminalLifecycleEvent>(msg))
+      return (bc.negotiated_caps & WireCapLifecycleEvents) != 0;
+    if (const auto *tu = std::get_if<TranscriptUpdate>(&msg))
+      return (bc.negotiated_caps & WireCapTranscriptPush) != 0 &&
+             bc.watched_transcripts.contains(tu->path);
+    if (std::holds_alternative<ConfigChanged>(msg))
+      return bc.config_capable;
+    if (std::holds_alternative<FleetPeerUpdated>(msg))
+      return (bc.negotiated_caps & WireCapFleetMesh) != 0;
+    if (const auto *ts = std::get_if<TerminalSignal>(&msg))
+      return bc.attached_sessions.contains(ts->session_id);
+    if (const auto *te = std::get_if<TerminalExited>(&msg))
+      return bc.attached_sessions.contains(te->session_id);
+    return true;
   }
 
   void deliver_to_client(uint64_t cookie, std::shared_ptr<const Bytes> bytes) {
@@ -1357,7 +1430,8 @@ struct FleetMesh::Impl {
                                     p.bound_cookies.end());
       for (uint64_t cookie : cookies) {
         auto it = bound_clients.find(cookie);
-        if (it == bound_clients.end() || !it->second.wants_event_replay)
+        if (it == bound_clients.end() || !it->second.hello_done ||
+            !it->second.wants_event_replay)
           continue;
         if (!encoded)
           encoded = std::make_shared<const Bytes>(encode(pkt));
@@ -1381,7 +1455,7 @@ struct FleetMesh::Impl {
                                     p.bound_cookies.end());
       for (uint64_t cookie : cookies) {
         auto it = bound_clients.find(cookie);
-        if (it == bound_clients.end() ||
+        if (it == bound_clients.end() || !it->second.hello_done ||
             !it->second.attached_sessions.contains(sid))
           continue;
         if (it->second.wants_compact_frames) {
@@ -1406,7 +1480,7 @@ struct FleetMesh::Impl {
                                     p.bound_cookies.end());
       for (uint64_t cookie : cookies) {
         auto it = bound_clients.find(cookie);
-        if (it == bound_clients.end() ||
+        if (it == bound_clients.end() || !it->second.hello_done ||
             !it->second.attached_sessions.contains(sid))
           continue;
         if (it->second.wants_compact_frames) {
@@ -1423,12 +1497,20 @@ struct FleetMesh::Impl {
       return;
     }
 
-    // Non-frame push: broadcast to all bound clients of this peer.
-    auto encoded = std::make_shared<const Bytes>(encode(pkt));
+    // Non-frame push: filter per downstream bound client handshake,
+    // negotiated capabilities, and subscription/attachment state.
+    std::shared_ptr<const Bytes> encoded;
     std::vector<uint64_t> cookies(p.bound_cookies.begin(),
                                   p.bound_cookies.end());
-    for (uint64_t cookie : cookies)
+    for (uint64_t cookie : cookies) {
+      auto it = bound_clients.find(cookie);
+      if (it == bound_clients.end() ||
+          !should_deliver_push(it->second, pkt.message))
+        continue;
+      if (!encoded)
+        encoded = std::make_shared<const Bytes>(encode(pkt));
       deliver_to_client(cookie, encoded);
+    }
   }
 
   void handle_upstream_packet(Peer &p, Packet &&pkt, uint64_t now) {
@@ -1891,6 +1973,7 @@ struct FleetMesh::Impl {
       return;
     std::string peer_id = bit->second.peer_id;
     std::set<SessionId> attached = std::move(bit->second.attached_sessions);
+    std::set<std::string> watched = std::move(bit->second.watched_transcripts);
     bound_clients.erase(bit);
 
     auto pit = peers.find(peer_id);
@@ -1917,6 +2000,20 @@ struct FleetMesh::Impl {
         p.attach_refcount.erase(rc);
         if (p.phase == Phase::Connected)
           send_internal(p, TerminalDetach{sid}, InflightKind::DropReply);
+      } else {
+        --rc->second;
+      }
+    }
+
+    // Decrement TranscriptWatch refcounts; only unwatch upstream on last client.
+    for (const auto &tpath : watched) {
+      auto rc = p.transcript_watch_refcount.find(tpath);
+      if (rc == p.transcript_watch_refcount.end())
+        continue;
+      if (rc->second <= 1) {
+        p.transcript_watch_refcount.erase(rc);
+        if (p.phase == Phase::Connected)
+          send_internal(p, TranscriptUnwatch{tpath}, InflightKind::DropReply);
       } else {
         --rc->second;
       }
@@ -1997,8 +2094,11 @@ struct FleetMesh::Impl {
     Peer &p = pit->second;
 
     // 1. Intercept Hello locally: synthesize Welcome from peer's cached Welcome.
-    if (std::holds_alternative<Hello>(pkt.message)) {
+    if (auto *h = std::get_if<Hello>(&pkt.message)) {
       bc.hello_done = true;
+      bc.config_capable = h->version >= config_server_revision;
+      bc.is_mcp_bridge = h->client_name == "side2-mcp" ||
+                         h->client_name.starts_with("side2-mcp:");
       Welcome w = p.cached_welcome;
       w.daemon_id = p.info.daemon_id;
       w.version = p.info.protocol_version;
@@ -2016,8 +2116,12 @@ struct FleetMesh::Impl {
           (bc.negotiated_caps & WireCapCompactFrames) != 0;
       bc.wants_event_replay = (bc.negotiated_caps & WireCapEventReplay) != 0;
       ServerCapabilities caps = p.server_caps;
-      caps.capabilities = p.info.capabilities;
-      caps.replay_gap = false;
+      caps.capabilities = bc.negotiated_caps;
+      // FleetMesh does not hold a verified per-client event replay buffer for
+      // bound downstream clients. Never claim replay_gap=false when a client
+      // requests resume from a prior event sequence — force an explicit clean
+      // snapshot resync instead of risking silent event loss.
+      caps.replay_gap = (neg->resume_event_seq > 0);
       auto reply = std::make_shared<const Bytes>(
           encode(Packet{pkt.request_id, std::move(caps)}));
       deliver_to_client(client_cookie, std::move(reply));
@@ -2077,6 +2181,33 @@ struct FleetMesh::Impl {
         deliver_to_client(client_cookie, std::move(reply));
       }
       return;
+    }
+
+    // 5b. TranscriptWatch / TranscriptUnwatch: track per-client transcript subscriptions.
+    if (auto *tw = std::get_if<TranscriptWatch>(&pkt.message)) {
+      if (bc.watched_transcripts.insert(tw->path).second)
+        p.transcript_watch_refcount[tw->path]++;
+    } else if (auto *tu = std::get_if<TranscriptUnwatch>(&pkt.message)) {
+      bool forward_unwatch = false;
+      if (bc.watched_transcripts.erase(tu->path) > 0) {
+        if (auto rc = p.transcript_watch_refcount.find(tu->path);
+            rc != p.transcript_watch_refcount.end()) {
+          if (rc->second <= 1) {
+            p.transcript_watch_refcount.erase(rc);
+            forward_unwatch = true;
+          } else {
+            --rc->second;
+          }
+        }
+      }
+      if (!forward_unwatch) {
+        if (pkt.request_id.value != 0) {
+          auto reply = std::make_shared<const Bytes>(
+              encode(Packet{pkt.request_id, Ack{}}));
+          deliver_to_client(client_cookie, std::move(reply));
+        }
+        return;
+      }
     }
 
     // 6. All other RPCs and fire-and-forget packets.

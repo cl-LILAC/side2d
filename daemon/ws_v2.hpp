@@ -1,0 +1,79 @@
+#pragma once
+#include "daemon/ops.hpp"
+#include "shared/io.hpp"
+#include "shared/protocol.hpp"
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace side2 {
+
+struct WsV2TerminalInfo {
+  TerminalSummary summary;
+  bool attention{};
+  bool unread{};
+  AgentStatusUpdate agent;
+};
+
+struct WsV2ResumeResult {
+  bool resync_required{};
+  uint64_t epoch{};
+  uint64_t cursor{};
+  std::vector<std::pair<uint64_t, Message>> events;
+};
+
+struct WsV2Host {
+  std::function<std::string()> peer_id;
+  std::function<DaemonId()> daemon_id;
+  std::function<std::string()> boot_id;
+  std::function<uint64_t()> epoch;
+  std::function<uint64_t()> current_cursor;
+  std::function<const WorkspaceState &()> workspace;
+  std::function<std::vector<WsV2TerminalInfo>()> list_terminals;
+  std::function<FleetPeersListing()> list_fleet_peers;
+  std::function<bool(const std::string &)> is_local_host;
+  std::function<void(const CallerContext &, Message,
+                     std::function<void(Message)>)>
+      dispatch_local;
+  std::function<void(const std::string &host, const CallerContext &, Message,
+                     std::function<void(Message)>)>
+      dispatch_fleet;
+  std::function<TerminalFrame(SessionId, Generation)> snapshot_terminal;
+  std::function<std::optional<TerminalSummary>(SessionId)> terminal_summary;
+  std::function<void(SessionId, int sig)> signal_terminal;
+  std::function<WsV2ResumeResult(uint64_t req_epoch, uint64_t req_cursor)>
+      resume_ring;
+  std::function<uint64_t()> now_ms;
+};
+
+class WsV2Server {
+  struct Impl;
+  std::unique_ptr<Impl> impl;
+
+public:
+  WsV2Server(int epoll_fd, std::string socket_path, WsV2Host host);
+  ~WsV2Server();
+
+  WsV2Server(const WsV2Server &) = delete;
+  WsV2Server &operator=(const WsV2Server &) = delete;
+
+  const std::string &socket_path() const;
+  bool owns_fd(int fd) const;
+  void handle_fd(int fd, uint32_t events);
+  void tick(uint64_t now_ms);
+  int next_timeout_ms(uint64_t now_ms) const;
+
+  void on_event(uint64_t seq, const Message &msg);
+  void on_fleet_update(const FleetPeerInfo &peer);
+  void on_terminal_frame(SessionId sid);
+  void on_terminal_removed(SessionId sid);
+};
+
+// Encode a TerminalFrame into the side2.v2 "S2F2" binary frame payload.
+Bytes encode_s2f2_frame(const TerminalFrame &frame);
+
+} // namespace side2

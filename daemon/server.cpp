@@ -6,12 +6,14 @@
 #include "daemon/log.hpp"
 #include "daemon/lsp.hpp"
 #include "daemon/mcp.hpp"
+#include "daemon/ops.hpp"
 #include "daemon/reaper.hpp"
 #include "daemon/search.hpp"
 #include "daemon/store.hpp"
 #include "daemon/terminal.hpp"
 #include "daemon/transcript_watch.hpp"
 #include "daemon/watcher.hpp"
+#include "daemon/ws_v2.hpp"
 #include "shared/embedded_assets.hpp"
 #include <algorithm>
 #include <array>
@@ -360,6 +362,7 @@ find_transcript(const TranscriptFind &req, uint64_t earliest_ms = 0,
 struct Client {
   Fd socket;
   uint64_t cookie{};
+  CallerContext caller;
   bool bridge{}, config_capable{}, fleet_bound{};
   SessionId bound_session_id{};
   bool ready{}, drop{}, closing{};
@@ -379,19 +382,22 @@ class Server {
   static constexpr uint64_t supported_wire_caps =
       WireCapCompactFrames | WireCapEventReplay | WireCapTranscriptPush |
       WireCapFleetMesh | WireCapHeartbeat | WireCapImageFetch |
-      WireCapTerminalRename;
+      WireCapTerminalRename | WireCapLifecycleEvents;
   Store store;
   Search search;
   Watcher watcher;
   TranscriptWatcher transcript_watcher;
   std::unique_ptr<FleetMesh> fleet;
-  std::string path, state_dir;
+  std::unique_ptr<WsV2Server> ws_v2;
+  std::string path, state_dir, ws_unix_path;
   bool use_holders{true};
   ReapConfig reap_cfg;
   Fd socket_lock, listener, loop, signals;
   Activity activity;
   bool bound{}, running{true};
   DaemonId id;
+  std::string boot_id_hex;
+  uint64_t daemon_epoch{};
   std::map<int, Client> clients;
   std::unique_ptr<Lsp> lsp;
   std::unique_ptr<Mcp> mcp;
@@ -548,19 +554,31 @@ class Server {
            std::holds_alternative<PromptOpened>(m) ||
            std::holds_alternative<PromptResult>(m) ||
            std::holds_alternative<ConfigChanged>(m) ||
-           std::holds_alternative<TerminalExited>(m);
+           std::holds_alternative<TerminalExited>(m) ||
+           std::holds_alternative<TerminalLifecycleEvent>(m);
   }
   void replay_events(Client &c, uint64_t resume_event_seq) {
+    uint64_t last_sent_seq = resume_event_seq;
     for (const auto &[seq, ev] : event_ring) {
       if (seq <= resume_event_seq)
         continue;
       if (!c.config_capable && std::holds_alternative<ConfigChanged>(ev))
         continue;
+      if ((c.capabilities & WireCapLifecycleEvents) == 0 &&
+          std::holds_alternative<TerminalLifecycleEvent>(ev))
+        continue;
       enqueue(c, std::make_shared<const Bytes>(encode({{}, ev})));
       enqueue(c, std::make_shared<const Bytes>(
                      encode({{}, EventSeqMarker{seq}})));
+      last_sent_seq = seq;
       if (c.drop || c.closing)
         break;
+    }
+    if (!c.drop && !c.closing && !event_ring.empty() &&
+        event_ring.back().first > last_sent_seq &&
+        (c.capabilities & WireCapEventReplay) != 0) {
+      enqueue(c, std::make_shared<const Bytes>(
+                     encode({{}, EventSeqMarker{event_ring.back().first}})));
     }
   }
   void emit(const Message &m, std::optional<SessionId> session = {}) {
@@ -576,11 +594,15 @@ class Server {
       while (event_ring.size() > max_event_ring)
         event_ring.pop_front();
     }
+    if (ws_v2)
+      ws_v2->on_event(seq, m);
     std::shared_ptr<const Bytes> blob;
     std::shared_ptr<const Bytes> seq_blob;
     for (auto &[fd, c] : clients)
       if (c.ready && !c.drop && !c.fleet_bound &&
           (c.config_capable || !std::holds_alternative<ConfigChanged>(m)) &&
+          ((c.capabilities & WireCapLifecycleEvents) != 0 ||
+           !std::holds_alternative<TerminalLifecycleEvent>(m)) &&
           c.bridge == std::holds_alternative<McpNotification>(m) &&
           (!session || c.attached.contains(*session))) {
         if (!blob)
@@ -649,13 +671,38 @@ class Server {
       save_dead_timestamps(state_dir, dead_since_ms);
     return inserted;
   }
+  std::set<SessionId> referenced_workspace_sessions() const {
+    std::set<SessionId> out;
+    for (const auto &tab : store.workspace().tabs)
+      for (const auto &node : tab.nodes)
+        if (!node.is_split && node.kind == PaneKind::Terminal &&
+            node.session_id.value)
+          out.insert(node.session_id);
+    return out;
+  }
+  void emit_detached_terminals(const std::set<SessionId> &before,
+                               std::string_view cause) {
+    auto after = referenced_workspace_sessions();
+    uint64_t rev = store.workspace().workspace_rev;
+    for (SessionId sid : before) {
+      if (!after.contains(sid)) {
+        if (auto it = terminals.find(sid); it != terminals.end()) {
+          emit(TerminalLifecycleEvent{sid, TerminalLifecycleKind::Detached,
+                                      it->second->summary.exit_status, rev,
+                                      std::string(cause)});
+        }
+      }
+    }
+  }
   bool destroy_terminal(SessionId sid,
                         ReapPaneAction pane_action = ReapPaneAction::None,
-                        bool persist_dead = true) {
+                        bool persist_dead = true,
+                        std::string_view cause = "closed") {
     auto it = terminals.find(sid);
     if (it == terminals.end())
       return false;
     auto &t = *it->second;
+    int32_t exit_status = t.summary.exit_status;
     if (t.fd.fd >= 0) {
       epoll_ctl(loop.fd, EPOLL_CTL_DEL, t.fd.fd, nullptr);
       masters.erase(t.fd.fd);
@@ -666,6 +713,8 @@ class Server {
       p.last_sent.erase(sid);
       p.pending_frames.erase(sid);
     }
+    if (ws_v2)
+      ws_v2->on_terminal_removed(sid);
     terminals.erase(it);
     probes.erase(sid);
     submit_queues.erase(sid);
@@ -680,6 +729,9 @@ class Server {
       ws_changed = store.detach_reaped_terminal(sid);
     if (ws_changed)
       emit(WorkspaceStateUpdated{store.workspace()});
+    emit(TerminalLifecycleEvent{sid, TerminalLifecycleKind::Removed,
+                                exit_status, store.workspace().workspace_rev,
+                                std::string(cause)});
     return true;
   }
   void reap_dead_terminals() {
@@ -689,7 +741,7 @@ class Server {
                         dead_since_ms, wall_now_ms(), dead_dirty);
     for (const auto &decision : to_reap) {
       if (destroy_terminal(decision.session_id, decision.action,
-                           /*persist_dead=*/false))
+                           /*persist_dead=*/false, "reaped"))
         dead_dirty = true;
     }
     if (dead_dirty)
@@ -925,6 +977,8 @@ class Server {
   }
   void notify_frame(HeldTerminal &t) {
     auto sid = t.summary.session_id;
+    if (ws_v2)
+      ws_v2->on_terminal_frame(sid);
     for (auto &[fd, c] : clients) {
       if (c.ready && !c.drop && !c.bridge && c.attached.contains(sid)) {
         c.pending_frames.insert(sid);
@@ -959,6 +1013,9 @@ class Server {
     if (res.exited) {
       record_terminal_dead(sid);
       emit(*res.exited, sid);
+      emit(TerminalLifecycleEvent{sid, TerminalLifecycleKind::Exited,
+                                  t.summary.exit_status,
+                                  store.workspace().workspace_rev, "exited"});
       status_changed = true;
     }
     if (status_changed)
@@ -982,6 +1039,9 @@ class Server {
     t.summary.exit_status = -1;
     record_terminal_dead(sid);
     emit(TerminalExited{sid, -1, 0}, sid);
+    emit(TerminalLifecycleEvent{sid, TerminalLifecycleKind::Exited, -1,
+                                store.workspace().workspace_rev,
+                                "holder_gone"});
     emit(TerminalStatusUpdate{sid, t.attention, t.unread, false, -1});
     publish_agent(t);
   }
@@ -1184,6 +1244,8 @@ class Server {
     if (!fleet)
       return;
     for (auto &peer : fleet->take_dirty_peers()) {
+      if (ws_v2)
+        ws_v2->on_fleet_update(peer);
       auto blob = std::make_shared<const Bytes>(
           encode({{}, FleetPeerUpdated{std::move(peer)}}));
       for (auto &[fd, c] : clients) {
@@ -1196,6 +1258,7 @@ class Server {
   }
   Message handle(Client &c, Message &message) {
     if (auto *fb = std::get_if<FleetBind>(&message)) {
+      authorize_message(c.caller, message);
       if (c.ready || c.fleet_bound)
         throw Problem(ErrorCode::Invalid, "FleetBind must precede Hello");
       if (!fleet)
@@ -1222,8 +1285,9 @@ class Server {
       return Ack{};
     }
     if (auto *h = std::get_if<Hello>(&message)) {
+      authorize_message(c.caller, message);
       if (h->version < protocol_version ||
-          h->version > terminal_rename_server_revision)
+          h->version > lifecycle_server_revision)
         throw Problem(ErrorCode::Version, "unsupported protocol version");
       if (c.ready)
         throw Problem(ErrorCode::Invalid, "duplicate Hello");
@@ -1242,11 +1306,12 @@ class Server {
       }
       c.config_capable = h->version >= config_server_revision;
       c.ready = true;
-      return Welcome{id, terminal_rename_server_revision, list(), store.list(),
+      return Welcome{id, lifecycle_server_revision, list(), store.list(),
                      store.layout()};
     }
     if (!c.ready)
       throw Problem(ErrorCode::Version, "send Hello first");
+    authorize_message(c.caller, message);
     return std::visit(
         [&]<class T>(T &m) -> Message {
           if constexpr (std::is_same_v<T, DaemonReload>) {
@@ -1285,6 +1350,9 @@ class Server {
             c.attached.insert(sid);
             c.last_sent[sid] = initial.generation;
             emit(TerminalStatusUpdate{sid, false, false, true, -1});
+            emit(TerminalLifecycleEvent{sid, TerminalLifecycleKind::Created, -1,
+                                        store.workspace().workspace_rev,
+                                        "created"});
             publish_agent(t);
             return TerminalCreated{sid, std::move(initial)};
           } else if constexpr (std::is_same_v<T, TerminalBlocksRead>) {
@@ -1483,8 +1551,10 @@ class Server {
             emit(WorkspaceStateUpdated{store.workspace()});
             return s;
           } else if constexpr (std::is_same_v<T, SpaceDelete>) {
+            auto before = referenced_workspace_sessions();
             store.space_delete(m.space_id);
             emit(WorkspaceStateUpdated{store.workspace()});
+            emit_detached_terminals(before, "space_deleted");
             return Ack{};
           } else if constexpr (std::is_same_v<T, SpaceSelect>) {
             auto ws_state = store.space_select(m.space_id);
@@ -1496,17 +1566,21 @@ class Server {
             emit(WorkspaceStateUpdated{store.workspace()});
             return tab;
           } else if constexpr (std::is_same_v<T, TabUpdate>) {
+            auto before = referenced_workspace_sessions();
             seed_pane_identities(m.nodes);
             auto tab = store.tab_update(m);
             emit(WorkspaceStateUpdated{store.workspace()});
+            emit_detached_terminals(before, "pane_detached");
             return tab;
           } else if constexpr (std::is_same_v<T, TabReorder>) {
             auto s = store.tab_reorder(m);
             emit(WorkspaceStateUpdated{store.workspace()});
             return s;
           } else if constexpr (std::is_same_v<T, TabClose>) {
+            auto before = referenced_workspace_sessions();
             store.tab_close(m.tab_id);
             emit(WorkspaceStateUpdated{store.workspace()});
+            emit_detached_terminals(before, "tab_closed");
             return Ack{};
           } else if constexpr (std::is_same_v<T, TabSelect>) {
             auto s = store.tab_select(m);
@@ -1734,6 +1808,9 @@ class Server {
               enqueue(it->second, std::make_shared<const Bytes>(
                                       encode({id, std::move(response)})));
           };
+          c.caller.req_id = packet.request_id.value;
+          if (c.ready)
+            authorize_message(c.caller, packet.message);
           if (c.ready && c.bridge) {
             auto req = std::get_if<McpRequest>(&packet.message);
             if (!req)
@@ -1811,7 +1888,14 @@ class Server {
       return;
     int fd = s.fd;
     watch(fd, EPOLLIN | EPOLLRDHUP, EPOLL_CTL_ADD);
-    clients.emplace(fd, Client{std::move(s), ++next_client});
+    Client cl;
+    cl.socket = std::move(s);
+    cl.cookie = ++next_client;
+    cl.caller.principal = "uid:" + std::to_string(geteuid());
+    cl.caller.auth_kind = "uds_peercred";
+    cl.caller.scopes = default_scopes_from_env("SIDE2_IPC_DEFAULT_SCOPES");
+    cl.caller.conn_generation = cl.cookie;
+    clients.emplace(fd, std::move(cl));
   }
   void finish(HeldTerminal &t) {
     auto sid = t.summary.session_id;
@@ -1823,6 +1907,8 @@ class Server {
     t.mark_local_exited(exit_status);
     record_terminal_dead(sid);
     emit(it->second, sid);
+    emit(TerminalLifecycleEvent{sid, TerminalLifecycleKind::Exited, exit_status,
+                                store.workspace().workspace_rev, "exited"});
     emit(TerminalStatusUpdate{sid, t.attention, t.unread, false, exit_status});
     publish_agent(t);
     pending_exit.erase(it);
@@ -1949,11 +2035,29 @@ class Server {
 public:
   Server(std::string socket_path, std::string state,
          std::map<std::string, std::string> commands, bool allow,
-         std::string script, bool holders = true, ReapConfig reap = {})
+         std::string script, bool holders = true, ReapConfig reap = {},
+         std::string ws_unix = {})
       : store(state), path(std::move(socket_path)), state_dir(std::move(state)),
-        use_holders(holders), reap_cfg(reap) {
+        ws_unix_path(std::move(ws_unix)), use_holders(holders), reap_cfg(reap) {
     sys_check(getrandom(&id.value, sizeof id.value, 0) == sizeof id.value,
               "daemon id");
+    {
+      std::array<uint8_t, 16> boot_bytes{};
+      sys_check(getrandom(boot_bytes.data(), boot_bytes.size(), 0) ==
+                    ssize_t(boot_bytes.size()),
+                "boot id");
+      static constexpr char kHex[] = "0123456789abcdef";
+      boot_id_hex.reserve(32);
+      for (uint8_t b : boot_bytes) {
+        boot_id_hex.push_back(kHex[b >> 4]);
+        boot_id_hex.push_back(kHex[b & 0x0f]);
+      }
+      sys_check(getrandom(&daemon_epoch, sizeof daemon_epoch, 0) ==
+                    sizeof daemon_epoch,
+                "daemon epoch");
+      if (daemon_epoch == 0)
+        daemon_epoch = 1;
+    }
     auto address_ = address(path);
     private_directory(std::filesystem::path(path).parent_path().string());
     socket_lock = lock_file(path + ".lock");
@@ -2035,6 +2139,132 @@ public:
     watch(transcript_watcher.fd(), EPOLLIN, EPOLL_CTL_ADD);
     fleet = std::make_unique<FleetMesh>(loop.fd);
     fleet->load_default_config();
+    if (!ws_unix_path.empty()) {
+      WsV2Host ws_host;
+      ws_host.peer_id = [this]() {
+        return fleet ? fleet->local_label() : std::string("local");
+      };
+      ws_host.daemon_id = [this]() { return id; };
+      ws_host.boot_id = [this]() { return boot_id_hex; };
+      ws_host.epoch = [this]() { return daemon_epoch; };
+      ws_host.current_cursor = [this]() { return next_event_seq; };
+      ws_host.workspace = [this]() -> const WorkspaceState & {
+        return store.workspace();
+      };
+      ws_host.list_terminals = [this]() {
+        std::vector<WsV2TerminalInfo> out;
+        out.reserve(terminals.size());
+        for (auto &[sid, t] : terminals) {
+          WsV2TerminalInfo ti;
+          ti.summary = t->summary;
+          ti.attention = t->attention;
+          ti.unread = t->unread;
+          ti.agent = resolved_status(*t);
+          out.push_back(std::move(ti));
+        }
+        return out;
+      };
+      ws_host.list_fleet_peers = [this]() {
+        return fleet ? fleet->list_peers() : FleetPeersListing{};
+      };
+      ws_host.is_local_host = [this](const std::string &h) {
+        return fleet ? fleet->is_local_host(h) : (h.empty() || h == "local");
+      };
+      ws_host.dispatch_local = [this](const CallerContext &caller, Message msg,
+                                      std::function<void(Message)> reply) {
+        try {
+          authorize_message(caller, msg);
+          if (dispatch_async_holder(msg, reply))
+            return;
+          Client local;
+          local.ready = true;
+          local.caller = caller;
+          Message res = handle(local, msg);
+          reply(std::move(res));
+        } catch (const PermissionDenied &e) {
+          reply(ErrorResponse{ErrorCode::Invalid, e.what()});
+        } catch (const Problem &e) {
+          reply(ErrorResponse{e.code, e.what()});
+        } catch (const std::exception &e) {
+          reply(ErrorResponse{ErrorCode::Io, e.what()});
+        }
+      };
+      ws_host.dispatch_fleet = [this](const std::string &target_host,
+                                      const CallerContext &caller, Message msg,
+                                      std::function<void(Message)> reply) {
+        try {
+          authorize_message(caller, msg);
+          if (!fleet)
+            throw Problem(ErrorCode::Io, "fleet mesh unavailable");
+          fleet->call_peer(target_host, std::move(msg), std::move(reply));
+        } catch (const PermissionDenied &e) {
+          reply(ErrorResponse{ErrorCode::Invalid, e.what()});
+        } catch (const Problem &e) {
+          reply(ErrorResponse{e.code, e.what()});
+        } catch (const std::exception &e) {
+          reply(ErrorResponse{ErrorCode::Io, e.what()});
+        }
+      };
+      ws_host.snapshot_terminal = [this](SessionId sid, Generation seen) {
+        auto &t = term(sid);
+        if (t.is_held() && t.fd.fd < 0)
+          try_reconnect_holder(t);
+        drain_holder_pushes(t);
+        return t.attach(seen);
+      };
+      ws_host.terminal_summary = [this](SessionId sid)
+          -> std::optional<TerminalSummary> {
+        auto it = terminals.find(sid);
+        if (it == terminals.end())
+          return std::nullopt;
+        return it->second->summary;
+      };
+      ws_host.signal_terminal = [this](SessionId sid, int sig) {
+        if (sig <= 0 || sig >= NSIG)
+          throw Problem(ErrorCode::Invalid, "invalid signal");
+        auto &t = term(sid);
+        if (t.is_held() && t.summary.alive && t.fd.fd < 0)
+          try_reconnect_holder(t);
+        if (!t.summary.alive)
+          throw Problem(ErrorCode::Invalid, "terminal has already exited");
+        with_holder_write(t, [&] { t.send_signal(sig); });
+      };
+      ws_host.resume_ring = [this](uint64_t req_epoch, uint64_t req_cursor) {
+        WsV2ResumeResult res;
+        res.epoch = daemon_epoch;
+        res.cursor = next_event_seq;
+        if (req_epoch != daemon_epoch) {
+          res.resync_required = true;
+          return res;
+        }
+        if (req_cursor > next_event_seq) {
+          res.resync_required = true;
+          return res;
+        }
+        if (req_cursor == next_event_seq) {
+          res.resync_required = false;
+          return res;
+        }
+        if (event_ring.empty()) {
+          res.resync_required = true;
+          return res;
+        }
+        uint64_t oldest = event_ring.front().first;
+        if (req_cursor + 1 < oldest) {
+          res.resync_required = true;
+          return res;
+        }
+        res.resync_required = false;
+        for (const auto &[seq, ev] : event_ring) {
+          if (seq > req_cursor)
+            res.events.emplace_back(seq, ev);
+        }
+        return res;
+      };
+      ws_host.now_ms = []() { return Server::now_ms(); };
+      ws_v2 = std::make_unique<WsV2Server>(loop.fd, ws_unix_path,
+                                           std::move(ws_host));
+    }
     dead_since_ms = load_dead_timestamps(state_dir);
     recover_holders();
     if (reconcile_dead_timestamps(dead_since_ms, reap_candidates(),
@@ -2088,6 +2318,8 @@ public:
         fleet->tick(loop_now);
         flush_fleet_updates();
       }
+      if (ws_v2)
+        ws_v2->tick(loop_now);
       for (auto &[fd, c] : clients) {
         if (!c.pending_frames.empty() && !c.drop && !c.closing) {
           flush_client_frames(c);
@@ -2161,6 +2393,11 @@ public:
         if (ft >= 0)
           timeout = timeout < 0 ? ft : std::min(timeout, ft);
       }
+      if (ws_v2) {
+        int wt = ws_v2->next_timeout_ms(now_ms());
+        if (wt >= 0)
+          timeout = timeout < 0 ? wt : std::min(timeout, wt);
+      }
       if (!submit_queues.empty()) {
         uint64_t now = now_ms();
         uint64_t soonest = UINT64_MAX;
@@ -2196,6 +2433,8 @@ public:
         else if (fleet && fleet->owns_fd(fd)) {
           fleet->handle_fd(fd, flags);
           flush_fleet_updates();
+        } else if (ws_v2 && ws_v2->owns_fd(fd)) {
+          ws_v2->handle_fd(fd, flags);
         } else if (masters.contains(fd))
           handle_pty(fd, flags);
         else if (auto it = clients.find(fd); it != clients.end()) {
@@ -2231,6 +2470,9 @@ int main(int argc, char **argv) {
 #endif
   try {
     auto path = side2::default_socket(), state = side2::default_state();
+    std::string ws_unix;
+    bool ws_unix_explicit = false;
+    bool disable_ws_unix = false;
     std::map<std::string, std::string> commands{
         {"cpp", "clangd -j=2 --log=error"}, {"lua", "lua-language-server"}};
     bool allow = false;
@@ -2300,6 +2542,16 @@ int main(int argc, char **argv) {
         holders = true;
         continue;
       }
+      if (opt == "--no-ws-unix") {
+        disable_ws_unix = true;
+        continue;
+      }
+      if (opt.starts_with("--ws-unix=")) {
+        ws_unix = opt.substr(10);
+        ws_unix_explicit = true;
+        disable_ws_unix = false;
+        continue;
+      }
       if (opt.starts_with("--log-level=")) {
         log_level = side2::log::parse_level(std::string_view(opt).substr(12));
         continue;
@@ -2332,7 +2584,11 @@ int main(int argc, char **argv) {
         throw std::runtime_error("expected value for " + opt);
       if (opt == "--socket")
         path = argv[++i];
-      else if (opt == "--daemon-lua") {
+      else if (opt == "--ws-unix") {
+        ws_unix = argv[++i];
+        ws_unix_explicit = true;
+        disable_ws_unix = false;
+      } else if (opt == "--daemon-lua") {
         script = argv[++i];
         script_origin = script.empty() ? "none" : "explicit";
       } else if (opt == "--log-level")
@@ -2388,9 +2644,18 @@ int main(int argc, char **argv) {
       sigaddset(&boot_mask, sig);
     side2::sys_check(sigprocmask(SIG_BLOCK, &boot_mask, nullptr) == 0,
                      "mask signals");
-    side2::Server server(std::filesystem::absolute(path),
-                         std::filesystem::absolute(state), std::move(commands),
-                         allow, script, holders, reap);
+    auto abs_socket = std::filesystem::absolute(path);
+    std::string resolved_ws_unix;
+    if (!disable_ws_unix) {
+      if (ws_unix_explicit && !ws_unix.empty())
+        resolved_ws_unix = std::filesystem::absolute(ws_unix).string();
+      else if (!ws_unix_explicit)
+        resolved_ws_unix = (abs_socket.parent_path() / "ws.sock").string();
+    }
+    side2::Server server(abs_socket.string(),
+                         std::filesystem::absolute(state).string(),
+                         std::move(commands), allow, script, holders, reap,
+                         std::move(resolved_ws_unix));
     server.run();
     return 0;
   } catch (const std::exception &e) {

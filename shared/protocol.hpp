@@ -21,6 +21,7 @@ constexpr uint16_t config_server_revision = 4;
 constexpr uint16_t wire_v5_server_revision = 5;
 constexpr uint16_t image_fetch_server_revision = 6;
 constexpr uint16_t terminal_rename_server_revision = 7;
+constexpr uint16_t lifecycle_server_revision = 8;
 
 enum WireCap : uint64_t {
   WireCapNone = 0,
@@ -31,6 +32,7 @@ enum WireCap : uint64_t {
   WireCapHeartbeat = 1ULL << 4,
   WireCapImageFetch = 1ULL << 5,
   WireCapTerminalRename = 1ULL << 6,
+  WireCapLifecycleEvents = 1ULL << 7,
 };
 constexpr size_t max_frame = 16 * 1024 * 1024;
 using Bytes = std::vector<uint8_t>;
@@ -1012,6 +1014,21 @@ struct TerminalRename {
   std::string name;
   FIELDS(session_id, name)
 };
+// --- Protocol Revision 8 additive extensions ---
+enum class TerminalLifecycleKind : uint8_t {
+  Created = 0,
+  Exited = 1,
+  Detached = 2,
+  Removed = 3
+};
+struct TerminalLifecycleEvent {
+  SessionId session_id{};
+  TerminalLifecycleKind kind{};
+  int32_t exit_status{-1};
+  uint64_t workspace_rev{};
+  std::string cause;
+  FIELDS(session_id, kind, exit_status, workspace_rev, cause)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -1044,7 +1061,7 @@ using Message = std::variant<
     CompactTerminalFrame, Ping, Pong, TranscriptWatch, TranscriptUnwatch,
     TranscriptUpdate, FleetPeersList, FleetPeersListing, FleetPeerUpsert,
     FleetPeerRemove, FleetPeerReconnect, FleetPeerUpdated, FleetBind,
-    ImageFetch, ImageData, TerminalRename>;
+    ImageFetch, ImageData, TerminalRename, TerminalLifecycleEvent>;
 struct Packet {
   RequestId request_id;
   Message message;

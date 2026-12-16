@@ -1,0 +1,775 @@
+"""Phase 2.1 integration tests for local-only side2.v2 WS-over-UDS,
+CallerContext scope enforcement, lifecycle events, S2F2 binary frames,
+cursor/epoch resume, and FleetBind replay_gap continuity.
+
+    python3 tests/ws_v2_test.py build/side2d
+"""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def decode_s2f2(payload: bytes) -> dict:
+    assert len(payload) >= 32, f"S2F2 frame too short: {len(payload)}"
+    magic, flags, cursor_style, cols, rows, cx, cy, dirty_cnt, sid, gen = struct.unpack_from(
+        "<4sBBHHHHHQQ", payload, 0
+    )
+    assert magic == b"S2F2", f"bad S2F2 magic: {magic!r}"
+    off = 32
+    decoded_rows = {}
+    for _ in range(dirty_cnt):
+        row_y, run_count = struct.unpack_from("<HH", payload, off)
+        off += 4
+        parts = []
+        for _ in range(run_count):
+            (
+                fg_tag, fg_r, fg_g, fg_b,
+                bg_tag, bg_r, bg_g, bg_b,
+                attrs, underline, wide, reserved,
+                repeat_or_len, text_bytes,
+            ) = struct.unpack_from("<12BHH", payload, off)
+            off += 16
+            assert reserved == 0, f"non-zero reserved byte: {reserved}"
+            if text_bytes == 0:
+                if wide != 2:
+                    parts.append(" " * repeat_or_len)
+            else:
+                chunk = payload[off : off + text_bytes]
+                assert len(chunk) == text_bytes
+                off += text_bytes
+                parts.append(chunk.decode("utf-8"))
+        decoded_rows[row_y] = "".join(parts)
+    assert off == len(payload), f"trailing S2F2 bytes: {off} != {len(payload)}"
+    return {
+        "flags": flags,
+        "is_snapshot": bool(flags & 1),
+        "alt_screen": bool(flags & 2),
+        "cursor_visible": bool(flags & 4),
+        "cursor_style": cursor_style,
+        "cols": cols,
+        "rows": rows,
+        "cursor_x": cx,
+        "cursor_y": cy,
+        "session_id": sid,
+        "generation": gen,
+        "dirty_rows": decoded_rows,
+    }
+
+
+class UnixWsClient:
+    """Minimal stdlib RFC 6455 client over AF_UNIX."""
+
+    def __init__(self, sock_path: str, protocol="side2.v2", timeout=5.0):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(timeout)
+        self.sock.connect(sock_path)
+        key = base64.b64encode(os.urandom(16)).decode()
+        headers = [
+            "GET /v2 HTTP/1.1",
+            "Host: localhost",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        if protocol is not None:
+            headers.append(f"Sec-WebSocket-Protocol: {protocol}")
+        self.sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            part = self.sock.recv(4096)
+            if not part:
+                raise EOFError("closed during HTTP handshake")
+            head += part
+        head, self.buf = head.split(b"\r\n\r\n", 1)
+        lines = head.decode().split("\r\n")
+        self.status = int(lines[0].split()[1])
+        self.headers = {
+            l.split(":", 1)[0].lower(): l.split(":", 1)[1].strip()
+            for l in lines[1:]
+            if ":" in l
+        }
+        if self.status == 101:
+            want = base64.b64encode(
+                hashlib.sha1((key + WS_GUID).encode()).digest()
+            ).decode()
+            assert self.headers.get("sec-websocket-accept") == want, self.headers
+            assert self.headers.get("sec-websocket-protocol") == "side2.v2", self.headers
+        self.events = []
+        self.binary_frames = []
+        self.pongs = []
+        self._req_id = 0
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+    def send_frame(self, opcode: int, payload: bytes, fin: bool = True, masked: bool = True):
+        n = len(payload)
+        hdr = bytes([(0x80 if fin else 0) | opcode])
+        mbit = 0x80 if masked else 0
+        if n < 126:
+            hdr += bytes([mbit | n])
+        elif n < 65536:
+            hdr += bytes([mbit | 126]) + struct.pack(">H", n)
+        else:
+            hdr += bytes([mbit | 127]) + struct.pack(">Q", n)
+        if masked:
+            mask = os.urandom(4)
+            body = mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        else:
+            body = payload
+        self.sock.sendall(hdr + body)
+
+    def _exact(self, n: int, deadline: float) -> bytes:
+        while len(self.buf) < n:
+            left = deadline - time.time()
+            if left <= 0 or not select.select([self.sock], [], [], left)[0]:
+                raise TimeoutError("websocket read timed out")
+            part = self.sock.recv(65536)
+            if not part:
+                raise EOFError("websocket closed")
+            self.buf += part
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def recv_frame(self, timeout: float = 5.0):
+        deadline = time.time() + timeout
+        b0, b1 = self._exact(2, deadline)
+        fin = bool(b0 & 0x80)
+        opcode = b0 & 0x0F
+        masked = bool(b1 & 0x80)
+        assert not masked, "server frames must not be masked"
+        plen = b1 & 0x7F
+        if plen == 126:
+            (plen,) = struct.unpack(">H", self._exact(2, deadline))
+        elif plen == 127:
+            (plen,) = struct.unpack(">Q", self._exact(8, deadline))
+        payload = self._exact(plen, deadline)
+        assert fin, "unexpected fragmented server frame"
+        return opcode, payload
+
+    def recv_json(self, timeout: float = 5.0):
+        deadline = time.time() + timeout
+        while True:
+            op, payload = self.recv_frame(max(0.05, deadline - time.time()))
+            if op == 0x1:
+                return json.loads(payload.decode("utf-8"))
+            if op == 0x2:
+                self.binary_frames.append(payload)
+            elif op == 0xA:
+                self.pongs.append(payload)
+            elif op == 0x9:
+                self.send_frame(0xA, payload)
+            elif op == 0x8:
+                code = struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else 1005
+                raise ConnectionError(f"ws closed with code {code}")
+
+    def call(self, method: str, params=None, timeout: float = 5.0):
+        self._req_id += 1
+        rid = str(self._req_id)
+        req = {"type": method, "id": rid}
+        if params:
+            req.update(params)
+        self.send_frame(0x1, json.dumps(req).encode("utf-8"))
+        deadline = time.time() + timeout
+        while True:
+            msg = self.recv_json(max(0.05, deadline - time.time()))
+            if msg.get("type") == "response" and msg.get("id") == rid:
+                return msg
+            if msg.get("type") == "event":
+                self.events.append(msg)
+
+    def wait_event(self, predicate, timeout: float = 5.0):
+        for i, ev in enumerate(self.events):
+            if predicate(ev):
+                return self.events.pop(i)
+        deadline = time.time() + timeout
+        while True:
+            msg = self.recv_json(max(0.05, deadline - time.time()))
+            if msg.get("type") == "event":
+                if predicate(msg):
+                    return msg
+                self.events.append(msg)
+
+    def wait_binary(self, predicate, timeout: float = 5.0):
+        for i, raw in enumerate(self.binary_frames):
+            dec = decode_s2f2(raw)
+            if predicate(dec):
+                self.binary_frames.pop(i)
+                return dec
+        deadline = time.time() + timeout
+        while True:
+            op, payload = self.recv_frame(max(0.05, deadline - time.time()))
+            if op == 0x2:
+                dec = decode_s2f2(payload)
+                if predicate(dec):
+                    return dec
+                self.binary_frames.append(payload)
+            elif op == 0x1:
+                msg = json.loads(payload.decode("utf-8"))
+                if msg.get("type") == "event":
+                    self.events.append(msg)
+            elif op == 0xA:
+                self.pongs.append(payload)
+
+
+def start_daemon(exe: str, root: Path, env_extra=None, extra_args=None,
+                 explicit_ws_unix=True, expect_ws_sock=True):
+    sock = root / "run" / "side2.sock"
+    ws_sock = root / "run" / "ws.sock"
+    state = root / "state"
+    env = os.environ.copy()
+    env["HOME"] = str(root / "home")
+    (root / "home").mkdir(parents=True, exist_ok=True)
+    for k in list(env.keys()):
+        if k.startswith("SIDE2_"):
+            env.pop(k, None)
+    env["SIDE2_FLEET_FILE"] = "/dev/null"
+    if env_extra:
+        env.update(env_extra)
+    cmd = [
+        exe,
+        "--socket", str(sock),
+        "--state-dir", str(state),
+        "--no-holders",
+    ]
+    if explicit_ws_unix:
+        cmd.extend(["--ws-unix", str(ws_sock)])
+    if extra_args:
+        cmd.extend(extra_args)
+    proc = subprocess.Popen(
+        cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    deadline = time.time() + 8.0
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise RuntimeError(
+                f"side2d exited early ({proc.returncode}): {err.decode(errors='replace')}"
+            )
+        if sock.exists() and (not expect_ws_sock or ws_sock.exists()):
+            return proc, str(sock), str(ws_sock)
+        time.sleep(0.05)
+    proc.terminate()
+    raise TimeoutError("side2d did not create sockets in time")
+
+
+def stop_daemon(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+
+
+def test_handshake_and_framing(ws_sock: str):
+    # Socket permissions must be 0600
+    st = os.stat(ws_sock)
+    assert stat.S_ISSOCK(st.st_mode), "ws-unix is not a socket"
+    assert (st.st_mode & 0o777) == 0o600, f"expected 0600, got {oct(st.st_mode)}"
+
+    # Missing Sec-WebSocket-Protocol -> HTTP 400
+    c_missing = UnixWsClient(ws_sock, protocol=None)
+    assert c_missing.status == 400, f"expected 400 on missing proto, got {c_missing.status}"
+    c_missing.close()
+
+    # Wrong Sec-WebSocket-Protocol -> HTTP 400
+    c_wrong = UnixWsClient(ws_sock, protocol="side2.phone.v1")
+    assert c_wrong.status == 400, f"expected 400 on wrong proto, got {c_wrong.status}"
+    c_wrong.close()
+
+    # Valid handshake + Welcome
+    c = UnixWsClient(ws_sock, protocol="side2.v2")
+    assert c.status == 101
+    welcome = c.recv_json()
+    assert welcome["type"] == "welcome", welcome
+    assert welcome["protocol"] == "side2.v2"
+    assert isinstance(welcome["peer_id"], str) and welcome["peer_id"]
+    assert isinstance(welcome["daemon_id"], str) and welcome["daemon_id"].isdigit()
+    assert isinstance(welcome["boot_id"], str) and len(welcome["boot_id"]) == 32
+    assert isinstance(welcome["epoch"], str) and welcome["epoch"].isdigit()
+    assert isinstance(welcome["cursor"], str) and welcome["cursor"].isdigit()
+    for cap in ("binary_frames", "lifecycle_events", "transcript_stream", "scrollback", "rename"):
+        assert cap in welcome["capabilities"], welcome["capabilities"]
+    assert isinstance(welcome["workspace"]["workspace_rev"], str)
+    assert isinstance(welcome["terminals"], list)
+    assert isinstance(welcome["hosts"], list) and len(welcome["hosts"]) >= 1
+
+    # Fragmented masked client text frame + interleaved Ping/Pong control frame
+    frag_req = json.dumps({"type": "ping", "id": "frag-1", "nonce": 42}).encode("utf-8")
+    mid = len(frag_req) // 2
+    c.send_frame(0x1, frag_req[:mid], fin=False, masked=True)
+    c.send_frame(0x9, b"ping-interleave", fin=True, masked=True)
+    c.send_frame(0x0, frag_req[mid:], fin=True, masked=True)
+
+    got_pong = False
+    got_resp = None
+    deadline = time.time() + 5.0
+    while (not got_pong or got_resp is None) and time.time() < deadline:
+        op, payload = c.recv_frame(max(0.05, deadline - time.time()))
+        if op == 0xA:
+            assert payload == b"ping-interleave", payload
+            got_pong = True
+        elif op == 0x1:
+            msg = json.loads(payload.decode("utf-8"))
+            if msg.get("type") == "response" and msg.get("id") == "frag-1":
+                got_resp = msg
+    assert got_pong, "did not receive Pong for interleaved Ping"
+    assert got_resp and got_resp["ok"] is True and got_resp["payload"]["nonce"] == 42, got_resp
+
+    # Invalid UTF-8 text frame -> close code 1007
+    c_utf8 = UnixWsClient(ws_sock, protocol="side2.v2")
+    assert c_utf8.status == 101
+    _ = c_utf8.recv_json()  # welcome
+    c_utf8.send_frame(0x1, b"\xff\xfe\xfd", fin=True, masked=True)
+    op, payload = c_utf8.recv_frame()
+    assert op == 0x8 and struct.unpack(">H", payload[:2])[0] == 1007, (op, payload)
+    c_utf8.close()
+
+    # Unmasked client frame -> close code 1002
+    c_unmasked = UnixWsClient(ws_sock, protocol="side2.v2")
+    assert c_unmasked.status == 101
+    _ = c_unmasked.recv_json()
+    c_unmasked.send_frame(0x1, b'{"type":"ping","id":1}', fin=True, masked=False)
+    op, payload = c_unmasked.recv_frame()
+    assert op == 0x8 and struct.unpack(">H", payload[:2])[0] == 1002, (op, payload)
+    c_unmasked.close()
+
+    return c, welcome
+
+
+def test_full_lifecycle_and_s2f2(c: UnixWsClient, tmpdir: str):
+    # Space create + rename
+    sp = c.call("space.create", {"name": "alpha", "cwd": tmpdir})
+    assert sp["ok"] is True, sp
+    space_id = sp["payload"]["space_id"]
+    assert isinstance(space_id, str) and space_id.isdigit()
+
+    sp2 = c.call("space.rename", {"space_id": space_id, "name": "alpha-renamed"})
+    assert sp2["ok"] is True and sp2["payload"]["name"] == "alpha-renamed", sp2
+
+    # Terminal create -> terminal.created event
+    tc = c.call(
+        "terminal.create",
+        {
+            "cols": 80,
+            "rows": 24,
+            "cwd": tmpdir,
+            "argv": [
+                "/bin/sh",
+                "-c",
+                "stty -echo; printf 'READY_PROMPT\\n'; IFS= read -r line; printf 'ECHO:%s\\n' \"$line\"; sleep 30",
+            ],
+        },
+    )
+    assert tc["ok"] is True, tc
+    sid = tc["payload"]["session_id"]
+    assert isinstance(sid, str) and sid.isdigit()
+    ev_created = c.wait_event(
+        lambda e: e["event"] == "terminal.created" and e["payload"]["session_id"] == sid
+    )
+    assert ev_created["payload"]["cause"] == "created", ev_created
+    assert isinstance(ev_created["cursor"], str) and isinstance(ev_created["epoch"], str)
+
+    # Tab create + rename + terminal rename
+    tab = c.call("tab.create", {"space_id": space_id, "title": "term-tab", "session_id": sid})
+    assert tab["ok"] is True, tab
+    tab_id = tab["payload"]["tab_id"]
+    assert isinstance(tab_id, str) and tab_id.isdigit()
+
+    tab_ren = c.call("tab.rename", {"tab_id": tab_id, "title": "term-tab-2"})
+    assert tab_ren["ok"] is True and tab_ren["payload"]["title"] == "term-tab-2", tab_ren
+
+    term_ren = c.call("terminal.rename", {"session_id": sid, "name": "my-shell"})
+    assert term_ren["ok"] is True, term_ren
+
+    ws_get = c.call("workspace.get")
+    assert ws_get["ok"] is True
+    found_pane = False
+    for t in ws_get["payload"]["tabs"]:
+        if t["tab_id"] == tab_id:
+            for n in t["nodes"]:
+                if n["session_id"] == sid and n["pane_name"] == "my-shell":
+                    found_pane = True
+    assert found_pane, ws_get
+
+    # Attach with binary_frames: true -> S2F2 snapshot & live PTY diff
+    att = c.call("terminal.attach", {"session_id": sid, "binary_frames": True})
+    assert att["ok"] is True and att["payload"]["binary_frames"] is True, att
+    snap = c.wait_binary(lambda f: f["session_id"] == int(sid) and f["is_snapshot"])
+    assert snap["cols"] == 80 and snap["rows"] == 24, snap
+
+    # Wait until READY_PROMPT appears in S2F2 frames
+    def screen_contains(frame_dict, needle):
+        return any(needle in txt for txt in frame_dict["dirty_rows"].values())
+
+    if not screen_contains(snap, "READY_PROMPT"):
+        c.wait_binary(lambda f: f["session_id"] == int(sid) and screen_contains(f, "READY_PROMPT"))
+
+    # Send terminal input and verify live S2F2 output decoding
+    inp = c.call("terminal.input", {"session_id": sid, "data": "S2F2_LIVE_42\n"})
+    assert inp["ok"] is True, inp
+    live_f = c.wait_binary(
+        lambda f: f["session_id"] == int(sid) and screen_contains(f, "ECHO:S2F2_LIVE_42")
+    )
+    assert live_f["session_id"] == int(sid)
+
+    # Scrollback read
+    sb = c.call("terminal.scrollback", {"session_id": sid, "start_row": 0, "max_rows": 50})
+    assert sb["ok"] is True, sb
+    assert sb["payload"]["session_id"] == sid
+    assert isinstance(sb["payload"]["total"], str) and sb["payload"]["total"].isdigit()
+
+    # Additional methods: resize, paste, clear_flags, prompt.list, fleet.status, transcript.subscribe stub
+    assert c.call("terminal.resize", {"session_id": sid, "cols": 90, "rows": 28})["ok"] is True
+    assert c.call("terminal.paste", {"session_id": sid, "text": ""})["ok"] is True
+    assert c.call("terminal.clear_flags", {"session_id": sid})["ok"] is True
+    pl = c.call("prompt.list")
+    assert pl["ok"] is True and isinstance(pl["payload"]["prompts"], list), pl
+    fs = c.call("fleet.status")
+    assert fs["ok"] is True and isinstance(fs["payload"]["hosts"], list), fs
+    ts = c.call("transcript.subscribe", {"session_id": sid})
+    assert ts["ok"] is False and ts["error"]["code"] == "unsupported", ts
+    assert c.call("terminal.detach", {"session_id": sid})["ok"] is True
+
+    # Closing the tab while terminal is retained emits terminal.detached (NOT removed!)
+    tclose = c.call("tab.close", {"tab_id": tab_id})
+    assert tclose["ok"] is True, tclose
+    ev_det = c.wait_event(
+        lambda e: e["event"] == "terminal.detached" and e["payload"]["session_id"] == sid
+    )
+    assert ev_det["payload"]["cause"] == "tab_closed", ev_det
+
+    # First terminal.close on live terminal sends SIGHUP/SIGTERM -> emits terminal.exited, NOT terminal.removed
+    c.events.clear()
+    cl1 = c.call("terminal.close", {"session_id": sid, "signal": "SIGKILL"})
+    assert cl1["ok"] is True, cl1
+    ev_exit = c.wait_event(
+        lambda e: e["event"] == "terminal.exited" and e["payload"]["session_id"] == sid
+    )
+    assert ev_exit["payload"]["session_id"] == sid
+    # Confirm terminal is still retained (not removed yet)
+    tlist = c.call("terminal.list")
+    assert any(t["session_id"] == sid and not t["alive"] for t in tlist["payload"]["terminals"]), tlist
+    assert not any(
+        e["event"] == "terminal.removed" and e["payload"]["session_id"] == sid
+        for e in c.events
+    ), "terminal.removed must NOT be emitted on first TerminalClose of live terminal"
+
+    # Second terminal.close destroys the exited terminal and emits terminal.removed
+    cl2 = c.call("terminal.close", {"session_id": sid})
+    assert cl2["ok"] is True, cl2
+    ev_rem = c.wait_event(
+        lambda e: e["event"] == "terminal.removed" and e["payload"]["session_id"] == sid
+    )
+    assert ev_rem["payload"]["cause"] == "closed", ev_rem
+    tlist2 = c.call("terminal.list")
+    assert not any(t["session_id"] == sid for t in tlist2["payload"]["terminals"]), tlist2
+
+    # Space delete
+    sdel = c.call("space.delete", {"space_id": space_id})
+    assert sdel["ok"] is True, sdel
+
+
+def test_resume_contract(ws_sock: str, c: UnixWsClient, tmpdir: str):
+    ping1 = c.call("ping", {"nonce": 1})
+    assert ping1["ok"] is True
+    epoch = ping1["payload"]["epoch"]
+    start_cursor = ping1["payload"]["cursor"]
+
+    sp = c.call("space.create", {"name": "resume-space", "cwd": tmpdir})
+    assert sp["ok"] is True
+    sp_id = sp["payload"]["space_id"]
+    sp_ren = c.call("space.rename", {"space_id": sp_id, "name": "resume-space-2"})
+    assert sp_ren["ok"] is True
+
+    # Resume from a fresh connection with (epoch, start_cursor) -> gets missed events
+    c2 = UnixWsClient(ws_sock, protocol="side2.v2")
+    assert c2.status == 101
+    _ = c2.recv_json()  # welcome
+    res = c2.call("resume", {"epoch": epoch, "cursor": start_cursor})
+    assert res["ok"] is True, res
+    assert res["payload"]["resync_required"] is False, res
+    assert res["payload"]["epoch"] == epoch
+    evs = res["payload"]["events"]
+    assert len(evs) >= 2, res
+    ws_names = [
+        s["name"]
+        for e in evs
+        if e["event"] == "workspace.updated"
+        for s in e["payload"]["spaces"]
+        if s["space_id"] == sp_id
+    ]
+    assert "resume-space" in ws_names and "resume-space-2" in ws_names, evs
+
+    # Wrong epoch -> resync_required: true
+    res_bad_epoch = c2.call("resume", {"epoch": "99999999999999999", "cursor": start_cursor})
+    assert res_bad_epoch["ok"] is True and res_bad_epoch["payload"]["resync_required"] is True, res_bad_epoch
+
+    # Future cursor -> resync_required: true
+    cur_now = int(res["payload"]["cursor"])
+    res_future = c2.call("resume", {"epoch": epoch, "cursor": str(cur_now + 50)})
+    assert res_future["ok"] is True and res_future["payload"]["resync_required"] is True, res_future
+
+    # Overflow 512-entry event ring -> old cursor requires resync
+    for i in range(525):
+        r = c.call("space.rename", {"space_id": sp_id, "name": f"r-{i}"})
+        assert r["ok"] is True, r
+        c.events.clear()
+    res_old = c2.call("resume", {"epoch": epoch, "cursor": start_cursor})
+    assert res_old["ok"] is True and res_old["payload"]["resync_required"] is True, res_old
+    c2.close()
+
+
+def test_scope_attenuation(exe: str, root: Path):
+    proc, _, ws_sock = start_daemon(
+        exe,
+        root,
+        env_extra={"SIDE2_WS_V2_DEFAULT_SCOPES": "workspace:read,term:read"},
+    )
+    try:
+        c = UnixWsClient(ws_sock, protocol="side2.v2")
+        assert c.status == 101
+        w = c.recv_json()
+        assert w["type"] == "welcome"
+
+        # Allowed reads
+        assert c.call("ping")["ok"] is True
+        assert c.call("workspace.get")["ok"] is True
+        assert c.call("terminal.list")["ok"] is True
+
+        # Denied writes / lifecycle / unknown methods
+        for method, params in [
+            ("terminal.input", {"session_id": "1", "data": "hi"}),
+            ("space.create", {"name": "blocked", "cwd": str(root)}),
+            ("tab.close", {"tab_id": "1"}),
+            ("terminal.close", {"session_id": "1"}),
+            ("nonexistent.method", {}),
+        ]:
+            resp = c.call(method, params)
+            assert resp["ok"] is False, f"{method} should be denied: {resp}"
+            assert resp["error"]["code"] == "permission_denied", (method, resp)
+        c.close()
+    finally:
+        stop_daemon(proc)
+
+
+# --- Minimal binary IPC helpers to verify FleetBind ClientNegotiate replay_gap ---
+def ipc_encode(op: int, req_id: int, body: bytes) -> bytes:
+    payload = struct.pack(">HQ", op, req_id) + body
+    return struct.pack(">I", len(payload)) + payload
+
+
+def ipc_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack(">I", len(b)) + b
+
+
+def ipc_recv(sock: socket.socket):
+    def exact(n):
+        buf = b""
+        while len(buf) < n:
+            part = sock.recv(n - len(buf))
+            if not part:
+                raise EOFError("ipc closed")
+            buf += part
+        return buf
+    (plen,) = struct.unpack(">I", exact(4))
+    data = exact(plen)
+    op, req_id = struct.unpack_from(">HQ", data, 0)
+    return op, req_id, data[10:]
+
+
+def test_fleet_replay_gap(exe: str, root: Path):
+    p1, sock1, _ = start_daemon(exe, root / "d1")
+    p2, sock2, _ = start_daemon(exe, root / "d2")
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5.0)
+        s.connect(sock1)
+        # Hello(v8, "fleet-test") -> op 0
+        s.sendall(ipc_encode(0, 1, struct.pack(">H", 8) + ipc_str("fleet-test")))
+        op, rid, _ = ipc_recv(s)
+        assert op == 1 and rid == 1, (op, rid)
+
+        # FleetPeerUpsert (op 123): FleetPeerSpec{id, label, ssh, ssh_fallbacks[], cmd[], auto_connect}
+        cmd_list = [exe, "ctl", "--socket", sock2, "connect"]
+        spec_body = (
+            ipc_str("peer2")
+            + ipc_str("Peer Two")
+            + ipc_str("")
+            + struct.pack(">I", 0)
+            + struct.pack(">I", len(cmd_list))
+            + b"".join(ipc_str(x) for x in cmd_list)
+            + struct.pack(">B", 1)
+        )
+        s.sendall(ipc_encode(123, 2, spec_body))
+        op, rid, _ = ipc_recv(s)
+        assert op == 31 and rid == 2, (op, rid)  # Ack
+
+        # Wait for peer2 to connect by polling FleetBind
+        bound = None
+        deadline = time.time() + 6.0
+        while time.time() < deadline:
+            b = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            b.settimeout(5.0)
+            b.connect(sock1)
+            b.sendall(ipc_encode(127, 1, ipc_str("peer2")))  # FleetBind
+            op, rid, _ = ipc_recv(b)
+            if op == 31:
+                bound = b
+                break
+            b.close()
+            time.sleep(0.05)
+        assert bound is not None, "peer2 did not connect in time"
+
+        # Hello on bound socket
+        bound.sendall(ipc_encode(0, 2, struct.pack(">H", 8) + ipc_str("bound-client")))
+        op, rid, _ = ipc_recv(bound)
+        assert op == 1 and rid == 2
+
+        # ClientNegotiate (op 112) with resume_event_seq = 5 -> MUST return replay_gap == True!
+        # caps = WireCapEventReplay | WireCapLifecycleEvents
+        want_caps = (1 << 1) | (1 << 7)
+        bound.sendall(ipc_encode(112, 3, struct.pack(">QHIQ", want_caps, 16, 1024 * 1024, 5)))
+        op, rid, body = ipc_recv(bound)
+        assert op == 113 and rid == 3, (op, rid)  # ServerCapabilities
+        caps, cur_seq, old_seq, replay_gap = struct.unpack(">QQQB", body)
+        assert replay_gap == 1, f"FleetBind ClientNegotiate MUST set replay_gap=true when resume_event_seq>0, got {replay_gap}"
+
+        # Fresh ClientNegotiate with resume_event_seq = 0 -> replay_gap == False
+        bound.sendall(ipc_encode(112, 4, struct.pack(">QHIQ", want_caps, 16, 1024 * 1024, 0)))
+        op, rid, body = ipc_recv(bound)
+        assert op == 113 and rid == 4
+        _, _, _, replay_gap0 = struct.unpack(">QQQB", body)
+        assert replay_gap0 == 0, f"expected replay_gap=false for seq 0, got {replay_gap0}"
+
+        # Open a second bound client WITHOUT WireCapLifecycleEvents and verify push filtering!
+        bound_no_lc = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        bound_no_lc.settimeout(5.0)
+        bound_no_lc.connect(sock1)
+        bound_no_lc.sendall(ipc_encode(127, 1, ipc_str("peer2")))
+        assert ipc_recv(bound_no_lc)[0] == 31
+        bound_no_lc.sendall(ipc_encode(0, 2, struct.pack(">H", 8) + ipc_str("bound-no-lc")))
+        assert ipc_recv(bound_no_lc)[0] == 1
+        bound_no_lc.sendall(ipc_encode(112, 3, struct.pack(">QHIQ", (1 << 1), 16, 1024 * 1024, 0)))
+        assert ipc_recv(bound_no_lc)[0] == 113
+
+        # Create a terminal on peer2 via bound client; op 2 = TerminalCreate
+        tc_body = struct.pack(">HH", 80, 24) + ipc_str("/tmp") + struct.pack(">I", 2) + ipc_str("/bin/sh") + ipc_str("-c")
+        tc_body = (
+            struct.pack(">HH", 80, 24)
+            + ipc_str("/tmp")
+            + struct.pack(">I", 3)
+            + ipc_str("/bin/sh")
+            + ipc_str("-c")
+            + ipc_str("sleep 5")
+        )
+        bound.sendall(ipc_encode(2, 5, tc_body))
+        saw_lc_on_capable = False
+        got_created = False
+        created_sid = 0
+        deadline = time.time() + 5.0
+        while (not saw_lc_on_capable or not got_created) and time.time() < deadline:
+            op, rid, body = ipc_recv(bound)
+            if op == 3 and rid == 5:
+                (created_sid,) = struct.unpack_from(">Q", body, 0)
+                got_created = True
+            elif op == 131 and rid == 0:  # TerminalLifecycleEvent
+                saw_lc_on_capable = True
+        assert got_created and saw_lc_on_capable, (got_created, saw_lc_on_capable)
+
+        # Verify bound_no_lc receives Workspace/TerminalStatus/etc but NEVER op 131 (TerminalLifecycleEvent)
+        bound_no_lc.sendall(ipc_encode(4, 4, b""))  # TerminalList -> op 5
+        saw_lc_on_incapable = False
+        while True:
+            op, rid, _ = ipc_recv(bound_no_lc)
+            if op == 131:
+                saw_lc_on_incapable = True
+            if op == 5 and rid == 4:
+                break
+        assert not saw_lc_on_incapable, "bound client without WireCapLifecycleEvents must NOT receive TerminalLifecycleEvent"
+
+        # Clean up terminal on peer2
+        bound.sendall(ipc_encode(13, 6, struct.pack(">Qi", created_sid, 9)))  # TerminalClose SIGKILL
+        bound_no_lc.close()
+        bound.close()
+        s.close()
+    finally:
+        stop_daemon(p1)
+        stop_daemon(p2)
+
+
+def test_default_and_disabled_ws_unix(exe: str, root: Path):
+    # Default: sibling ws.sock created automatically next to --socket
+    p_def, _, ws_def = start_daemon(
+        exe, root / "default_ws", explicit_ws_unix=False, expect_ws_sock=True
+    )
+    try:
+        c = UnixWsClient(ws_def, protocol="side2.v2")
+        assert c.status == 101
+        w = c.recv_json()
+        assert w["type"] == "welcome"
+        c.close()
+    finally:
+        stop_daemon(p_def)
+
+    # --no-ws-unix: ws.sock must NOT be created
+    p_off, _, ws_off = start_daemon(
+        exe,
+        root / "no_ws",
+        explicit_ws_unix=False,
+        expect_ws_sock=False,
+        extra_args=["--no-ws-unix"],
+    )
+    try:
+        assert not os.path.exists(ws_off), f"ws.sock must not exist with --no-ws-unix: {ws_off}"
+    finally:
+        stop_daemon(p_off)
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: ws_v2_test.py <path/to/side2d>", file=sys.stderr)
+        sys.exit(2)
+    exe = sys.argv[1]
+    root = Path(tempfile.mkdtemp(prefix="side2-wsv2-"))
+    try:
+        proc, _, ws_sock = start_daemon(exe, root / "main")
+        try:
+            c, _ = test_handshake_and_framing(ws_sock)
+            test_full_lifecycle_and_s2f2(c, str(root))
+            test_resume_contract(ws_sock, c, str(root))
+            c.close()
+        finally:
+            stop_daemon(proc)
+
+        test_default_and_disabled_ws_unix(exe, root / "flags")
+        test_scope_attenuation(exe, root / "scoped")
+        test_fleet_replay_gap(exe, root / "fleet")
+        print("ws_v2_test: ALL CHECKS PASSED")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
