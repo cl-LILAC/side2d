@@ -492,6 +492,19 @@ void execute_readonly_peer_failover(const ParsedLine &meta,
   }
   emit_json(parsed);
 }
+std::string read_token_file_secret(const std::string &path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    throw std::runtime_error("cannot open token file: " + path);
+  std::string raw((std::istreambuf_iterator<char>(in)), {});
+  if (raw.size() > 4096)
+    throw std::runtime_error("token file exceeds 4096 bytes");
+  std::string secret = trim_str(raw);
+  if (secret.empty())
+    throw std::runtime_error("token file is empty: " + path);
+  return secret;
+}
+
 } // namespace
 
 // Stdio is newline-delimited JSON. Daemon framing stays on its private socket.
@@ -512,7 +525,6 @@ int mcp_bridge(side2::Fd sock, std::string socket_path, uint16_t hello_version,
                std::string token_file) {
   using namespace side2;
   signal(SIGPIPE, SIG_IGN);
-  (void)token_file; // Stored for Wave 2 Authenticate handshake (never logged).
 
   profile = sanitize_profile(profile);
   bool peers_env_override = false;
@@ -520,9 +532,10 @@ int mcp_bridge(side2::Fd sock, std::string socket_path, uint16_t hello_version,
   PeerDirectoryCache peer_cache = load_peer_cache(peers_path);
   peer_cache.profile = profile;
 
-  uint64_t seq = 1;
+  uint64_t seq = 10;
   std::string input;
   bool eof = false;
+  std::string last_auth_error;
 
   std::map<uint64_t, InFlight> in_flight;
   std::string cached_initialize;
@@ -656,6 +669,13 @@ int mcp_bridge(side2::Fd sock, std::string socket_path, uint16_t hello_version,
       };
 
       std::get<Welcome>(sync_call(Hello{hello_version, client_name}));
+      if (!token_file.empty()) {
+        std::string secret = read_token_file_secret(token_file);
+        auto auth_reply = sync_call(AuthenticateToken{std::move(secret)});
+        if (!std::holds_alternative<Ack>(auth_reply))
+          throw std::runtime_error("unexpected reply to AuthenticateToken");
+      }
+      last_auth_error.clear();
       if (!cached_initialize.empty()) {
         auto resp = sync_call(McpRequest{cached_initialize});
         if (!std::holds_alternative<McpResponse>(resp))
@@ -684,7 +704,15 @@ int mcp_bridge(side2::Fd sock, std::string socket_path, uint16_t hello_version,
       }
       schedule_peer_refresh();
       return true;
-    } catch (const std::exception &) {
+    } catch (const std::exception &e) {
+      if (!token_file.empty()) {
+        std::string msg = e.what();
+        if (msg.find("token") != std::string::npos ||
+            msg.find("revoked") != std::string::npos ||
+            msg.find("AuthenticateToken") != std::string::npos) {
+          last_auth_error = msg;
+        }
+      }
       backoff_ms = std::min<uint64_t>(backoff_ms * 2, 500);
       next_reconnect_ms = now_ms() + backoff_ms;
       return false;
@@ -822,6 +850,11 @@ int mcp_bridge(side2::Fd sock, std::string socket_path, uint16_t hello_version,
                            {"result", nlohmann::json::object()}});
               } else if (!meta.valid_json) {
                 emit_json_error(nullptr, -32700, "Parse error");
+              } else if (meta.has_id && !last_auth_error.empty()) {
+                emit_json_error(
+                    meta.rpc_id, -32001,
+                    "permission_denied: token authentication failed (" +
+                        last_auth_error + ")");
               } else if (meta.has_id) {
                 // Safe Read-Only Failover: ONLY for new, explicitly
                 // host-targeted, side-effect-free read tools.

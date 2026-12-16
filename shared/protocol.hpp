@@ -1029,6 +1029,11 @@ struct TerminalLifecycleEvent {
   std::string cause;
   FIELDS(session_id, kind, exit_status, workspace_rev, cause)
 };
+// --- Protocol Revision 9 additive extensions ---
+struct AuthenticateToken {
+  std::string token;
+  FIELDS(token)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -1061,7 +1066,8 @@ using Message = std::variant<
     CompactTerminalFrame, Ping, Pong, TranscriptWatch, TranscriptUnwatch,
     TranscriptUpdate, FleetPeersList, FleetPeersListing, FleetPeerUpsert,
     FleetPeerRemove, FleetPeerReconnect, FleetPeerUpdated, FleetBind,
-    ImageFetch, ImageData, TerminalRename, TerminalLifecycleEvent>;
+    ImageFetch, ImageData, TerminalRename, TerminalLifecycleEvent,
+    AuthenticateToken>;
 struct Packet {
   RequestId request_id;
   Message message;

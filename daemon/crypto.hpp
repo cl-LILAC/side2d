@@ -280,6 +280,7 @@ public:
 
   static MeshTlsContext make_server(const HostIdentity &identity,
                                     PeerVerifier verifier);
+  static MeshTlsContext make_tls_server(const HostIdentity &identity);
   static MeshTlsContext make_client(const HostIdentity &identity,
                                     PeerVerifier verifier);
 

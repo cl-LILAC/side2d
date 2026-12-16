@@ -1,11 +1,15 @@
 #include "daemon/activity.hpp"
+#include "daemon/audit.hpp"
+#include "daemon/auth.hpp"
 #include "daemon/config_store.hpp"
+#include "daemon/crypto.hpp"
 #include "daemon/fleet.hpp"
 #include "daemon/holder.hpp"
 #include "daemon/image_fetch.hpp"
 #include "daemon/log.hpp"
 #include "daemon/lsp.hpp"
 #include "daemon/mcp.hpp"
+#include "daemon/mesh_server.hpp"
 #include "daemon/ops.hpp"
 #include "daemon/reaper.hpp"
 #include "daemon/search.hpp"
@@ -53,6 +57,22 @@ fs::path daemon_home() {
       return home;
   }
   throw Problem(ErrorCode::Io, "daemon HOME unavailable");
+}
+
+std::string default_phone_token_path() {
+  if (const char *ov = getenv("SIDE2_PHONE_TOKEN_FILE"); ov && *ov)
+    return ov;
+  if (const char *xdg = getenv("XDG_CONFIG_HOME"); xdg && *xdg)
+    return std::string(xdg) + "/side2/phone_token";
+  const char *home = getenv("HOME");
+  return std::string(home && *home ? home : ".") + "/.config/side2/phone_token";
+}
+
+std::string default_host_label() {
+  char buf[256]{};
+  if (gethostname(buf, sizeof(buf) - 1) == 0 && buf[0] != '\0')
+    return std::string(buf);
+  return "local";
 }
 
 uint64_t file_mtime_ms(const struct stat &st) {
@@ -384,12 +404,18 @@ class Server {
       WireCapFleetMesh | WireCapHeartbeat | WireCapImageFetch |
       WireCapTerminalRename | WireCapLifecycleEvents;
   Store store;
+  AuthStore auth_store;
+  AuditLog audit_log;
+  HostIdentity host_identity;
+  KnownPeersStore known_peers;
   Search search;
   Watcher watcher;
   TranscriptWatcher transcript_watcher;
   std::unique_ptr<FleetMesh> fleet;
   std::unique_ptr<WsV2Server> ws_v2;
-  std::string path, state_dir, ws_unix_path;
+  std::unique_ptr<MeshServer> mesh_server;
+  std::string path, state_dir, ws_unix_path, ws_v2_listen_addr, mesh_listen_addr;
+  bool ws_v2_tls{false};
   bool use_holders{true};
   ReapConfig reap_cfg;
   Fd socket_lock, listener, loop, signals;
@@ -1773,6 +1799,54 @@ class Server {
         },
         message);
   }
+  void audit_ipc(const CallerContext &ctx, std::string_view op,
+                 std::string_view scope, std::string_view target,
+                 std::string_view decision, std::string_view outcome) {
+    AuditEntry e;
+    e.ts_ms = wall_now_ms();
+    e.principal = ctx.principal.empty() ? "anonymous" : ctx.principal;
+    e.token_id = ctx.token_id;
+    e.host = fleet ? fleet->local_label() : "local";
+    e.op = std::string(op);
+    e.scope = std::string(scope);
+    e.target = std::string(target);
+    e.decision = std::string(decision);
+    e.outcome = std::string(outcome);
+    (void)audit_log.record(e);
+  }
+  void drop_ipc_clients_for_token(std::string_view token_id) {
+    if (token_id.empty())
+      return;
+    for (auto &[fd, c] : clients) {
+      if (!c.caller.token_id.empty() && c.caller.token_id == token_id) {
+        c.drop = true;
+        if (c.socket.fd >= 0)
+          shutdown(c.socket.fd, SHUT_RDWR);
+      }
+    }
+  }
+  static std::string ipc_audit_target(const Message &m) {
+    return std::visit(
+        [](const auto &v) -> std::string {
+          using T = std::decay_t<decltype(v)>;
+          if constexpr (requires { v.session_id; }) {
+            return "session:" + std::to_string(v.session_id.value);
+          } else if constexpr (requires { v.space_id; }) {
+            return "space:" + std::to_string(v.space_id.value);
+          } else if constexpr (requires { v.tab_id; }) {
+            return "tab:" + std::to_string(v.tab_id.value);
+          } else if constexpr (requires { v.buffer_id; }) {
+            return "buffer:" + std::to_string(v.buffer_id.value);
+          } else if constexpr (requires { v.prompt_id; }) {
+            return "prompt:" + std::to_string(v.prompt_id);
+          } else if constexpr (std::is_same_v<T, AuthenticateToken>) {
+            return "ipc:auth";
+          } else {
+            return "local";
+          }
+        },
+        m);
+  }
   void read_client(Client &c) {
     uint8_t block[32768];
     auto n = recv(c.socket.fd, block, sizeof block, 0);
@@ -1815,18 +1889,80 @@ class Server {
                                       encode({id, std::move(response)})));
           };
           c.caller.req_id = packet.request_id.value;
+          if (auto *auth = std::get_if<AuthenticateToken>(&packet.message)) {
+            auto verified = auth_store.verify_token(
+                auth->token, wall_now_ms(), /*for_v2_or_mesh=*/true);
+            if (verified && !verified->v1_only) {
+              c.caller = std::move(*verified);
+              c.caller.conn_generation = c.cookie;
+              c.caller.req_id = packet.request_id.value;
+              audit_ipc(c.caller, "AuthenticateToken", "auth",
+                        "token:" + c.caller.token_id, "allow", "ok");
+              packet.message = Ack{};
+            } else {
+              // Fail-closed: never fall back to UID Scope::All!
+              c.caller.scopes = Scope::None;
+              c.caller.auth_kind = "denied";
+              c.caller.token_id.clear();
+              audit_ipc(c.caller, "AuthenticateToken", "auth", "ipc", "deny",
+                        "invalid_token");
+              packet.message =
+                  ErrorResponse{ErrorCode::Invalid, "invalid or revoked token"};
+            }
+            enqueue(c, std::make_shared<const Bytes>(encode(packet)));
+            continue;
+          }
+          if (c.caller.auth_kind == "denied")
+            throw PermissionDenied(
+                "permission_denied: client authentication failed");
           if (c.ready)
             authorize_message(c.caller, packet.message);
+          auto make_mcp_respond = [&](std::string mcp_method_hint) {
+            CallerContext caller_copy = c.caller;
+            return [this, respond, caller_copy = std::move(caller_copy),
+                    hint = std::move(mcp_method_hint)](Message response) mutable {
+              if (auto *mr = std::get_if<McpResponse>(&response)) {
+                if (mr->json.find("\"permission_denied\"") !=
+                    std::string::npos) {
+                  audit_ipc(caller_copy, "mcp.tool", "mcp", hint, "deny",
+                            "permission_denied");
+                }
+              }
+              respond(std::move(response));
+            };
+          };
+          auto extract_mcp_hint = [](const std::string &json_wire) -> std::string {
+            auto j = Json::parse(json_wire, nullptr, false);
+            if (!j.is_object())
+              return "mcp";
+            std::string m = j.value("method", std::string("mcp"));
+            if (m == "tools/call" && j.contains("params") &&
+                j["params"].is_object()) {
+              std::string tname = j["params"].value("name", std::string("tool"));
+              return "tool:" + tname;
+            }
+            return m;
+          };
+          auto effective_mcp_caller = [&]() {
+            CallerContext mc = c.caller;
+            if (mc.auth_kind == "uds_peercred")
+              mc.scopes &= default_scopes_from_env("SIDE2_MCP_DEFAULT_SCOPES");
+            return mc;
+          };
           if (c.ready && c.bridge) {
             auto req = std::get_if<McpRequest>(&packet.message);
             if (!req)
               throw Problem(ErrorCode::Invalid, "expected MCP request");
-            mcp->rpc(c.cookie, c.bound_session_id, req->json, respond);
+            std::string hint = extract_mcp_hint(req->json);
+            mcp->rpc(c.cookie, c.bound_session_id, effective_mcp_caller(),
+                     req->json, make_mcp_respond(std::move(hint)));
             continue;
           }
           if (c.ready) {
             if (auto req = std::get_if<McpRequest>(&packet.message)) {
-              mcp->rpc(c.cookie, c.bound_session_id, req->json, respond);
+              std::string hint = extract_mcp_hint(req->json);
+              mcp->rpc(c.cookie, c.bound_session_id, effective_mcp_caller(),
+                       req->json, make_mcp_respond(std::move(hint)));
               continue;
             }
           }
@@ -1834,7 +1970,20 @@ class Server {
             continue;
           if (c.ready && dispatch_async_holder(packet.message, respond))
             continue;
+          const OpSpec &spec = classify_message(packet.message);
+          std::string target = ipc_audit_target(packet.message);
           packet.message = handle(c, packet.message);
+          if (spec.kind != OpKind::Read &&
+              !std::holds_alternative<Hello>(packet.message)) {
+            audit_ipc(c.caller, spec.name, format_scopes(spec.required_scopes),
+                      target, "allow", "ok");
+          }
+        } catch (const PermissionDenied &e) {
+          const OpSpec &spec = classify_message(packet.message);
+          audit_ipc(c.caller, spec.name, format_scopes(spec.required_scopes),
+                    ipc_audit_target(packet.message), "deny",
+                    "permission_denied");
+          packet.message = ErrorResponse{e.code, e.what()};
         } catch (const Problem &e) {
           packet.message = ErrorResponse{e.code, e.what()};
         } catch (const std::exception &e) {
@@ -2042,9 +2191,28 @@ public:
   Server(std::string socket_path, std::string state,
          std::map<std::string, std::string> commands, bool allow,
          std::string script, bool holders = true, ReapConfig reap = {},
-         std::string ws_unix = {})
-      : store(state), path(std::move(socket_path)), state_dir(std::move(state)),
-        ws_unix_path(std::move(ws_unix)), use_holders(holders), reap_cfg(reap) {
+         std::string ws_unix = {}, std::string ws_v2_listen = {},
+         bool ws_v2_use_tls = false, std::string mesh_listen = {})
+      : store(state), auth_store(state), audit_log(state),
+        host_identity(
+            HostIdentity::load_or_create(state, default_host_label())),
+        known_peers(KnownPeersStore::open(state, host_identity.fingerprint_hex)),
+        path(std::move(socket_path)), state_dir(std::move(state)),
+        ws_unix_path(std::move(ws_unix)),
+        ws_v2_listen_addr(std::move(ws_v2_listen)),
+        mesh_listen_addr(std::move(mesh_listen)), ws_v2_tls(ws_v2_use_tls),
+        use_holders(holders), reap_cfg(reap) {
+    search.exclude_dir(state_dir);
+    try {
+      if (auth_store.import_legacy_phone_token(default_phone_token_path(),
+                                               wall_now_ms())) {
+        SIDE2_LOG_INFO("auth",
+                       "imported legacy phone_token as v1-only token 'legacy-phone'");
+      }
+    } catch (const std::exception &e) {
+      SIDE2_LOG_WARN("auth",
+                     "legacy phone_token import skipped: " << e.what());
+    }
     sys_check(getrandom(&id.value, sizeof id.value, 0) == sizeof id.value,
               "daemon id");
     {
@@ -2145,7 +2313,14 @@ public:
     watch(transcript_watcher.fd(), EPOLLIN, EPOLL_CTL_ADD);
     fleet = std::make_unique<FleetMesh>(loop.fd);
     fleet->load_default_config();
-    if (!ws_unix_path.empty()) {
+    if (!mesh_listen_addr.empty()) {
+      mesh_server = std::make_unique<MeshServer>(
+          loop.fd, mesh_listen_addr, host_identity, known_peers, audit_log,
+          [this]() { return fleet ? fleet->local_label() : default_host_label(); },
+          []() { return Server::now_ms(); },
+          []() { return Server::wall_now_ms(); });
+    }
+    if (!ws_unix_path.empty() || !ws_v2_listen_addr.empty()) {
       WsV2Host ws_host;
       ws_host.peer_id = [this]() {
         return fleet ? fleet->local_label() : std::string("local");
@@ -2300,6 +2475,19 @@ public:
         transcript_watcher.unwatch(cookie, path);
       };
       ws_host.now_ms = []() { return Server::now_ms(); };
+      ws_host.wall_now_ms = []() { return Server::wall_now_ms(); };
+      ws_host.auth_store = &auth_store;
+      ws_host.audit_log = &audit_log;
+      ws_host.host_identity = &host_identity;
+      ws_host.known_peers = &known_peers;
+      ws_host.mesh_listen_addr = [this]() {
+        return mesh_server ? mesh_server->listen_address() : mesh_listen_addr;
+      };
+      ws_host.on_token_revoked = [this](const std::string &token_id) {
+        drop_ipc_clients_for_token(token_id);
+      };
+      ws_host.tcp_listen_addr = ws_v2_listen_addr;
+      ws_host.tcp_tls = ws_v2_tls;
       ws_v2 = std::make_unique<WsV2Server>(loop.fd, ws_unix_path,
                                            std::move(ws_host));
     }
@@ -2358,6 +2546,8 @@ public:
       }
       if (ws_v2)
         ws_v2->tick(loop_now);
+      if (mesh_server)
+        mesh_server->tick(loop_now);
       if (transcript_watcher.has_pending_work())
         flush_transcript_updates(/*pending_only=*/true);
       for (auto &[fd, c] : clients) {
@@ -2438,6 +2628,11 @@ public:
         if (wt >= 0)
           timeout = timeout < 0 ? wt : std::min(timeout, wt);
       }
+      if (mesh_server) {
+        int mt = mesh_server->next_timeout_ms(now_ms());
+        if (mt >= 0)
+          timeout = timeout < 0 ? mt : std::min(timeout, mt);
+      }
       if (transcript_watcher.has_pending_work())
         timeout = 0;
       if (!submit_queues.empty()) {
@@ -2477,6 +2672,8 @@ public:
           flush_fleet_updates();
         } else if (ws_v2 && ws_v2->owns_fd(fd)) {
           ws_v2->handle_fd(fd, flags);
+        } else if (mesh_server && mesh_server->owns_fd(fd)) {
+          mesh_server->handle_fd(fd, flags);
         } else if (masters.contains(fd))
           handle_pty(fd, flags);
         else if (auto it = clients.find(fd); it != clients.end()) {
@@ -2515,6 +2712,9 @@ int main(int argc, char **argv) {
     std::string ws_unix;
     bool ws_unix_explicit = false;
     bool disable_ws_unix = false;
+    std::string ws_v2_listen;
+    bool ws_v2_tls = false;
+    std::string mesh_listen;
     std::map<std::string, std::string> commands{
         {"cpp", "clangd -j=2 --log=error"}, {"lua", "lua-language-server"}};
     bool allow = false;
@@ -2588,6 +2788,18 @@ int main(int argc, char **argv) {
         disable_ws_unix = true;
         continue;
       }
+      if (opt == "--ws-v2-tls") {
+        ws_v2_tls = true;
+        continue;
+      }
+      if (opt.starts_with("--ws-v2-listen=")) {
+        ws_v2_listen = opt.substr(15);
+        continue;
+      }
+      if (opt.starts_with("--mesh-listen=")) {
+        mesh_listen = opt.substr(14);
+        continue;
+      }
       if (opt.starts_with("--ws-unix=")) {
         ws_unix = opt.substr(10);
         ws_unix_explicit = true;
@@ -2630,6 +2842,10 @@ int main(int argc, char **argv) {
         ws_unix = argv[++i];
         ws_unix_explicit = true;
         disable_ws_unix = false;
+      } else if (opt == "--ws-v2-listen") {
+        ws_v2_listen = argv[++i];
+      } else if (opt == "--mesh-listen") {
+        mesh_listen = argv[++i];
       } else if (opt == "--daemon-lua") {
         script = argv[++i];
         script_origin = script.empty() ? "none" : "explicit";
@@ -2697,7 +2913,8 @@ int main(int argc, char **argv) {
     side2::Server server(abs_socket.string(),
                          std::filesystem::absolute(state).string(),
                          std::move(commands), allow, script, holders, reap,
-                         std::move(resolved_ws_unix));
+                         std::move(resolved_ws_unix), std::move(ws_v2_listen),
+                         ws_v2_tls, std::move(mesh_listen));
     server.run();
     return 0;
   } catch (const std::exception &e) {

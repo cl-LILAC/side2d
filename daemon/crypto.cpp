@@ -1037,6 +1037,7 @@ struct MeshTlsContext::Impl {
   SslCtxPtr ctx;
   PeerVerifier verifier;
   bool is_server{false};
+  bool require_peer_cert{true};
 
   static int verify_peer_cert_cb(X509_STORE_CTX *store_ctx, void *arg) {
     auto *self = static_cast<Impl *>(arg);
@@ -1076,14 +1077,16 @@ struct MeshTlsContext::Impl {
 
   static std::shared_ptr<Impl> create(const HostIdentity &identity,
                                       PeerVerifier peer_verifier,
-                                      bool server_mode) {
-    if (!peer_verifier)
+                                      bool server_mode,
+                                      bool require_peer_cert = true) {
+    if (require_peer_cert && !peer_verifier)
       throw Problem(ErrorCode::Invalid,
                     "MeshTlsContext requires a non-empty peer verifier");
 
     ERR_clear_error();
     auto impl = std::make_shared<Impl>();
     impl->is_server = server_mode;
+    impl->require_peer_cert = require_peer_cert;
     impl->verifier = std::move(peer_verifier);
     impl->ctx.reset(SSL_CTX_new(TLS_method()));
     if (!impl->ctx)
@@ -1124,12 +1127,16 @@ struct MeshTlsContext::Impl {
                     "host certificate does not match private key: " +
                         drain_openssl_errors());
 
-    // Require mutual certificate authentication and route all peer verification
-    // through our Ed25519 SPKI fingerprint callback.
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
-                       nullptr);
-    SSL_CTX_set_cert_verify_callback(ctx, &Impl::verify_peer_cert_cb,
-                                     impl.get());
+    if (require_peer_cert) {
+      // Require mutual certificate authentication and route all peer verification
+      // through our Ed25519 SPKI fingerprint callback.
+      SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+                         nullptr);
+      SSL_CTX_set_cert_verify_callback(ctx, &Impl::verify_peer_cert_cb,
+                                       impl.get());
+    } else {
+      SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
+    }
     return impl;
   }
 };
@@ -1184,13 +1191,21 @@ MeshTlsContext::MeshTlsContext(std::shared_ptr<Impl> impl)
 MeshTlsContext MeshTlsContext::make_server(const HostIdentity &identity,
                                            PeerVerifier verifier) {
   return MeshTlsContext(
-      Impl::create(identity, std::move(verifier), /*server_mode=*/true));
+      Impl::create(identity, std::move(verifier), /*server_mode=*/true,
+                   /*require_peer_cert=*/true));
+}
+
+MeshTlsContext MeshTlsContext::make_tls_server(const HostIdentity &identity) {
+  return MeshTlsContext(
+      Impl::create(identity, PeerVerifier{}, /*server_mode=*/true,
+                   /*require_peer_cert=*/false));
 }
 
 MeshTlsContext MeshTlsContext::make_client(const HostIdentity &identity,
                                            PeerVerifier verifier) {
   return MeshTlsContext(
-      Impl::create(identity, std::move(verifier), /*server_mode=*/false));
+      Impl::create(identity, std::move(verifier), /*server_mode=*/false,
+                   /*require_peer_cert=*/true));
 }
 
 bool MeshTlsContext::valid() const { return impl_ && impl_->ctx != nullptr; }
@@ -1303,26 +1318,28 @@ TlsStepResult TlsChannel::handshake_step() {
       impl_->last_error = "negotiated protocol is not TLS 1.3";
       return TlsStepResult::Error;
     }
-    if (SSL_get_verify_result(impl_->ssl.get()) != X509_V_OK) {
-      impl_->last_error = "peer certificate verification did not succeed";
-      return TlsStepResult::Error;
-    }
-    X509Ptr peer_cert(SSL_get1_peer_certificate(impl_->ssl.get()));
-    if (!peer_cert) {
-      impl_->last_error = "peer did not present a certificate";
-      return TlsStepResult::Error;
-    }
-    EVP_PKEY *peer_pkey = X509_get0_pubkey(peer_cert.get());
-    if (!peer_pkey || EVP_PKEY_get_base_id(peer_pkey) != EVP_PKEY_ED25519) {
-      impl_->last_error = "peer certificate key is not Ed25519";
-      return TlsStepResult::Error;
-    }
-    try {
-      impl_->peer_fingerprint = spki_fingerprint_from_pkey(peer_pkey);
-      impl_->peer_pubkey_pem = pkey_to_public_pem(peer_pkey);
-    } catch (const std::exception &e) {
-      impl_->last_error = e.what();
-      return TlsStepResult::Error;
+    if (impl_->ctx_impl->require_peer_cert) {
+      if (SSL_get_verify_result(impl_->ssl.get()) != X509_V_OK) {
+        impl_->last_error = "peer certificate verification did not succeed";
+        return TlsStepResult::Error;
+      }
+      X509Ptr peer_cert(SSL_get1_peer_certificate(impl_->ssl.get()));
+      if (!peer_cert) {
+        impl_->last_error = "peer did not present a certificate";
+        return TlsStepResult::Error;
+      }
+      EVP_PKEY *peer_pkey = X509_get0_pubkey(peer_cert.get());
+      if (!peer_pkey || EVP_PKEY_get_base_id(peer_pkey) != EVP_PKEY_ED25519) {
+        impl_->last_error = "peer certificate key is not Ed25519";
+        return TlsStepResult::Error;
+      }
+      try {
+        impl_->peer_fingerprint = spki_fingerprint_from_pkey(peer_pkey);
+        impl_->peer_pubkey_pem = pkey_to_public_pem(peer_pkey);
+      } catch (const std::exception &e) {
+        impl_->last_error = e.what();
+        return TlsStepResult::Error;
+      }
     }
     impl_->handshake_done = true;
     return TlsStepResult::Ok;

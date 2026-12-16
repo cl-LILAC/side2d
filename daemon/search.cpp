@@ -123,6 +123,34 @@ std::optional<std::string> capture_command(const char *const args[],
   return data;
 }
 
+void Search::exclude_dir(std::string dir) {
+  if (dir.empty())
+    return;
+  std::error_code ec;
+  auto norm = fs::weakly_canonical(fs::path(dir), ec).lexically_normal().string();
+  if (ec || norm.empty())
+    norm = fs::absolute(dir).lexically_normal().string();
+  while (norm.size() > 1 && norm.back() == '/')
+    norm.pop_back();
+  excluded_dirs.push_back(std::move(norm));
+}
+
+bool Search::is_excluded(const std::string &path) const {
+  if (excluded_dirs.empty())
+    return false;
+  std::error_code ec;
+  auto norm = fs::weakly_canonical(fs::path(path), ec).lexically_normal().string();
+  if (ec || norm.empty())
+    norm = fs::absolute(path).lexically_normal().string();
+  for (const auto &ex : excluded_dirs) {
+    if (norm == ex ||
+        (norm.size() > ex.size() && norm.starts_with(ex) &&
+         norm[ex.size()] == '/'))
+      return true;
+  }
+  return false;
+}
+
 void Search::index(const std::string &dir) {
   if (root == dir && Clock::now() - indexed < 2s)
     return;
@@ -159,7 +187,7 @@ void Search::index(const std::string &dir) {
     auto name = it->path().filename().string(),
          rel = it->path().lexically_relative(dir).string();
     if (name == ".git" || name == ".tools" || name == "build" ||
-        name == "node_modules") {
+        name == "node_modules" || is_excluded(it->path().string())) {
       it.disable_recursion_pending();
       continue;
     }
@@ -283,7 +311,8 @@ Search::run(const WorkspaceSearch &q, const Store &store,
           row.remove_prefix(i + 1);
           return rc.ec == std::errc{};
         };
-        if (parse(line) && parse(byte) && valid_utf8(row) && valid_utf8(path))
+        if (parse(line) && parse(byte) && valid_utf8(row) && valid_utf8(path) &&
+            !is_excluded(path))
           items.push_back({std::string(row), path, path, line,
                            column(row, byte ? byte - 1 : 0)});
       }

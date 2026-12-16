@@ -15,6 +15,7 @@
 #include <nlohmann/json.hpp>
 #include <poll.h>
 #include <sstream>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -160,9 +161,310 @@ void usage() {
       "  register-session <session_id> --harness <name> --external-id <id> "
       "[--cwd DIR]\n"
       "  fleet [list [--json] | reconnect <id>]\n"
+      "  token issue <label> --scopes <csv> [--space <name-or-id>] "
+      "[--session <id>] [--host <id>] [--ttl <dur>] [--v1-only] [--json]\n"
+      "  token list [--json] | token revoke <token_id> [--json]\n"
+      "  mesh identity [--json] | mesh list [--json] | mesh revoke <peer_id_or_fp>\n"
+      "  mesh invite --label <name> [--scopes <csv>] [--ttl <dur>] [--addr <host:port>] [--json]\n"
+      "  mesh join [<uri>] [--invite-file <path>] [--label <name>] [--scopes <csv>] [--json]\n"
+      "  mesh ping <peer_id_or_fp> [--addr <host:port>] [--fp <hex>] [--json]\n"
       "  ws-serve [--listen ADDR:PORT] [--token TOK | --token-file PATH] "
-      "[--socket SOCK] [--print-token]\n"
+      "[--socket SOCK] [--state-dir DIR] [--print-token]\n"
       "           Phone Protocol v1 WebSocket bridge (docs/PHONE_PROTOCOL.md)");
+}
+
+std::string trim_ascii_ctl(std::string_view sv) {
+  size_t a = 0, b = sv.size();
+  while (a < b && std::isspace(static_cast<unsigned char>(sv[a])))
+    ++a;
+  while (b > a && std::isspace(static_cast<unsigned char>(sv[b - 1])))
+    --b;
+  return std::string(sv.substr(a, b - a));
+}
+
+std::string read_secret_file_ctl(const std::string &path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    throw std::runtime_error("cannot open file: " + path);
+  std::string raw((std::istreambuf_iterator<char>(in)), {});
+  if (raw.size() > 8192)
+    throw std::runtime_error("file exceeds 8192 bytes: " + path);
+  std::string trimmed = trim_ascii_ctl(raw);
+  if (trimmed.empty())
+    throw std::runtime_error("file is empty: " + path);
+  return trimmed;
+}
+
+uint64_t parse_ttl_ms(std::string_view raw) {
+  std::string s = trim_ascii_ctl(raw);
+  if (s.empty())
+    throw std::runtime_error("empty --ttl value");
+  uint64_t mult = 1000ULL; // default seconds
+  if (s.ends_with("ms")) {
+    mult = 1ULL;
+    s.resize(s.size() - 2);
+  } else if (s.ends_with("s") || s.ends_with("S")) {
+    mult = 1000ULL;
+    s.pop_back();
+  } else if (s.ends_with("m") || s.ends_with("M")) {
+    mult = 60ULL * 1000ULL;
+    s.pop_back();
+  } else if (s.ends_with("h") || s.ends_with("H")) {
+    mult = 3600ULL * 1000ULL;
+    s.pop_back();
+  } else if (s.ends_with("d") || s.ends_with("D")) {
+    mult = 86400ULL * 1000ULL;
+    s.pop_back();
+  }
+  if (s.empty())
+    throw std::runtime_error("invalid --ttl value: " + std::string(raw));
+  for (char c : s) {
+    if (c < '0' || c > '9')
+      throw std::runtime_error("invalid --ttl value: " + std::string(raw));
+  }
+  uint64_t n = std::stoull(s);
+  if (n > UINT64_MAX / mult)
+    throw std::runtime_error("--ttl overflow: " + std::string(raw));
+  return n * mult;
+}
+
+std::string url_decode_ctl(std::string_view sv) {
+  auto hex_val = [](char c) -> int {
+    if (c >= '0' && c <= '9')
+      return c - '0';
+    if (c >= 'a' && c <= 'f')
+      return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F')
+      return 10 + (c - 'A');
+    return -1;
+  };
+  std::string out;
+  out.reserve(sv.size());
+  for (size_t i = 0; i < sv.size(); ++i) {
+    if (sv[i] == '%' && i + 2 < sv.size()) {
+      int hi = hex_val(sv[i + 1]);
+      int lo = hex_val(sv[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(char((hi << 4) | lo));
+        i += 2;
+        continue;
+      }
+    }
+    if (sv[i] == '+')
+      out.push_back(' ');
+    else
+      out.push_back(sv[i]);
+  }
+  return out;
+}
+
+struct ParsedMeshUri {
+  std::string addr;
+  std::string fp;
+  std::string invite_id;
+  std::string secret;
+};
+
+ParsedMeshUri parse_mesh_join_uri(std::string_view raw) {
+  std::string s = trim_ascii_ctl(raw);
+  constexpr std::string_view kPrefix = "side2://mesh-join";
+  if (!s.starts_with(kPrefix))
+    throw std::runtime_error(
+        "invalid mesh invite URI (expected side2://mesh-join?...)");
+  auto q = s.find('?');
+  if (q == std::string::npos)
+    throw std::runtime_error("mesh invite URI missing query parameters");
+  std::string_view qs = std::string_view(s).substr(q + 1);
+  ParsedMeshUri out;
+  size_t pos = 0;
+  while (pos < qs.size()) {
+    size_t amp = qs.find('&', pos);
+    std::string_view pair = amp == std::string_view::npos
+                                ? qs.substr(pos)
+                                : qs.substr(pos, amp - pos);
+    pos = amp == std::string_view::npos ? qs.size() : amp + 1;
+    size_t eq = pair.find('=');
+    if (eq == std::string_view::npos)
+      continue;
+    std::string k = url_decode_ctl(pair.substr(0, eq));
+    std::string v = url_decode_ctl(pair.substr(eq + 1));
+    if (k == "addr")
+      out.addr = std::move(v);
+    else if (k == "fp" || k == "fingerprint")
+      out.fp = std::move(v);
+    else if (k == "invite" || k == "invite_id")
+      out.invite_id = std::move(v);
+    else if (k == "token" || k == "secret")
+      out.secret = std::move(v);
+  }
+  if (out.addr.empty() || out.fp.empty() || out.invite_id.empty() ||
+      out.secret.empty()) {
+    throw std::runtime_error(
+        "mesh invite URI missing required fields (addr, fp, invite, token)");
+  }
+  return out;
+}
+
+std::string derive_ws_unix_path(const std::string &ipc_sock_path,
+                                const std::string &explicit_ws_sock) {
+  if (!explicit_ws_sock.empty())
+    return explicit_ws_sock;
+  if (const char *env = getenv("SIDE2_WS_UNIX"); env && *env)
+    return env;
+  return (std::filesystem::path(ipc_sock_path).parent_path() / "ws.sock")
+      .string();
+}
+
+void write_all_ctl(int fd, std::span<const uint8_t> data) {
+  size_t off = 0;
+  while (off < data.size()) {
+    ssize_t n = send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      throw std::runtime_error("ws_v2 send failed");
+    off += size_t(n);
+  }
+}
+
+void send_ws_masked_frame(int fd, uint8_t opcode, std::string_view payload) {
+  uint8_t mask[4]{};
+  if (getrandom(mask, sizeof(mask), 0) != sizeof(mask))
+    throw std::runtime_error("getrandom failed for ws mask");
+  std::vector<uint8_t> frame;
+  frame.reserve(14 + payload.size());
+  frame.push_back(uint8_t(0x80 | (opcode & 0x0f)));
+  size_t len = payload.size();
+  if (len < 126) {
+    frame.push_back(uint8_t(0x80 | len));
+  } else if (len <= 0xffff) {
+    frame.push_back(uint8_t(0x80 | 126));
+    frame.push_back(uint8_t((len >> 8) & 0xff));
+    frame.push_back(uint8_t(len & 0xff));
+  } else {
+    frame.push_back(uint8_t(0x80 | 127));
+    for (int b = 7; b >= 0; --b)
+      frame.push_back(uint8_t((uint64_t(len) >> (b * 8)) & 0xff));
+  }
+  frame.insert(frame.end(), mask, mask + 4);
+  for (size_t k = 0; k < len; ++k)
+    frame.push_back(uint8_t(uint8_t(payload[k]) ^ mask[k & 3]));
+  write_all_ctl(fd, frame);
+}
+
+std::pair<uint8_t, std::string> read_ws_frame(int fd, std::string &buf) {
+  auto ensure = [&](size_t need) {
+    uint8_t tmp[8192];
+    while (buf.size() < need) {
+      ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n <= 0)
+        throw std::runtime_error("ws_v2 connection closed unexpectedly");
+      buf.append(reinterpret_cast<const char *>(tmp), size_t(n));
+    }
+  };
+  ensure(2);
+  uint8_t b0 = uint8_t(buf[0]);
+  uint8_t b1 = uint8_t(buf[1]);
+  uint8_t op = b0 & 0x0f;
+  uint64_t plen = b1 & 0x7f;
+  size_t hdr = 2;
+  if (plen == 126) {
+    ensure(4);
+    plen = (uint64_t(uint8_t(buf[2])) << 8) | uint64_t(uint8_t(buf[3]));
+    hdr = 4;
+  } else if (plen == 127) {
+    ensure(10);
+    plen = 0;
+    for (int k = 0; k < 8; ++k)
+      plen = (plen << 8) | uint64_t(uint8_t(buf[2 + k]));
+    hdr = 10;
+  }
+  bool masked = (b1 & 0x80) != 0;
+  size_t total = hdr + (masked ? 4 : 0) + size_t(plen);
+  ensure(total);
+  std::string out(buf.data() + hdr + (masked ? 4 : 0), size_t(plen));
+  if (masked) {
+    for (size_t k = 0; k < out.size(); ++k)
+      out[k] = char(uint8_t(out[k]) ^ uint8_t(buf[hdr + (k & 3)]));
+  }
+  buf.erase(0, total);
+  return {op, std::move(out)};
+}
+
+nlohmann::json ws_v2_call(const std::string &ws_sock_path,
+                          const std::string &method,
+                          const nlohmann::json &params) {
+  Fd fd = connect_local(ws_sock_path);
+  timeval tv{10, 0};
+  setsockopt(fd.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  setsockopt(fd.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+
+  std::string upgrade =
+      "GET /v2 HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      "Sec-WebSocket-Version: 13\r\n"
+      "Sec-WebSocket-Protocol: side2.v2\r\n\r\n";
+  write_all_ctl(fd.fd, std::span<const uint8_t>(
+                           reinterpret_cast<const uint8_t *>(upgrade.data()),
+                           upgrade.size()));
+
+  std::string buf;
+  uint8_t tmp[4096];
+  size_t hdr_end = std::string::npos;
+  while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
+    ssize_t n = recv(fd.fd, tmp, sizeof(tmp), 0);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      throw std::runtime_error("ws_v2 handshake closed unexpectedly");
+    buf.append(reinterpret_cast<const char *>(tmp), size_t(n));
+    if (buf.size() > 16384)
+      throw std::runtime_error("ws_v2 handshake header too large");
+  }
+  std::string head = buf.substr(0, hdr_end);
+  buf.erase(0, hdr_end + 4);
+  if (head.find(" 101 ") == std::string::npos) {
+    auto eol = head.find("\r\n");
+    throw std::runtime_error("ws_v2 upgrade rejected: " +
+                             head.substr(0, eol));
+  }
+
+  // Send request immediately (Welcome arrives first and is skipped below).
+  nlohmann::json req{
+      {"id", 1},
+      {"type", method},
+      {"payload", params},
+  };
+  send_ws_masked_frame(fd.fd, 0x1, req.dump());
+
+  for (;;) {
+    auto [op, payload] = read_ws_frame(fd.fd, buf);
+    if (op == 0x9) {
+      send_ws_masked_frame(fd.fd, 0xA, payload);
+      continue;
+    }
+    if (op == 0x8)
+      throw std::runtime_error("ws_v2 closed before response");
+    if (op != 0x1)
+      continue;
+    auto msg = nlohmann::json::parse(payload);
+    if (msg.value("type", "") != "response")
+      continue;
+    if (!msg.contains("id") || msg["id"] != 1)
+      continue;
+    if (!msg.value("ok", false)) {
+      std::string emsg = "request failed";
+      if (msg.contains("error") && msg["error"].is_object())
+        emsg = msg["error"].value("message", emsg);
+      throw std::runtime_error(emsg);
+    }
+    return msg.value("payload", nlohmann::json::object());
+  }
 }
 
 void validate_mcp_profile(std::string_view profile) {
@@ -463,9 +765,18 @@ int main(int argc, char **argv) {
   try {
     int i = 1;
     std::string path = default_socket();
-    if (i + 1 < argc && std::string_view(argv[i]) == "--socket") {
-      path = argv[i + 1];
-      i += 2;
+    std::string ws_sock_override;
+    while (i + 1 < argc) {
+      std::string_view opt = argv[i];
+      if (opt == "--socket") {
+        path = argv[i + 1];
+        i += 2;
+      } else if (opt == "--ws-socket") {
+        ws_sock_override = argv[i + 1];
+        i += 2;
+      } else {
+        break;
+      }
     }
     std::string cmd = i < argc ? argv[i++] : "status";
     if (cmd == "--help" || cmd == "-h") {
@@ -561,6 +872,20 @@ int main(int argc, char **argv) {
           std::get<Welcome>(p.message);
           break;
         }
+        if (!token_file.empty()) {
+          std::string secret = read_secret_file_ctl(token_file);
+          send_packet(candidate.fd, {{++seq}, AuthenticateToken{std::move(secret)}});
+          for (;;) {
+            auto p = receive_packet(candidate.fd);
+            if (p.request_id.value != seq)
+              continue;
+            if (auto *e = std::get_if<ErrorResponse>(&p.message))
+              throw std::runtime_error(e->message);
+            if (!std::holds_alternative<Ack>(p.message))
+              throw std::runtime_error("unexpected reply to AuthenticateToken");
+            break;
+          }
+        }
         timeval zero{0, 0};
         setsockopt(candidate.fd, SOL_SOCKET, SO_RCVTIMEO, &zero, sizeof zero);
         setsockopt(candidate.fd, SOL_SOCKET, SO_SNDTIMEO, &zero, sizeof zero);
@@ -574,6 +899,342 @@ int main(int argc, char **argv) {
     }
     if (cmd == "ws-serve") // connects per phone; must not hold a socket here
       return side2::phone::ws_serve_main(argc - i, argv + i, path);
+    if (cmd == "token") {
+      if (i >= argc)
+        usage();
+      std::string sub = argv[i++];
+      std::string ws_sock = derive_ws_unix_path(path, ws_sock_override);
+      if (sub == "issue") {
+        if (i >= argc)
+          throw std::runtime_error("token issue requires <label> --scopes <csv>");
+        std::string label;
+        std::string scopes;
+        std::vector<std::string> spaces;
+        std::vector<uint64_t> session_ids;
+        std::vector<std::string> hosts;
+        uint64_t ttl_ms = 0;
+        bool v1_only = false;
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--scopes" && i < argc)
+            scopes = argv[i++];
+          else if (a == "--space" && i < argc)
+            spaces.push_back(argv[i++]);
+          else if (a == "--session" && i < argc)
+            session_ids.push_back(std::stoull(argv[i++]));
+          else if (a == "--host" && i < argc)
+            hosts.push_back(argv[i++]);
+          else if (a == "--ttl" && i < argc)
+            ttl_ms = parse_ttl_ms(argv[i++]);
+          else if (a == "--v1-only")
+            v1_only = true;
+          else if (a == "--json")
+            json_out = true;
+          else if (a == "--ws-socket" && i < argc)
+            ws_sock = argv[i++];
+          else if (!a.starts_with("-") && label.empty())
+            label = std::move(a);
+          else
+            throw std::runtime_error("unknown token issue option: " + a);
+        }
+        if (label.empty() || scopes.empty())
+          throw std::runtime_error(
+              "token issue requires <label> and --scopes <csv>");
+        nlohmann::json params{
+            {"label", label},
+            {"scopes", scopes},
+            {"v1_only", v1_only},
+            {"ttl_ms", ttl_ms},
+        };
+        if (!spaces.empty())
+          params["spaces"] = spaces;
+        if (!session_ids.empty())
+          params["session_ids"] = session_ids;
+        if (!hosts.empty())
+          params["hosts"] = hosts;
+        auto res = ws_v2_call(ws_sock, "token.issue", params);
+        if (json_out) {
+          std::cout << res.dump(2) << '\n';
+        } else {
+          std::cout << "token_id=" << res.value("token_id", "") << '\n'
+                    << "label=" << res.value("label", "") << '\n'
+                    << "scopes=" << res.value("scopes", "") << '\n'
+                    << "token=" << res.value("token", "") << '\n';
+        }
+        return 0;
+      }
+      if (sub == "list" || sub == "ls") {
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--json")
+            json_out = true;
+          else if (a == "--ws-socket" && i < argc)
+            ws_sock = argv[i++];
+          else
+            throw std::runtime_error("unknown token list option: " + a);
+        }
+        auto res = ws_v2_call(ws_sock, "token.list", nlohmann::json::object());
+        if (json_out) {
+          std::cout << res.dump(2) << '\n';
+        } else {
+          const auto &toks = res["tokens"];
+          if (!toks.is_array() || toks.empty()) {
+            std::cout << "no tokens\n";
+          } else {
+            for (const auto &t : toks) {
+              std::cout << t.value("token_id", "") << "\t"
+                        << t.value("label", "") << "\t"
+                        << (t.value("active", false) ? "active" : "revoked")
+                        << "\t" << t.value("scopes", "") << '\n';
+            }
+          }
+        }
+        return 0;
+      }
+      if (sub == "revoke") {
+        std::string token_id;
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--json")
+            json_out = true;
+          else if (a == "--ws-socket" && i < argc)
+            ws_sock = argv[i++];
+          else if (!a.starts_with("-") && token_id.empty())
+            token_id = std::move(a);
+          else
+            throw std::runtime_error("unknown token revoke option: " + a);
+        }
+        if (token_id.empty())
+          throw std::runtime_error("token revoke requires <token_id>");
+        auto res = ws_v2_call(ws_sock, "token.revoke",
+                              nlohmann::json{{"token_id", token_id}});
+        if (json_out)
+          std::cout << res.dump(2) << '\n';
+        else
+          std::cout << "revoked=" << (res.value("revoked", false) ? "true" : "false")
+                    << " token_id=" << token_id << '\n';
+        return 0;
+      }
+      usage();
+    }
+    if (cmd == "mesh") {
+      if (i >= argc)
+        usage();
+      std::string sub = argv[i++];
+      std::string ws_sock = derive_ws_unix_path(path, ws_sock_override);
+      if (sub == "identity") {
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--json")
+            json_out = true;
+          else if (a == "--ws-socket" && i < argc)
+            ws_sock = argv[i++];
+          else
+            throw std::runtime_error("unknown mesh identity option: " + a);
+        }
+        auto res =
+            ws_v2_call(ws_sock, "mesh.identity", nlohmann::json::object());
+        if (json_out) {
+          std::cout << res.dump(2) << '\n';
+        } else {
+          std::cout << "peer_id=" << res.value("peer_id", "") << '\n'
+                    << "short_id=" << res.value("short_id", "") << '\n'
+                    << "fingerprint=" << res.value("fingerprint", "") << '\n'
+                    << "mesh_listen=" << res.value("mesh_listen", "") << '\n';
+        }
+        return 0;
+      }
+      if (sub == "invite") {
+        std::string label;
+        std::string scopes;
+        std::string addr;
+        uint64_t ttl_ms = 0;
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--label" && i < argc)
+            label = argv[i++];
+          else if (a == "--scopes" && i < argc)
+            scopes = argv[i++];
+          else if (a == "--ttl" && i < argc)
+            ttl_ms = parse_ttl_ms(argv[i++]);
+          else if (a == "--addr" && i < argc)
+            addr = argv[i++];
+          else if (a == "--json")
+            json_out = true;
+          else if (a == "--ws-socket" && i < argc)
+            ws_sock = argv[i++];
+          else if (!a.starts_with("-") && label.empty())
+            label = std::move(a);
+          else
+            throw std::runtime_error("unknown mesh invite option: " + a);
+        }
+        if (label.empty())
+          throw std::runtime_error("mesh invite requires --label <name>");
+        nlohmann::json params{{"label", label}};
+        if (!scopes.empty())
+          params["scopes"] = scopes;
+        if (ttl_ms > 0)
+          params["ttl_ms"] = ttl_ms;
+        if (!addr.empty())
+          params["addr"] = addr;
+        auto res = ws_v2_call(ws_sock, "mesh.invite", params);
+        if (json_out) {
+          std::cout << res.dump(2) << '\n';
+        } else {
+          std::cout << "invite_id=" << res.value("invite_id", "") << '\n'
+                    << "short_code=" << res.value("short_code", "") << '\n'
+                    << "fingerprint=" << res.value("fingerprint", "") << '\n'
+                    << "uri=" << res.value("uri", "") << '\n';
+        }
+        return 0;
+      }
+      if (sub == "join") {
+        std::string uri_arg;
+        std::string invite_file;
+        std::string label;
+        std::string scopes;
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--invite-file" && i < argc)
+            invite_file = argv[i++];
+          else if (a == "--label" && i < argc)
+            label = argv[i++];
+          else if (a == "--scopes" && i < argc)
+            scopes = argv[i++];
+          else if (a == "--json")
+            json_out = true;
+          else if (a == "--ws-socket" && i < argc)
+            ws_sock = argv[i++];
+          else if (a == "-" || (!a.starts_with("-") && uri_arg.empty()))
+            uri_arg = std::move(a);
+          else
+            throw std::runtime_error("unknown mesh join option: " + a);
+        }
+        std::string uri;
+        if (!invite_file.empty()) {
+          uri = read_secret_file_ctl(invite_file);
+        } else if (!uri_arg.empty() && uri_arg != "-") {
+          uri = uri_arg;
+        } else {
+          std::string raw((std::istreambuf_iterator<char>(std::cin)), {});
+          uri = trim_ascii_ctl(raw);
+        }
+        auto parsed = parse_mesh_join_uri(uri);
+        nlohmann::json params{
+            {"addr", parsed.addr},
+            {"fingerprint", parsed.fp},
+            {"invite_id", parsed.invite_id},
+            {"secret", parsed.secret},
+        };
+        if (!label.empty())
+          params["label"] = label;
+        if (!scopes.empty())
+          params["scopes"] = scopes;
+        auto res = ws_v2_call(ws_sock, "mesh.join", params);
+        if (json_out) {
+          std::cout << res.dump(2) << '\n';
+        } else {
+          std::cout << "paired peer_id=" << res.value("peer_id", "")
+                    << " label=" << res.value("label", "")
+                    << " fingerprint=" << res.value("fingerprint", "") << '\n';
+        }
+        return 0;
+      }
+      if (sub == "list" || sub == "ls") {
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--json")
+            json_out = true;
+          else if (a == "--ws-socket" && i < argc)
+            ws_sock = argv[i++];
+          else
+            throw std::runtime_error("unknown mesh list option: " + a);
+        }
+        auto res = ws_v2_call(ws_sock, "mesh.list", nlohmann::json::object());
+        if (json_out) {
+          std::cout << res.dump(2) << '\n';
+        } else {
+          const auto &peers = res["peers"];
+          if (!peers.is_array() || peers.empty()) {
+            std::cout << "no mesh peers\n";
+          } else {
+            for (const auto &p : peers) {
+              std::cout << p.value("peer_id", "") << "\t"
+                        << p.value("label", "") << "\t"
+                        << (p.value("active", false) ? "active" : "revoked")
+                        << "\t" << p.value("short_id", "") << '\n';
+            }
+          }
+        }
+        return 0;
+      }
+      if (sub == "revoke") {
+        std::string target;
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--json")
+            json_out = true;
+          else if (a == "--ws-socket" && i < argc)
+            ws_sock = argv[i++];
+          else if (!a.starts_with("-") && target.empty())
+            target = std::move(a);
+          else
+            throw std::runtime_error("unknown mesh revoke option: " + a);
+        }
+        if (target.empty())
+          throw std::runtime_error("mesh revoke requires <peer_id_or_fp>");
+        auto res = ws_v2_call(ws_sock, "mesh.revoke",
+                              nlohmann::json{{"peer_id", target}});
+        if (json_out)
+          std::cout << res.dump(2) << '\n';
+        else
+          std::cout << "revoked=" << (res.value("revoked", false) ? "true" : "false")
+                    << " peer_id=" << target << '\n';
+        return 0;
+      }
+      if (sub == "ping") {
+        std::string peer_id, addr, fp;
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--addr" && i < argc)
+            addr = argv[i++];
+          else if ((a == "--fp" || a == "--fingerprint") && i < argc)
+            fp = argv[i++];
+          else if (a == "--json")
+            json_out = true;
+          else if (a == "--ws-socket" && i < argc)
+            ws_sock = argv[i++];
+          else if (!a.starts_with("-") && peer_id.empty())
+            peer_id = std::move(a);
+          else
+            throw std::runtime_error("unknown mesh ping option: " + a);
+        }
+        nlohmann::json params = nlohmann::json::object();
+        if (!peer_id.empty())
+          params["peer_id"] = peer_id;
+        if (!addr.empty())
+          params["addr"] = addr;
+        if (!fp.empty())
+          params["fingerprint"] = fp;
+        auto res = ws_v2_call(ws_sock, "mesh.ping", params);
+        if (json_out)
+          std::cout << res.dump(2) << '\n';
+        else
+          std::cout << "pong peer_id=" << res.value("peer_id", "")
+                    << " fingerprint=" << res.value("fingerprint", "") << '\n';
+        return 0;
+      }
+      usage();
+    }
     if (cmd == "activity") {
       if (i != argc)
         usage();

@@ -1,16 +1,21 @@
 #include "daemon/ws_v2.hpp"
 #include "daemon/log.hpp"
+#include "daemon/mesh_server.hpp"
 #include "daemon/transcript_parser.hpp"
 #include "daemon/transcript_watch.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <map>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <sys/epoll.h>
@@ -131,6 +136,189 @@ std::string lower_ascii(std::string s) {
   for (char &c : s)
     c = char(std::tolower(static_cast<unsigned char>(c)));
   return s;
+}
+
+std::string url_encode(std::string_view s) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(s.size() * 2);
+  for (unsigned char c : s) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
+        c == '~') {
+      out.push_back(char(c));
+    } else {
+      out.push_back('%');
+      out.push_back(kHex[c >> 4]);
+      out.push_back(kHex[c & 0x0f]);
+    }
+  }
+  return out;
+}
+
+bool query_has_token_param(std::string_view target) {
+  auto q = target.find('?');
+  if (q == std::string_view::npos)
+    return false;
+  std::string_view qs = target.substr(q + 1);
+  size_t pos = 0;
+  while (pos < qs.size()) {
+    size_t amp = qs.find('&', pos);
+    std::string_view pair =
+        amp == std::string_view::npos ? qs.substr(pos) : qs.substr(pos, amp - pos);
+    pos = amp == std::string_view::npos ? qs.size() : amp + 1;
+    size_t eq = pair.find('=');
+    std::string key =
+        lower_ascii(std::string(eq == std::string_view::npos ? pair : pair.substr(0, eq)));
+    if (key == "token" || key == "access_token" || key == "bearer")
+      return true;
+  }
+  return false;
+}
+
+std::string format_tcp_sockaddr(const sockaddr_storage &ss, socklen_t len) {
+  char host[NI_MAXHOST]{};
+  char serv[NI_MAXSERV]{};
+  if (getnameinfo(reinterpret_cast<const sockaddr *>(&ss), len, host,
+                  sizeof(host), serv, sizeof(serv),
+                  NI_NUMERICHOST | NI_NUMERICSERV) != 0)
+    return {};
+  if (ss.ss_family == AF_INET6)
+    return std::string("[") + host + "]:" + serv;
+  return std::string(host) + ":" + serv;
+}
+
+Fd bind_ws_tcp_listener(const std::string &listen_addr,
+                        std::string &out_bound) {
+  std::string host, port;
+  if (!parse_host_port(listen_addr, host, port))
+    throw Problem(ErrorCode::Invalid,
+                  "invalid --ws-v2-listen address (expected host:port): " +
+                      listen_addr);
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_PASSIVE;
+  addrinfo *res = nullptr;
+  int rc = getaddrinfo(host.empty() ? nullptr : host.c_str(), port.c_str(),
+                       &hints, &res);
+  if (rc != 0 || !res) {
+    throw Problem(ErrorCode::Invalid,
+                  "resolve --ws-v2-listen '" + listen_addr +
+                      "': " + gai_strerror(rc));
+  }
+  Fd sock;
+  int last_errno = 0;
+  for (addrinfo *p = res; p; p = p->ai_next) {
+    Fd s(socket(p->ai_family, p->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                p->ai_protocol));
+    if (s.fd < 0) {
+      last_errno = errno;
+      continue;
+    }
+    int one = 1;
+    setsockopt(s.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (p->ai_family == AF_INET6) {
+      int v6only = 0;
+      setsockopt(s.fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+    }
+    if (bind(s.fd, p->ai_addr, p->ai_addrlen) == 0 && listen(s.fd, 32) == 0) {
+      sockaddr_storage ss{};
+      socklen_t slen = sizeof(ss);
+      if (getsockname(s.fd, reinterpret_cast<sockaddr *>(&ss), &slen) == 0)
+        out_bound = format_tcp_sockaddr(ss, slen);
+      else
+        out_bound = listen_addr;
+      sock = std::move(s);
+      break;
+    }
+    last_errno = errno;
+  }
+  freeaddrinfo(res);
+  if (sock.fd < 0)
+    throw Problem(ErrorCode::Io, "bind --ws-v2-listen '" + listen_addr +
+                                     "': " + std::strerror(last_errno));
+  return sock;
+}
+
+std::optional<uint64_t> find_session_space_id(const WorkspaceState &ws,
+                                              SessionId sid) {
+  if (!sid.value)
+    return std::nullopt;
+  for (const auto &tab : ws.tabs) {
+    for (const auto &node : tab.nodes) {
+      if (!node.is_split && node.kind == PaneKind::Terminal &&
+          node.session_id == sid) {
+        return tab.space_id.value;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<uint64_t> find_tab_space_id(const WorkspaceState &ws, TabId tid) {
+  for (const auto &tab : ws.tabs) {
+    if (tab.tab_id == tid)
+      return tab.space_id.value;
+  }
+  return std::nullopt;
+}
+
+WorkspaceState filter_workspace_for_caller(const WorkspaceState &ws,
+                                           const CallerContext &caller) {
+  if (caller.allowed_space_ids.empty() && caller.allowed_session_ids.empty())
+    return ws;
+  WorkspaceState out;
+  out.workspace_rev = ws.workspace_rev;
+  std::set<uint64_t> kept_spaces;
+  for (const auto &sp : ws.spaces) {
+    if (allows_space(caller, sp.space_id.value)) {
+      kept_spaces.insert(sp.space_id.value);
+      out.spaces.push_back(sp);
+    }
+  }
+  std::set<uint64_t> kept_tabs;
+  for (const auto &tab : ws.tabs) {
+    if (!kept_spaces.contains(tab.space_id.value))
+      continue;
+    if (!caller.allowed_session_ids.empty()) {
+      bool has_term = false;
+      bool has_allowed_term = false;
+      for (const auto &node : tab.nodes) {
+        if (!node.is_split && node.kind == PaneKind::Terminal &&
+            node.session_id.value) {
+          has_term = true;
+          if (allows_session(caller, node.session_id.value, tab.space_id.value))
+            has_allowed_term = true;
+        }
+      }
+      if (has_term && !has_allowed_term)
+        continue;
+    }
+    kept_tabs.insert(tab.tab_id.value);
+    out.tabs.push_back(tab);
+  }
+  for (auto &sp : out.spaces) {
+    std::erase_if(sp.tab_order,
+                  [&](TabId tid) { return !kept_tabs.contains(tid.value); });
+    if (!kept_tabs.contains(sp.active_tab_id.value)) {
+      sp.active_tab_id = sp.tab_order.empty() ? TabId{0} : sp.tab_order.front();
+    }
+  }
+  if (kept_spaces.contains(ws.active_space_id.value))
+    out.active_space_id = ws.active_space_id;
+  else if (!out.spaces.empty())
+    out.active_space_id = out.spaces.front().space_id;
+  else
+    out.active_space_id = SpaceId{0};
+  return out;
+}
+
+bool is_sensitive_ws_read(std::string_view method) {
+  return method == "terminal.attach" || method == "terminal.scrollback" ||
+         method == "transcript.subscribe" || method == "image.fetch" ||
+         method == "token.list" || method == "mesh.list" ||
+         method == "mesh.identity";
 }
 
 bool header_has_token_ci(std::string_view header_val, std::string_view token) {
@@ -375,6 +563,90 @@ int64_t req_i64(const Json &req, const char *key,
     throw Problem(ErrorCode::Invalid,
                   std::string("expected integer field: ") + key);
   return v->get<int64_t>();
+}
+
+Json json_token_record(const TokenRecord &rec, uint64_t now_ms) {
+  Json space_ids = Json::array();
+  for (uint64_t id : rec.allowed_space_ids)
+    space_ids.push_back(u64_str(id));
+  Json session_ids = Json::array();
+  for (uint64_t id : rec.allowed_session_ids)
+    session_ids.push_back(u64_str(id));
+  bool active = rec.revoked_at_ms == 0 &&
+                (rec.expires_at_ms == 0 || now_ms < rec.expires_at_ms);
+  return {
+      {"token_id", rec.token_id},
+      {"label", rec.label},
+      {"scopes", format_scopes(rec.scopes)},
+      {"v1_only", rec.v1_only},
+      {"allowed_hosts", rec.allowed_hosts},
+      {"allowed_space_ids", std::move(space_ids)},
+      {"allowed_session_ids", std::move(session_ids)},
+      {"created_at_ms", rec.created_at_ms},
+      {"expires_at_ms", rec.expires_at_ms},
+      {"revoked_at_ms", rec.revoked_at_ms},
+      {"last_used_at_ms", rec.last_used_at_ms},
+      {"active", active},
+  };
+}
+
+Json json_peer_pin(const PeerPinRecord &p) {
+  return {
+      {"peer_id", p.peer_id},
+      {"label", p.label},
+      {"fingerprint", p.fingerprint},
+      {"short_id", short_fingerprint(p.fingerprint)},
+      {"endpoints", p.endpoints},
+      {"scopes", format_scopes(p.allowed_scopes)},
+      {"paired_at_ms", p.paired_at_ms},
+      {"revoked_at_ms", p.revoked_at_ms},
+      {"active", p.is_active()},
+  };
+}
+
+Json json_mesh_invite(const MeshInvite &inv, uint64_t now_ms) {
+  bool expired = inv.expires_at_ms > 0 && now_ms >= inv.expires_at_ms;
+  return {
+      {"invite_id", inv.invite_id},
+      {"label", inv.label},
+      {"scopes", format_scopes(inv.scopes)},
+      {"created_at_ms", inv.created_at_ms},
+      {"expires_at_ms", inv.expires_at_ms},
+      {"consumed", inv.consumed},
+      {"consumed_at_ms", inv.consumed_at_ms},
+      {"consumed_by_fingerprint", inv.consumed_by_fingerprint},
+      {"active", !inv.consumed && !expired},
+  };
+}
+
+uint64_t parse_scopes_param(const Json &req, const char *key,
+                            std::optional<uint64_t> def = std::nullopt) {
+  const Json *v = lookup_param(req, key);
+  if (!v || v->is_null()) {
+    if (def)
+      return *def;
+    throw Problem(ErrorCode::Invalid,
+                  std::string("missing required scopes field: ") + key);
+  }
+  if (v->is_string()) {
+    std::string raw = v->get<std::string>();
+    uint64_t mask = parse_scopes(raw);
+    if (mask == Scope::None && !trim_sv(raw).empty() &&
+        lower_ascii(trim_sv(raw)) != "none") {
+      throw Problem(ErrorCode::Invalid, "no valid scopes in: " + raw);
+    }
+    return mask;
+  }
+  if (v->is_array()) {
+    uint64_t mask = Scope::None;
+    for (const auto &el : *v) {
+      if (!el.is_string())
+        throw Problem(ErrorCode::Invalid, "scopes array elements must be strings");
+      mask |= parse_scopes(el.get<std::string>());
+    }
+    return mask;
+  }
+  throw Problem(ErrorCode::Invalid, "scopes must be a string or string array");
 }
 
 int parse_signal_value(const Json &req, const char *key,
@@ -796,6 +1068,10 @@ struct WsV2Server::Impl {
     Fd sock;
     uint64_t cookie{};
     CallerContext caller;
+    bool is_network{};
+    bool use_tls{};
+    bool tls_ready{};
+    TlsChannel tls;
     bool upgraded{};
     bool closing{};
     bool drop{};
@@ -820,8 +1096,12 @@ struct WsV2Server::Impl {
   Fd sock_lock;
   Fd listener;
   bool bound{};
+  Fd tcp_listener;
+  std::string bound_tcp_addr;
+  MeshTlsContext tls_ctx;
   uint64_t next_cookie{1};
   std::map<int, Client> clients;
+  bool in_client_dispatch{false};
 
   struct TranscriptSubInfo {
     uint64_t sub_id{};
@@ -835,32 +1115,76 @@ struct WsV2Server::Impl {
   std::map<uint64_t, TranscriptSubInfo> transcript_subs;
   std::map<std::string, size_t> transcript_path_refs;
 
+  uint64_t get_wall_now_ms() const {
+    if (host.wall_now_ms)
+      return host.wall_now_ms();
+    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count());
+  }
+
+  std::string local_host_id() const {
+    return host.peer_id ? host.peer_id() : std::string("local");
+  }
+
+  void audit(const CallerContext &ctx, std::string_view target_host,
+             std::string_view op, std::string_view scope,
+             std::string_view target, std::string_view decision,
+             std::string_view outcome) const {
+    if (!host.audit_log)
+      return;
+    AuditEntry e;
+    e.ts_ms = get_wall_now_ms();
+    e.principal = ctx.principal.empty() ? "anonymous" : ctx.principal;
+    e.token_id = ctx.token_id;
+    e.host = target_host.empty() ? local_host_id() : std::string(target_host);
+    e.op = std::string(op);
+    e.scope = std::string(scope);
+    e.target = std::string(target);
+    e.decision = std::string(decision);
+    e.outcome = std::string(outcome);
+    (void)host.audit_log->record(e);
+  }
+
   Impl(int epoll_fd, std::string path, WsV2Host h)
       : ep(epoll_fd), sock_path(std::move(path)), host(std::move(h)) {
-    if (sock_path.empty())
-      return;
-    auto addr = address(sock_path);
-    private_directory(std::filesystem::path(sock_path).parent_path().string());
-    sock_lock = lock_file(sock_path + ".lock");
-    struct stat st{};
-    if (lstat(sock_path.c_str(), &st) == 0) {
-      if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid())
-        throw Problem(ErrorCode::Invalid,
-                      "existing ws-unix path is not an owned socket");
-      sys_check(unlink(sock_path.c_str()) == 0, "remove stale ws-unix socket");
+    if (!sock_path.empty()) {
+      auto addr = address(sock_path);
+      private_directory(std::filesystem::path(sock_path).parent_path().string());
+      sock_lock = lock_file(sock_path + ".lock");
+      struct stat st{};
+      if (lstat(sock_path.c_str(), &st) == 0) {
+        if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid())
+          throw Problem(ErrorCode::Invalid,
+                        "existing ws-unix path is not an owned socket");
+        sys_check(unlink(sock_path.c_str()) == 0, "remove stale ws-unix socket");
+      }
+      listener =
+          Fd(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+      sys_check(listener.fd >= 0, "ws-unix socket");
+      sys_check(bind(listener.fd, reinterpret_cast<sockaddr *>(&addr),
+                     sizeof(addr)) == 0,
+                "ws-unix bind");
+      bound = true;
+      sys_check(chmod(sock_path.c_str(), 0600) == 0 &&
+                    listen(listener.fd, 32) == 0,
+                "ws-unix listen");
+      epoll_ctl_fd(listener.fd, EPOLLIN, EPOLL_CTL_ADD);
+      SIDE2_LOG_INFO("ws_v2", "listening on local UDS " << sock_path);
     }
-    listener =
-        Fd(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
-    sys_check(listener.fd >= 0, "ws-unix socket");
-    sys_check(bind(listener.fd, reinterpret_cast<sockaddr *>(&addr),
-                   sizeof(addr)) == 0,
-              "ws-unix bind");
-    bound = true;
-    sys_check(chmod(sock_path.c_str(), 0600) == 0 &&
-                  listen(listener.fd, 32) == 0,
-              "ws-unix listen");
-    epoll_ctl_fd(listener.fd, EPOLLIN, EPOLL_CTL_ADD);
-    SIDE2_LOG_INFO("ws_v2", "listening on local UDS " << sock_path);
+    if (!host.tcp_listen_addr.empty()) {
+      if (host.tcp_tls) {
+        if (!host.host_identity)
+          throw Problem(ErrorCode::Invalid,
+                        "--ws-v2-tls requires a host identity");
+        tls_ctx = MeshTlsContext::make_tls_server(*host.host_identity);
+      }
+      tcp_listener = bind_ws_tcp_listener(host.tcp_listen_addr, bound_tcp_addr);
+      epoll_ctl_fd(tcp_listener.fd, EPOLLIN, EPOLL_CTL_ADD);
+      SIDE2_LOG_INFO("ws_v2", "listening on network TCP "
+                                  << bound_tcp_addr
+                                  << (host.tcp_tls ? " (TLS 1.3)" : ""));
+    }
   }
 
   ~Impl() {
@@ -871,6 +1195,8 @@ struct WsV2Server::Impl {
     clients.clear();
     if (ep >= 0 && listener.fd >= 0)
       epoll_ctl(ep, EPOLL_CTL_DEL, listener.fd, nullptr);
+    if (ep >= 0 && tcp_listener.fd >= 0)
+      epoll_ctl(ep, EPOLL_CTL_DEL, tcp_listener.fd, nullptr);
     if (bound)
       unlink(sock_path.c_str());
   }
@@ -885,8 +1211,19 @@ struct WsV2Server::Impl {
   }
 
   void arm(Client &c) {
+    if (c.use_tls && !c.tls_ready) {
+      uint32_t ev = EPOLLRDHUP | (c.tls.want_write() ? EPOLLOUT : EPOLLIN);
+      epoll_ctl_fd(c.sock.fd, ev, EPOLL_CTL_MOD);
+      return;
+    }
     uint32_t ev = (c.closing ? 0u : (EPOLLIN | EPOLLRDHUP)) |
                   (!c.tx.empty() ? EPOLLOUT : 0u);
+    if (c.use_tls) {
+      if (c.tls.want_read())
+        ev |= EPOLLIN;
+      if (c.tls.want_write())
+        ev |= EPOLLOUT;
+    }
     epoll_ctl_fd(c.sock.fd, ev, EPOLL_CTL_MOD);
   }
 
@@ -936,11 +1273,11 @@ struct WsV2Server::Impl {
   }
 
   void send_http_error(Client &c, int status, const char *status_text,
-                       const char *body) {
+                       const char *body, const char *extra_headers = "") {
     std::string resp = "HTTP/1.1 " + std::to_string(status) + " " +
                        status_text +
-                       "\r\nContent-Type: text/plain\r\nConnection: close\r\n"
-                       "Content-Length: " +
+                       "\r\nContent-Type: text/plain\r\nConnection: close\r\n" +
+                       extra_headers + "Content-Length: " +
                        std::to_string(std::strlen(body)) + "\r\n\r\n" + body;
     auto b = std::make_shared<const Bytes>(resp.begin(), resp.end());
     queue_raw(c, std::move(b), /*is_control=*/true);
@@ -948,45 +1285,59 @@ struct WsV2Server::Impl {
     arm(c);
   }
 
-  Json build_hosts_json() const {
+  Json build_hosts_json(const CallerContext &caller) const {
     Json arr = Json::array();
-    std::string local_id = host.peer_id ? host.peer_id() : "local";
-    arr.push_back({
-        {"id", local_id},
-        {"label", local_id},
-        {"local", true},
-        {"state", "connected"},
-        {"daemon_id", u64_str(host.daemon_id().value)},
-        {"transport", "local"},
-        {"active_target", sock_path},
-        {"rtt_ms", 0},
-        {"error", ""},
-    });
+    std::string local_id = local_host_id();
+    if (allows_host(caller, local_id)) {
+      arr.push_back({
+          {"id", local_id},
+          {"label", local_id},
+          {"local", true},
+          {"state", "connected"},
+          {"daemon_id", u64_str(host.daemon_id().value)},
+          {"transport", "local"},
+          {"active_target", sock_path},
+          {"rtt_ms", 0},
+          {"error", ""},
+      });
+    }
     if (host.list_fleet_peers) {
       auto listing = host.list_fleet_peers();
-      for (const auto &p : listing.peers)
-        arr.push_back(json_fleet_peer(p));
+      for (const auto &p : listing.peers) {
+        if (allows_host(caller, p.id))
+          arr.push_back(json_fleet_peer(p));
+      }
     }
     return arr;
   }
 
   Json build_welcome(const CallerContext &caller) const {
+    std::string local_id = local_host_id();
+    bool local_ok = allows_host(caller, local_id);
     Json ws = Json::object();
-    if (has_scopes(caller, Scope::WorkspaceRead) && host.workspace)
-      ws = json_workspace(host.workspace());
+    if (local_ok && has_scopes(caller, Scope::WorkspaceRead) && host.workspace) {
+      ws = json_workspace(filter_workspace_for_caller(host.workspace(), caller));
+    }
     Json terms = Json::array();
-    if (has_scopes(caller, Scope::TermMeta) && host.list_terminals) {
-      for (const auto &ti : host.list_terminals())
+    if (local_ok && has_scopes(caller, Scope::TermMeta) && host.list_terminals) {
+      const WorkspaceState *cur_ws = host.workspace ? &host.workspace() : nullptr;
+      for (const auto &ti : host.list_terminals()) {
+        std::optional<uint64_t> owning_sp =
+            cur_ws ? find_session_space_id(*cur_ws, ti.summary.session_id)
+                   : std::nullopt;
+        if (!allows_session(caller, ti.summary.session_id.value, owning_sp))
+          continue;
         terms.push_back(json_terminal_info(ti));
+      }
     }
     Json hosts = Json::array();
     if (has_scopes(caller, Scope::FleetRead))
-      hosts = build_hosts_json();
+      hosts = build_hosts_json(caller);
 
     return {
         {"type", "welcome"},
         {"protocol", "side2.v2"},
-        {"peer_id", host.peer_id ? host.peer_id() : "local"},
+        {"peer_id", local_id},
         {"daemon_id", u64_str(host.daemon_id().value)},
         {"boot_id", host.boot_id ? host.boot_id() : ""},
         {"epoch", u64_str(host.epoch ? host.epoch() : 0)},
@@ -1063,6 +1414,7 @@ struct WsV2Server::Impl {
       send_http_error(c, 400, "Bad Request", "expected GET <path> HTTP/1.1");
       return;
     }
+    std::string_view req_target = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
 
     std::map<std::string, std::string> headers;
     size_t pos = first_crlf == hdr.npos ? hdr.size() : first_crlf + 2;
@@ -1091,6 +1443,43 @@ struct WsV2Server::Impl {
       auto it = headers.find(k);
       return it == headers.end() ? std::string_view{} : std::string_view(it->second);
     };
+
+    // Auth check FIRST on network TCP (mandatory) and on UDS when Authorization
+    // header is explicitly presented (fail-closed attenuation).
+    if (query_has_token_param(req_target)) {
+      audit(c.caller, local_host_id(), "ws_v2.auth", "auth",
+            c.is_network ? "tcp" : "uds", "deny", "query_token_forbidden");
+      send_http_error(c, 401, "Unauthorized",
+                      "query-string tokens are not permitted on side2.v2",
+                      "WWW-Authenticate: Bearer realm=\"side2\"\r\n");
+      return;
+    }
+
+    bool has_auth_hdr = headers.contains("authorization");
+    if (c.is_network || has_auth_hdr) {
+      std::string_view auth_val = get_hdr("authorization");
+      std::string bearer;
+      if (auth_val.size() > 7 &&
+          lower_ascii(std::string(auth_val.substr(0, 7))) == "bearer ") {
+        bearer = trim_sv(auth_val.substr(7));
+      }
+      std::optional<CallerContext> verified;
+      if (!bearer.empty() && host.auth_store) {
+        verified = host.auth_store->verify_token(bearer, get_wall_now_ms(),
+                                                 /*for_v2_or_mesh=*/true);
+      }
+      if (!verified || verified->v1_only) {
+        c.caller.scopes = Scope::None;
+        audit(c.caller, local_host_id(), "ws_v2.auth", "auth",
+              c.is_network ? "tcp" : "uds", "deny", "unauthorized");
+        send_http_error(c, 401, "Unauthorized",
+                        "missing, invalid, expired, or revoked bearer token",
+                        "WWW-Authenticate: Bearer realm=\"side2\"\r\n");
+        return;
+      }
+      c.caller = std::move(*verified);
+      c.caller.conn_generation = c.cookie;
+    }
 
     if (!header_has_token_ci(get_hdr("upgrade"), "websocket") ||
         !header_has_token_ci(get_hdr("connection"), "upgrade")) {
@@ -1169,6 +1558,13 @@ struct WsV2Server::Impl {
         continue;
       if (!has_scopes(c.caller, Scope::TermRead))
         continue;
+      if (!allows_host(c.caller, local_host_id()))
+        continue;
+      std::optional<uint64_t> owning_sp =
+          host.workspace ? find_session_space_id(host.workspace(), sid)
+                         : std::nullopt;
+      if (!allows_session(c.caller, sid.value, owning_sp))
+        continue;
       auto summary = host.terminal_summary ? host.terminal_summary(sid)
                                            : std::nullopt;
       if (!summary) {
@@ -1222,9 +1618,13 @@ struct WsV2Server::Impl {
     else if (req_id.is_string())
       call_ctx.op_id = req_id.get<std::string>();
 
+    std::string eff_host = remote_host ? target_host : local_host_id();
+    OpSpec op_spec{};
     try {
-      (void)authorize_ws_v2_method(call_ctx, method, remote_host);
+      op_spec = authorize_ws_v2_method(call_ctx, method, remote_host);
     } catch (const PermissionDenied &e) {
+      audit(call_ctx, eff_host, method, "scope", method, "deny",
+            "permission_denied");
       send_json(c, make_err_response(req_id, "permission_denied", e.what()));
       return;
     } catch (const Problem &e) {
@@ -1235,25 +1635,42 @@ struct WsV2Server::Impl {
 
     int cfd = c.sock.fd;
     uint64_t cookie = c.cookie;
+    std::string scope_text = format_scopes(op_spec.required_scopes);
+    bool should_audit =
+        (op_spec.kind != OpKind::Read) || is_sensitive_ws_read(method);
+    std::string audit_target = method;
 
     auto dispatch_msg = [&](Message msg,
                             std::function<Json(const Message &)> to_json,
                             std::function<void()> after_ok = {}) {
-      auto cb = [this, cfd, cookie, req_id, to_json = std::move(to_json),
+      auto cb = [this, cfd, cookie, req_id, call_ctx, eff_host, method,
+                 scope_text, should_audit, audit_target,
+                 to_json = std::move(to_json),
                  after_ok = std::move(after_ok)](Message reply) mutable {
         if (const auto *err = std::get_if<ErrorResponse>(&reply)) {
-          reply_by_cookie(
-              cfd, cookie,
-              make_err_response(req_id, map_error_code(err->code, err->message),
-                                err->message));
+          std::string ec = map_error_code(err->code, err->message);
+          if (ec == "permission_denied") {
+            audit(call_ctx, eff_host, method, scope_text, audit_target, "deny",
+                  "permission_denied");
+          } else if (should_audit) {
+            audit(call_ctx, eff_host, method, scope_text, audit_target, "allow",
+                  ec);
+          }
+          reply_by_cookie(cfd, cookie,
+                          make_err_response(req_id, ec, err->message));
           return;
         }
         try {
           Json payload = to_json(reply);
+          if (should_audit)
+            audit(call_ctx, eff_host, method, scope_text, audit_target, "allow",
+                  "ok");
           reply_by_cookie(cfd, cookie, make_ok_response(req_id, std::move(payload)));
           if (after_ok)
             after_ok();
         } catch (const PermissionDenied &e) {
+          audit(call_ctx, eff_host, method, scope_text, audit_target, "deny",
+                "permission_denied");
           reply_by_cookie(cfd, cookie,
                           make_err_response(req_id, "permission_denied", e.what()));
         } catch (const Problem &e) {
@@ -1273,6 +1690,54 @@ struct WsV2Server::Impl {
       } else {
         host.dispatch_local(call_ctx, std::move(msg), std::move(cb));
       }
+    };
+
+    auto check_session_access = [&](SessionId sid) {
+      std::optional<uint64_t> owning_sp =
+          (!remote_host && host.workspace)
+              ? find_session_space_id(host.workspace(), sid)
+              : std::nullopt;
+      enforce_resource(call_ctx, eff_host, owning_sp, sid.value);
+      audit_target = "session:" + u64_str(sid.value);
+    };
+
+    auto filter_event_for_caller = [&](const Message &ev,
+                                       EncodedEvent &tr) -> bool {
+      if (!allows_host(call_ctx, local_host_id()))
+        return false;
+      if (const auto *ws = std::get_if<WorkspaceStateUpdated>(&ev)) {
+        if (!call_ctx.allowed_space_ids.empty() ||
+            !call_ctx.allowed_session_ids.empty()) {
+          tr.payload =
+              json_workspace(filter_workspace_for_caller(ws->state, call_ctx));
+        }
+        return true;
+      }
+      if (const auto *lc = std::get_if<TerminalLifecycleEvent>(&ev)) {
+        std::optional<uint64_t> owning_sp =
+            host.workspace
+                ? find_session_space_id(host.workspace(), lc->session_id)
+                : std::nullopt;
+        return allows_session(call_ctx, lc->session_id.value, owning_sp);
+      }
+      if (const auto *st = std::get_if<TerminalStatusUpdate>(&ev)) {
+        std::optional<uint64_t> owning_sp =
+            host.workspace
+                ? find_session_space_id(host.workspace(), st->session_id)
+                : std::nullopt;
+        return allows_session(call_ctx, st->session_id.value, owning_sp);
+      }
+      if (const auto *po = std::get_if<PromptOpened>(&ev)) {
+        if (po->session_id.value) {
+          std::optional<uint64_t> owning_sp =
+              host.workspace
+                  ? find_session_space_id(host.workspace(), po->session_id)
+                  : std::nullopt;
+          return allows_session(call_ctx, po->session_id.value, owning_sp);
+        }
+        return true;
+      }
+      return true;
     };
 
     try {
@@ -1296,13 +1761,15 @@ struct WsV2Server::Impl {
         uint64_t req_cursor = req_u64(req, "cursor");
         auto res = host.resume_ring(req_epoch, req_cursor);
         Json events = Json::array();
-        std::string local_host = host.peer_id ? host.peer_id() : "local";
+        std::string local_host = local_host_id();
         if (!res.resync_required) {
           for (const auto &[seq, ev] : res.events) {
             auto translated = translate_message_to_event(ev);
             if (!translated)
               continue;
             if (!has_scopes(call_ctx, translated->required_scope))
+              continue;
+            if (!filter_event_for_caller(ev, *translated))
               continue;
             events.push_back(make_event_envelope(translated->name, seq,
                                                  local_host,
@@ -1318,20 +1785,27 @@ struct WsV2Server::Impl {
       }
 
       if (method == "workspace.get") {
-        dispatch_msg(WorkspaceGet{}, [](const Message &reply) -> Json {
+        enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
+        dispatch_msg(WorkspaceGet{}, [call_ctx](const Message &reply) -> Json {
           if (const auto *ws = std::get_if<WorkspaceState>(&reply))
-            return json_workspace(*ws);
+            return json_workspace(filter_workspace_for_caller(*ws, call_ctx));
           throw Problem(ErrorCode::Io, "unexpected reply for workspace.get");
         });
         return;
       }
 
       if (method == "space.create") {
+        enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
+        if (!call_ctx.allowed_space_ids.empty()) {
+          throw PermissionDenied(
+              "permission_denied: space-constrained token cannot create spaces");
+        }
         SpaceCreate sc;
         sc.name = req_str(req, "name");
         sc.cwd = req_str(req, "cwd", "");
         sc.labels = parse_labels(req);
         sc.meta_json = req_str(req, "meta_json", "");
+        audit_target = "space:new";
         dispatch_msg(std::move(sc), [](const Message &reply) -> Json {
           if (const auto *s = std::get_if<SpaceState>(&reply))
             return json_space(*s);
@@ -1342,6 +1816,8 @@ struct WsV2Server::Impl {
 
       if (method == "space.rename") {
         SpaceId spid{req_u64(req, "space_id")};
+        enforce_resource(call_ctx, eff_host, spid.value, std::nullopt);
+        audit_target = "space:" + u64_str(spid.value);
         std::string name = req_str(req, "name");
         if (remote_host) {
           send_json(c, make_err_response(
@@ -1371,6 +1847,8 @@ struct WsV2Server::Impl {
 
       if (method == "space.delete") {
         SpaceId spid{req_u64(req, "space_id")};
+        enforce_resource(call_ctx, eff_host, spid.value, std::nullopt);
+        audit_target = "space:" + u64_str(spid.value);
         dispatch_msg(SpaceDelete{spid}, [spid](const Message &) -> Json {
           return {{"deleted", true}, {"space_id", u64_str(spid.value)}};
         });
@@ -1380,6 +1858,8 @@ struct WsV2Server::Impl {
       if (method == "tab.create") {
         TabCreate tc;
         tc.space_id = SpaceId{req_u64(req, "space_id")};
+        enforce_resource(call_ctx, eff_host, tc.space_id.value, std::nullopt);
+        audit_target = "space:" + u64_str(tc.space_id.value);
         tc.title = req_str(req, "title");
         tc.pinned = req_bool(req, "pinned", false);
         tc.labels = parse_labels(req);
@@ -1412,6 +1892,9 @@ struct WsV2Server::Impl {
             }
             if (el.contains("pane_name") && el["pane_name"].is_string())
               n.pane_name = el["pane_name"].get<std::string>();
+            if (!n.is_split && n.kind == PaneKind::Terminal && n.session_id.value)
+              enforce_resource(call_ctx, eff_host, tc.space_id.value,
+                               n.session_id.value);
             tc.nodes.push_back(std::move(n));
           }
         }
@@ -1423,6 +1906,9 @@ struct WsV2Server::Impl {
             if (auto v = parse_u64_val(*sid_v))
               leaf.session_id = SessionId{*v};
           }
+          if (leaf.session_id.value)
+            enforce_resource(call_ctx, eff_host, tc.space_id.value,
+                             leaf.session_id.value);
           leaf.pane_name = req_str(req, "pane_name", "");
           tc.nodes.push_back(std::move(leaf));
         }
@@ -1451,8 +1937,14 @@ struct WsV2Server::Impl {
             break;
           }
         }
-        if (!existing)
+        if (!existing) {
+          if (!call_ctx.allowed_space_ids.empty())
+            throw PermissionDenied("permission_denied: tab not permitted");
           throw Problem(ErrorCode::Missing, "unknown tab");
+        }
+        enforce_resource(call_ctx, eff_host, existing->space_id.value,
+                         std::nullopt);
+        audit_target = "tab:" + u64_str(tid.value);
         TabUpdate tu{tid, title, existing->pinned, existing->active_leaf,
                      existing->nodes, existing->labels, existing->meta_json};
         dispatch_msg(std::move(tu), [](const Message &reply) -> Json {
@@ -1465,6 +1957,14 @@ struct WsV2Server::Impl {
 
       if (method == "tab.close") {
         TabId tid{req_u64(req, "tab_id")};
+        std::optional<uint64_t> tab_sp =
+            (!remote_host && host.workspace)
+                ? find_tab_space_id(host.workspace(), tid)
+                : std::nullopt;
+        if (!tab_sp && !call_ctx.allowed_space_ids.empty())
+          throw PermissionDenied("permission_denied: tab not permitted");
+        enforce_resource(call_ctx, eff_host, tab_sp, std::nullopt);
+        audit_target = "tab:" + u64_str(tid.value);
         dispatch_msg(TabClose{tid}, [tid](const Message &) -> Json {
           return {{"closed", true}, {"tab_id", u64_str(tid.value)}};
         });
@@ -1472,18 +1972,31 @@ struct WsV2Server::Impl {
       }
 
       if (method == "terminal.list") {
+        enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
         if (!remote_host && host.list_terminals) {
+          const WorkspaceState *cur_ws =
+              host.workspace ? &host.workspace() : nullptr;
           Json arr = Json::array();
-          for (const auto &ti : host.list_terminals())
+          for (const auto &ti : host.list_terminals()) {
+            std::optional<uint64_t> owning_sp =
+                cur_ws ? find_session_space_id(*cur_ws, ti.summary.session_id)
+                       : std::nullopt;
+            if (!allows_session(call_ctx, ti.summary.session_id.value,
+                                owning_sp))
+              continue;
             arr.push_back(json_terminal_info(ti));
+          }
           send_json(c, make_ok_response(req_id, {{"terminals", std::move(arr)}}));
           return;
         }
-        dispatch_msg(TerminalList{}, [](const Message &reply) -> Json {
+        dispatch_msg(TerminalList{}, [call_ctx](const Message &reply) -> Json {
           if (const auto *tl = std::get_if<TerminalListing>(&reply)) {
             Json arr = Json::array();
-            for (const auto &s : tl->terminals)
+            for (const auto &s : tl->terminals) {
+              if (!allows_session(call_ctx, s.session_id.value, std::nullopt))
+                continue;
               arr.push_back(json_terminal_summary(s));
+            }
             return {{"terminals", std::move(arr)}};
           }
           throw Problem(ErrorCode::Io, "unexpected reply for terminal.list");
@@ -1492,6 +2005,11 @@ struct WsV2Server::Impl {
       }
 
       if (method == "terminal.create") {
+        enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
+        if (!call_ctx.allowed_session_ids.empty()) {
+          throw PermissionDenied(
+              "permission_denied: session-constrained token cannot create terminals");
+        }
         TerminalCreate tc;
         tc.cols = uint16_t(std::clamp<uint64_t>(req_u64(req, "cols", 80), 1, 1000));
         tc.rows = uint16_t(std::clamp<uint64_t>(req_u64(req, "rows", 24), 1, 500));
@@ -1503,6 +2021,7 @@ struct WsV2Server::Impl {
             tc.argv.push_back(el.get<std::string>());
           }
         }
+        audit_target = "terminal:new";
         dispatch_msg(std::move(tc), [](const Message &reply) -> Json {
           if (const auto *cr = std::get_if<TerminalCreated>(&reply)) {
             return {
@@ -1521,6 +2040,7 @@ struct WsV2Server::Impl {
 
       if (method == "terminal.attach") {
         SessionId sid{req_u64(req, "session_id")};
+        check_session_access(sid);
         bool binary_frames = req_bool(req, "binary_frames", false);
         bool has_cols = lookup_param(req, "cols") != nullptr &&
                         !lookup_param(req, "cols")->is_null();
@@ -1548,6 +2068,8 @@ struct WsV2Server::Impl {
         TerminalFrame frame = host.snapshot_terminal(sid, Generation{0});
         c.attached[sid] = AttachedTerm{binary_frames, frame.generation};
         c.pending_frames.erase(sid);
+        audit(call_ctx, eff_host, method, scope_text, audit_target, "allow",
+              "ok");
         send_json(c, make_ok_response(
                          req_id,
                          {{"session_id", u64_str(sid.value)},
@@ -1573,6 +2095,7 @@ struct WsV2Server::Impl {
 
       if (method == "terminal.input") {
         SessionId sid{req_u64(req, "session_id")};
+        check_session_access(sid);
         std::string data;
         if (lookup_param(req, "data"))
           data = req_str(req, "data");
@@ -1590,6 +2113,7 @@ struct WsV2Server::Impl {
       if (method == "terminal.key") {
         TerminalKeyEvent ke;
         ke.session_id = SessionId{req_u64(req, "session_id")};
+        check_session_access(ke.session_id);
         ke.key = uint32_t(req_u64(req, "key", 0));
         ke.action = uint8_t(req_u64(req, "action", 1));
         ke.mods = uint16_t(req_u64(req, "mods", 0));
@@ -1603,6 +2127,7 @@ struct WsV2Server::Impl {
 
       if (method == "terminal.paste") {
         SessionId sid{req_u64(req, "session_id")};
+        check_session_access(sid);
         std::string utf8 = lookup_param(req, "text") ? req_str(req, "text")
                                                      : req_str(req, "utf8");
         dispatch_msg(TerminalPaste{sid, std::move(utf8)},
@@ -1615,6 +2140,7 @@ struct WsV2Server::Impl {
       if (method == "terminal.resize") {
         TerminalResize tr;
         tr.session_id = SessionId{req_u64(req, "session_id")};
+        check_session_access(tr.session_id);
         tr.cols = uint16_t(std::clamp<uint64_t>(req_u64(req, "cols"), 1, 1000));
         tr.rows = uint16_t(std::clamp<uint64_t>(req_u64(req, "rows"), 1, 500));
         tr.cell_w_px = uint16_t(req_u64(req, "cell_w_px", 0));
@@ -1628,6 +2154,7 @@ struct WsV2Server::Impl {
 
       if (method == "terminal.signal") {
         SessionId sid{req_u64(req, "session_id")};
+        check_session_access(sid);
         int sig = parse_signal_value(req, "signal");
         if (remote_host) {
           dispatch_msg(TerminalClose{sid, sig},
@@ -1638,6 +2165,8 @@ struct WsV2Server::Impl {
           return;
         }
         host.signal_terminal(sid, sig);
+        audit(call_ctx, eff_host, method, scope_text, audit_target, "allow",
+              "ok");
         send_json(c, make_ok_response(req_id,
                                       {{"session_id", u64_str(sid.value)},
                                        {"signal", sig}}));
@@ -1646,6 +2175,7 @@ struct WsV2Server::Impl {
 
       if (method == "terminal.rename") {
         SessionId sid{req_u64(req, "session_id")};
+        check_session_access(sid);
         std::string name = req_str(req, "name");
         dispatch_msg(TerminalRename{sid, name},
                      [sid, name](const Message &) -> Json {
@@ -1657,6 +2187,7 @@ struct WsV2Server::Impl {
 
       if (method == "terminal.close") {
         SessionId sid{req_u64(req, "session_id")};
+        check_session_access(sid);
         int sig = parse_signal_value(req, "signal", 0);
         dispatch_msg(TerminalClose{sid, sig}, [sid](const Message &) -> Json {
           return {{"session_id", u64_str(sid.value)}, {"closed", true}};
@@ -1666,6 +2197,7 @@ struct WsV2Server::Impl {
 
       if (method == "terminal.clear_flags") {
         SessionId sid{req_u64(req, "session_id")};
+        check_session_access(sid);
         dispatch_msg(TerminalClearFlags{sid}, [sid](const Message &) -> Json {
           return {{"session_id", u64_str(sid.value)}};
         });
@@ -1675,6 +2207,7 @@ struct WsV2Server::Impl {
       if (method == "terminal.scrollback") {
         TerminalScrollbackRead sr;
         sr.session_id = SessionId{req_u64(req, "session_id")};
+        check_session_access(sr.session_id);
         sr.start_row = uint32_t(req_u64(req, "start_row", 0));
         sr.max_rows = uint32_t(std::clamp<uint64_t>(
             req_u64(req, "max_rows", 200), 1, 10000));
@@ -1696,11 +2229,22 @@ struct WsV2Server::Impl {
       }
 
       if (method == "prompt.list") {
-        dispatch_msg(PromptsRead{}, [](const Message &reply) -> Json {
+        enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
+        dispatch_msg(PromptsRead{}, [this, call_ctx, remote_host](const Message &reply) -> Json {
           if (const auto *pl = std::get_if<PromptListing>(&reply)) {
+            const WorkspaceState *cur_ws =
+                (!remote_host && host.workspace) ? &host.workspace() : nullptr;
             Json arr = Json::array();
-            for (const auto &p : pl->prompts)
+            for (const auto &p : pl->prompts) {
+              if (p.session_id.value) {
+                std::optional<uint64_t> owning_sp =
+                    cur_ws ? find_session_space_id(*cur_ws, p.session_id)
+                           : std::nullopt;
+                if (!allows_session(call_ctx, p.session_id.value, owning_sp))
+                  continue;
+              }
               arr.push_back(json_prompt(p));
+            }
             return {{"prompts", std::move(arr)}};
           }
           throw Problem(ErrorCode::Io, "unexpected reply for prompt.list");
@@ -1709,11 +2253,13 @@ struct WsV2Server::Impl {
       }
 
       if (method == "prompt.answer") {
+        enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
         PromptAnswer pa;
         pa.prompt_id = req_u64(req, "prompt_id");
         pa.prompt_epoch = req_u64(req, "prompt_epoch", 0);
         pa.request_id = req_str(req, "request_id", "");
         pa.option_index = int32_t(req_i64(req, "option_index"));
+        audit_target = "prompt:" + u64_str(pa.prompt_id);
         dispatch_msg(std::move(pa), [](const Message &reply) -> Json {
           if (const auto *pr = std::get_if<PromptResult>(&reply))
             return json_prompt_result(*pr);
@@ -1723,11 +2269,13 @@ struct WsV2Server::Impl {
       }
 
       if (method == "image.fetch") {
+        enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
         ImageFetch im;
         im.path = req_str(req, "path");
         im.cwd = req_str(req, "cwd", "");
         im.max_bytes = uint32_t(
             req_u64(req, "max_bytes", 2 * 1024 * 1024));
+        audit_target = "image:fetch";
         dispatch_msg(std::move(im), [](const Message &reply) -> Json {
           if (const auto *id = std::get_if<ImageData>(&reply)) {
             return {
@@ -1745,8 +2293,8 @@ struct WsV2Server::Impl {
       if (method == "fleet.status") {
         send_json(c, make_ok_response(
                          req_id,
-                         {{"local", host.peer_id ? host.peer_id() : "local"},
-                          {"hosts", build_hosts_json()}}));
+                         {{"local", local_host_id()},
+                          {"hosts", build_hosts_json(call_ctx)}}));
         return;
       }
 
@@ -1757,6 +2305,17 @@ struct WsV2Server::Impl {
         uint64_t from_epoch = req_u64(req, "epoch", 0);
         uint64_t from_cursor = req_u64(req, "cursor", 0);
         size_t limit = size_t(req_u64(req, "limit", 0));
+
+        if (sid != 0) {
+          check_session_access(SessionId{sid});
+        } else {
+          enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
+          if (!call_ctx.allowed_space_ids.empty() ||
+              !call_ctx.allowed_session_ids.empty()) {
+            throw PermissionDenied(
+                "permission_denied: constrained token requires session_id for transcript.subscribe");
+          }
+        }
 
         if (req_path.empty()) {
           if (!sid || !host.find_transcript) {
@@ -1795,8 +2354,6 @@ struct WsV2Server::Impl {
           auto initial = host.watch_transcript(
               kWsV2TranscriptCookie, req_path, 0,
               TranscriptWatcher::max_chunk_bytes);
-          // Register subscription first so stream exists with the right harness,
-          // then ingest initial snapshot bytes into the stream!
           (void)transcript_mgr.subscribe(sub_id, harness, canon, 0, 0, 0,
                                          c.cookie);
           if (!initial.data.empty() || initial.truncated) {
@@ -1808,6 +2365,9 @@ struct WsV2Server::Impl {
                                             limit);
           transcript_subs[sub_id] =
               TranscriptSubInfo{sub_id, c.cookie, sid, harness, canon};
+          audit(call_ctx, eff_host, method, scope_text,
+                sid ? ("session:" + u64_str(sid)) : "transcript:path", "allow",
+                "ok");
           Json sj = to_json(snap);
           send_json(c, make_ok_response(
                            req_id,
@@ -1829,6 +2389,9 @@ struct WsV2Server::Impl {
           transcript_path_refs[canon]++;
           transcript_subs[sub_id] =
               TranscriptSubInfo{sub_id, c.cookie, sid, harness, canon};
+          audit(call_ctx, eff_host, method, scope_text,
+                sid ? ("session:" + u64_str(sid)) : "transcript:path", "allow",
+                "ok");
           Json sj = to_json(snap);
           send_json(c, make_ok_response(
                            req_id,
@@ -1869,9 +2432,293 @@ struct WsV2Server::Impl {
         return;
       }
 
+      if (method == "token.issue") {
+        if (!host.auth_store)
+          throw Problem(ErrorCode::Io, "auth store unavailable");
+        TokenIssueRequest treq;
+        treq.label = req_str(req, "label");
+        treq.scopes = parse_scopes_param(req, "scopes");
+        treq.v1_only = req_bool(req, "v1_only", false);
+        treq.ttl_ms = req_u64(req, "ttl_ms", 0);
+
+        std::set<uint64_t> space_id_set;
+        if (const Json *sp_names = lookup_param(req, "spaces");
+            sp_names && !sp_names->is_null()) {
+          if (!sp_names->is_array())
+            throw Problem(ErrorCode::Invalid, "spaces must be an array");
+          const WorkspaceState *ws =
+              host.workspace ? &host.workspace() : nullptr;
+          for (const auto &el : *sp_names) {
+            if (!el.is_string())
+              throw Problem(ErrorCode::Invalid,
+                            "spaces entries must be strings");
+            std::string name_or_id = el.get<std::string>();
+            std::optional<uint64_t> resolved;
+            if (ws) {
+              for (const auto &sp : ws->spaces) {
+                if (sp.name == name_or_id) {
+                  resolved = sp.space_id.value;
+                  break;
+                }
+              }
+              if (!resolved) {
+                if (auto parsed = parse_u64_val(el)) {
+                  for (const auto &sp : ws->spaces) {
+                    if (sp.space_id.value == *parsed) {
+                      resolved = *parsed;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+            if (!resolved)
+              throw Problem(ErrorCode::Missing,
+                            "unknown space: " + name_or_id);
+            space_id_set.insert(*resolved);
+          }
+        }
+        if (const Json *sp_ids = lookup_param(req, "space_ids");
+            sp_ids && !sp_ids->is_null()) {
+          if (!sp_ids->is_array())
+            throw Problem(ErrorCode::Invalid, "space_ids must be an array");
+          for (const auto &el : *sp_ids) {
+            auto v = parse_u64_val(el);
+            if (!v || *v == 0)
+              throw Problem(ErrorCode::Invalid, "invalid space_id");
+            space_id_set.insert(*v);
+          }
+        }
+        treq.allowed_space_ids.assign(space_id_set.begin(), space_id_set.end());
+
+        std::set<uint64_t> session_id_set;
+        if (const Json *sess_ids = lookup_param(req, "session_ids");
+            sess_ids && !sess_ids->is_null()) {
+          if (!sess_ids->is_array())
+            throw Problem(ErrorCode::Invalid, "session_ids must be an array");
+          for (const auto &el : *sess_ids) {
+            auto v = parse_u64_val(el);
+            if (!v || *v == 0)
+              throw Problem(ErrorCode::Invalid, "invalid session_id");
+            session_id_set.insert(*v);
+          }
+        }
+        treq.allowed_session_ids.assign(session_id_set.begin(),
+                                        session_id_set.end());
+
+        if (const Json *hosts_v = lookup_param(req, "hosts");
+            hosts_v && !hosts_v->is_null()) {
+          if (!hosts_v->is_array())
+            throw Problem(ErrorCode::Invalid, "hosts must be an array");
+          std::set<std::string> hset;
+          for (const auto &el : *hosts_v) {
+            if (!el.is_string())
+              throw Problem(ErrorCode::Invalid, "hosts entries must be strings");
+            std::string h = trim_sv(el.get<std::string>());
+            if (!h.empty())
+              hset.insert(std::move(h));
+          }
+          treq.allowed_hosts.assign(hset.begin(), hset.end());
+        }
+
+        uint64_t wall = get_wall_now_ms();
+        auto issued = host.auth_store->issue_token(treq, wall);
+        audit(call_ctx, eff_host, "token.issue", scope_text,
+              "token:" + issued.record.token_id, "allow", "ok");
+        Json payload = json_token_record(issued.record, wall);
+        payload["token"] = issued.secret;
+        send_json(c, make_ok_response(req_id, std::move(payload)));
+        return;
+      }
+
+      if (method == "token.list") {
+        if (!host.auth_store)
+          throw Problem(ErrorCode::Io, "auth store unavailable");
+        uint64_t wall = get_wall_now_ms();
+        Json arr = Json::array();
+        for (const auto &rec : host.auth_store->list_tokens())
+          arr.push_back(json_token_record(rec, wall));
+        audit(call_ctx, eff_host, "token.list", scope_text, "tokens", "allow",
+              "ok");
+        send_json(c, make_ok_response(req_id, {{"tokens", std::move(arr)}}));
+        return;
+      }
+
+      if (method == "token.revoke") {
+        if (!host.auth_store)
+          throw Problem(ErrorCode::Io, "auth store unavailable");
+        std::string token_id = req_str(req, "token_id");
+        uint64_t wall = get_wall_now_ms();
+        bool revoked = host.auth_store->revoke_token(token_id, wall);
+        audit(call_ctx, eff_host, "token.revoke", scope_text,
+              "token:" + token_id, "allow", revoked ? "ok" : "not_found_or_already_revoked");
+        send_json(c, make_ok_response(
+                         req_id,
+                         {{"token_id", token_id}, {"revoked", revoked}}));
+        // Drop live WS & IPC clients authenticated with this token_id!
+        revoke_token(token_id);
+        if (host.on_token_revoked)
+          host.on_token_revoked(token_id);
+        return;
+      }
+
+      if (method == "mesh.identity") {
+        if (!host.host_identity)
+          throw Problem(ErrorCode::Io, "host identity unavailable");
+        const auto &hi = *host.host_identity;
+        audit(call_ctx, eff_host, "mesh.identity", scope_text,
+              "peer:" + hi.short_id(), "allow", "ok");
+        send_json(c, make_ok_response(
+                         req_id,
+                         {{"peer_id", "peer-" + hi.short_id()},
+                          {"label", local_host_id()},
+                          {"fingerprint", hi.fingerprint_hex},
+                          {"short_id", hi.short_id()},
+                          {"pubkey_pem", hi.public_key_pem},
+                          {"mesh_listen",
+                           host.mesh_listen_addr ? host.mesh_listen_addr()
+                                                 : std::string{}}}));
+        return;
+      }
+
+      if (method == "mesh.invite") {
+        if (!host.known_peers || !host.host_identity)
+          throw Problem(ErrorCode::Io, "mesh store unavailable");
+        std::string label = req_str(req, "label");
+        uint64_t scopes = parse_scopes_param(
+            req, "scopes",
+            Scope::FleetRead | Scope::WorkspaceRead | Scope::TermMeta);
+        uint64_t ttl_ms = req_u64(req, "ttl_ms", 15ULL * 60ULL * 1000ULL);
+        std::string addr = req_str(
+            req, "addr",
+            host.mesh_listen_addr ? host.mesh_listen_addr() : std::string{});
+        uint64_t wall = get_wall_now_ms();
+        auto inv = host.known_peers->create_invite(label, scopes, ttl_ms, wall);
+        std::string uri = "side2://mesh-join?addr=" + url_encode(addr) +
+                          "&fp=" + inv.inviter_fingerprint +
+                          "&invite=" + inv.invite_id +
+                          "&token=" + inv.one_time_secret_hex;
+        audit(call_ctx, eff_host, "mesh.invite", scope_text,
+              "invite:" + inv.invite_id, "allow", "ok");
+        send_json(c, make_ok_response(
+                         req_id,
+                         {{"invite_id", inv.invite_id},
+                          {"label", label},
+                          {"short_code", inv.short_code},
+                          {"fingerprint", inv.inviter_fingerprint},
+                          {"secret", inv.one_time_secret_hex},
+                          {"addr", addr},
+                          {"scopes", format_scopes(scopes)},
+                          {"expires_at_ms", inv.expires_at_ms},
+                          {"uri", std::move(uri)}}));
+        return;
+      }
+
+      if (method == "mesh.join") {
+        if (!host.known_peers || !host.host_identity)
+          throw Problem(ErrorCode::Io, "mesh store unavailable");
+        std::string addr = req_str(req, "addr");
+        std::string fp = lower_ascii(trim_sv(req_str(req, "fingerprint")));
+        std::string invite_id = req_str(req, "invite_id");
+        std::string secret = req_str(req, "secret");
+        std::string joiner_label = req_str(req, "label", local_host_id());
+        uint64_t scopes = parse_scopes_param(
+            req, "scopes",
+            Scope::FleetRead | Scope::WorkspaceRead | Scope::TermMeta);
+        if (fp == host.host_identity->fingerprint_hex)
+          throw Problem(ErrorCode::Invalid, "cannot mesh join self");
+
+        std::vector<std::string> endpoints;
+        if (const Json *eps = lookup_param(req, "endpoints");
+            eps && eps->is_array()) {
+          for (const auto &el : *eps) {
+            if (el.is_string() && !el.get<std::string>().empty())
+              endpoints.push_back(el.get<std::string>());
+          }
+        }
+        if (endpoints.empty() && host.mesh_listen_addr) {
+          std::string my_listen = host.mesh_listen_addr();
+          if (!my_listen.empty())
+            endpoints.push_back(std::move(my_listen));
+        }
+
+        auto reply = mesh_client_join(*host.host_identity, addr, fp, invite_id,
+                                      secret, joiner_label, endpoints);
+        uint64_t wall = get_wall_now_ms();
+        auto pinned = host.known_peers->pin_peer(
+            reply.label, reply.pubkey_pem, {addr}, scopes, wall, reply.peer_id);
+        audit(call_ctx, eff_host, "mesh.join", scope_text,
+              "peer:" + pinned.peer_id, "allow", "ok");
+        send_json(c, make_ok_response(req_id, json_peer_pin(pinned)));
+        return;
+      }
+
+      if (method == "mesh.list") {
+        if (!host.known_peers)
+          throw Problem(ErrorCode::Io, "mesh store unavailable");
+        uint64_t wall = get_wall_now_ms();
+        Json peers = Json::array();
+        for (const auto &p : host.known_peers->list_peers(true))
+          peers.push_back(json_peer_pin(p));
+        Json invites = Json::array();
+        for (const auto &inv : host.known_peers->list_invites(true))
+          invites.push_back(json_mesh_invite(inv, wall));
+        audit(call_ctx, eff_host, "mesh.list", scope_text, "mesh", "allow",
+              "ok");
+        send_json(c, make_ok_response(
+                         req_id,
+                         {{"peers", std::move(peers)},
+                          {"invites", std::move(invites)}}));
+        return;
+      }
+
+      if (method == "mesh.revoke") {
+        if (!host.known_peers)
+          throw Problem(ErrorCode::Io, "mesh store unavailable");
+        std::string target = req_str(req, "peer_id");
+        uint64_t wall = get_wall_now_ms();
+        bool revoked = host.known_peers->revoke_peer(target, wall);
+        audit(call_ctx, eff_host, "mesh.revoke", scope_text,
+              "peer:" + target, "allow", revoked ? "ok" : "not_found");
+        send_json(c, make_ok_response(
+                         req_id,
+                         {{"peer_id", target}, {"revoked", revoked}}));
+        return;
+      }
+
+      if (method == "mesh.ping") {
+        if (!host.known_peers || !host.host_identity)
+          throw Problem(ErrorCode::Io, "mesh store unavailable");
+        std::string addr = req_str(req, "addr", "");
+        std::string fp = lower_ascii(trim_sv(req_str(req, "fingerprint", "")));
+        std::string peer_id = req_str(req, "peer_id", "");
+        if (!peer_id.empty() && (addr.empty() || fp.empty())) {
+          auto peer = host.known_peers->find_peer(peer_id);
+          if (!peer)
+            throw Problem(ErrorCode::Missing, "unknown mesh peer: " + peer_id);
+          if (fp.empty())
+            fp = peer->fingerprint;
+          if (addr.empty() && !peer->endpoints.empty())
+            addr = peer->endpoints.front();
+        }
+        if (addr.empty() || fp.empty())
+          throw Problem(ErrorCode::Invalid,
+                        "mesh.ping requires peer_id or (addr, fingerprint)");
+        auto reply = mesh_client_ping(*host.host_identity, addr, fp);
+        send_json(c, make_ok_response(
+                         req_id,
+                         {{"ok", true},
+                          {"peer_id", reply.peer_id},
+                          {"label", reply.label},
+                          {"fingerprint", reply.fingerprint}}));
+        return;
+      }
+
       send_json(c, make_err_response(req_id, "unsupported",
                                      "unknown method: " + method));
     } catch (const PermissionDenied &e) {
+      audit(call_ctx, eff_host, method, scope_text, audit_target, "deny",
+            "permission_denied");
       send_json(c, make_err_response(req_id, "permission_denied", e.what()));
     } catch (const Problem &e) {
       send_json(c, make_err_response(req_id, map_error_code(e.code, e.what()),
@@ -2061,17 +2908,92 @@ struct WsV2Server::Impl {
     }
   }
 
-  void read_client(Client &c) {
-    uint8_t buf[32768];
+  void accept_tcp_client() {
     for (;;) {
-      auto n = recv(c.sock.fd, buf, sizeof(buf), 0);
-      if (n < 0) {
+      Fd s(accept4(tcp_listener.fd, nullptr, nullptr,
+                   SOCK_NONBLOCK | SOCK_CLOEXEC));
+      if (s.fd < 0) {
         if (errno == EINTR)
           continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
-          break;
-        c.drop = true;
         return;
+      }
+      if (clients.size() >= kMaxWsClients) {
+        SIDE2_LOG_WARN("ws_v2", "rejected TCP connection (client limit)");
+        continue;
+      }
+      int one = 1;
+      setsockopt(s.fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+      int fd = s.fd;
+      Client cl;
+      cl.sock = std::move(s);
+      cl.cookie = next_cookie++;
+      cl.is_network = true;
+      cl.caller.principal = "network:unauthenticated";
+      cl.caller.auth_kind = "network_pending";
+      cl.caller.scopes = Scope::None;
+      cl.caller.conn_generation = cl.cookie;
+      if (host.tcp_tls && tls_ctx.valid()) {
+        cl.use_tls = true;
+        cl.tls = tls_ctx.accept(fd);
+      }
+      epoll_ctl_fd(fd, EPOLLIN | EPOLLRDHUP, EPOLL_CTL_ADD);
+      auto [it, _] = clients.emplace(fd, std::move(cl));
+      if (it->second.use_tls) {
+        drive_tls_handshake(it->second);
+      }
+    }
+  }
+
+  void drive_tls_handshake(Client &c) {
+    if (!c.use_tls || c.tls_ready || c.drop)
+      return;
+    auto st = c.tls.handshake_step();
+    if (st == TlsStepResult::Ok) {
+      c.tls_ready = true;
+      arm(c);
+      return;
+    }
+    if (st == TlsStepResult::WantRead || st == TlsStepResult::WantWrite) {
+      arm(c);
+      return;
+    }
+    SIDE2_LOG_WARN("ws_v2", "TLS handshake failed: " << c.tls.last_error());
+    c.drop = true;
+  }
+
+  void read_client(Client &c) {
+    if (c.use_tls && !c.tls_ready) {
+      drive_tls_handshake(c);
+      if (!c.tls_ready || c.drop)
+        return;
+    }
+    uint8_t buf[32768];
+    for (;;) {
+      ssize_t n = 0;
+      if (c.use_tls) {
+        auto rd = c.tls.read(buf);
+        if (rd.status == TlsStepResult::Ok) {
+          n = ssize_t(rd.bytes);
+        } else if (rd.status == TlsStepResult::WantRead ||
+                   rd.status == TlsStepResult::WantWrite) {
+          arm(c);
+          break;
+        } else if (rd.status == TlsStepResult::Closed) {
+          n = 0;
+        } else {
+          c.drop = true;
+          return;
+        }
+      } else {
+        n = recv(c.sock.fd, buf, sizeof(buf), 0);
+        if (n < 0) {
+          if (errno == EINTR)
+            continue;
+          if (errno == EAGAIN || errno == EWOULDBLOCK)
+            break;
+          c.drop = true;
+          return;
+        }
       }
       if (n == 0) {
         c.closing = true;
@@ -2092,20 +3014,43 @@ struct WsV2Server::Impl {
         if (c.drop || c.closing)
           return;
       }
+      if (c.use_tls && !c.tls.has_pending_read())
+        break;
     }
   }
 
   void write_client(Client &c) {
+    if (c.use_tls && !c.tls_ready) {
+      drive_tls_handshake(c);
+      if (!c.tls_ready || c.drop)
+        return;
+    }
     size_t budget = 256 * 1024;
     while (budget > 0 && !c.tx.empty()) {
       const auto &blob = *c.tx.front();
-      auto n = send(c.sock.fd, blob.data() + c.tx_offset,
-                    std::min(budget, blob.size() - c.tx_offset), MSG_NOSIGNAL);
-      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
-        break;
-      if (n <= 0) {
-        c.drop = true;
-        return;
+      size_t to_send = std::min(budget, blob.size() - c.tx_offset);
+      ssize_t n = 0;
+      if (c.use_tls) {
+        auto wr = c.tls.write(
+            std::span<const uint8_t>(blob.data() + c.tx_offset, to_send));
+        if (wr.status == TlsStepResult::Ok) {
+          n = ssize_t(wr.bytes);
+        } else if (wr.status == TlsStepResult::WantRead ||
+                   wr.status == TlsStepResult::WantWrite) {
+          break;
+        } else {
+          c.drop = true;
+          return;
+        }
+      } else {
+        n = send(c.sock.fd, blob.data() + c.tx_offset, to_send, MSG_NOSIGNAL);
+        if (n < 0 &&
+            (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+          break;
+        if (n <= 0) {
+          c.drop = true;
+          return;
+        }
       }
       budget -= size_t(n);
       c.tx_offset += size_t(n);
@@ -2116,12 +3061,27 @@ struct WsV2Server::Impl {
       }
     }
     if (c.closing && c.tx.empty()) {
+      if (c.use_tls)
+        (void)c.tls.shutdown();
       c.drop = true;
       return;
     }
     if (!c.pending_frames.empty() && c.tx_queued < kMaxClientSendQueue / 4)
       flush_client_frames(c);
     arm(c);
+  }
+
+  void revoke_token(std::string_view token_id) {
+    if (token_id.empty())
+      return;
+    for (auto &[fd, c] : clients) {
+      if (!c.caller.token_id.empty() && c.caller.token_id == token_id) {
+        send_close_and_drop(c, 1008, "token revoked");
+        if (!c.use_tls || c.tls_ready)
+          write_client(c);
+      }
+    }
+    cleanup_dropped();
   }
 
   void remove_transcript_sub(uint64_t sub_id) {
@@ -2178,6 +3138,17 @@ struct WsV2Server::Impl {
           break;
         if (!has_scopes(c.caller, Scope::TranscriptRead))
           break;
+        if (!allows_host(c.caller, local_host))
+          break;
+        if (info.session_id != 0) {
+          std::optional<uint64_t> owning_sp =
+              host.workspace
+                  ? find_session_space_id(host.workspace(),
+                                          SessionId{info.session_id})
+                  : std::nullopt;
+          if (!allows_session(c.caller, info.session_id, owning_sp))
+            break;
+        }
         Json dj = to_json(sd.delta);
         Json payload{
             {"subscription_id", u64_str(info.sub_id)},
@@ -2199,6 +3170,8 @@ struct WsV2Server::Impl {
   }
 
   void cleanup_dropped() {
+    if (in_client_dispatch)
+      return;
     for (auto it = clients.begin(); it != clients.end();) {
       if (it->second.drop) {
         cleanup_client_transcripts(it->second.cookie);
@@ -2216,16 +3189,30 @@ struct WsV2Server::Impl {
       accept_client();
       return;
     }
+    if (tcp_listener.fd >= 0 && fd == tcp_listener.fd) {
+      accept_tcp_client();
+      return;
+    }
     auto it = clients.find(fd);
     if (it == clients.end())
       return;
     auto &c = it->second;
-    if (!c.drop && !c.closing && (events & (EPOLLIN | EPOLLRDHUP)))
-      read_client(c);
-    if (!c.drop && (events & EPOLLOUT))
-      write_client(c);
+    in_client_dispatch = true;
+    if (c.use_tls && !c.tls_ready && !c.drop) {
+      drive_tls_handshake(c);
+      if (c.tls_ready && !c.drop && !c.closing)
+        read_client(c);
+      if (!c.drop && c.tls_ready && !c.tx.empty())
+        write_client(c);
+    } else {
+      if (!c.drop && !c.closing && (events & (EPOLLIN | EPOLLRDHUP)))
+        read_client(c);
+      if (!c.drop && (events & EPOLLOUT))
+        write_client(c);
+    }
     if (events & (EPOLLHUP | EPOLLERR))
       c.drop = true;
+    in_client_dispatch = false;
     cleanup_dropped();
   }
 
@@ -2235,20 +3222,59 @@ struct WsV2Server::Impl {
     auto translated = translate_message_to_event(msg);
     if (!translated)
       return;
-    std::string local_host = host.peer_id ? host.peer_id() : "local";
+    std::string local_host = local_host_id();
     uint64_t cur = seq ? seq : (host.current_cursor ? host.current_cursor() : 0);
-    std::shared_ptr<const Bytes> frame;
+    const WorkspaceState *cur_ws = host.workspace ? &host.workspace() : nullptr;
+    std::shared_ptr<const Bytes> shared_frame;
     for (auto &[fd, c] : clients) {
       if (!c.upgraded || c.drop || c.closing)
         continue;
       if (!has_scopes(c.caller, translated->required_scope))
         continue;
-      if (!frame) {
+      if (!allows_host(c.caller, local_host))
+        continue;
+      bool constrained = !c.caller.allowed_space_ids.empty() ||
+                         !c.caller.allowed_session_ids.empty();
+      if (const auto *ws_ev = std::get_if<WorkspaceStateUpdated>(&msg)) {
+        if (constrained) {
+          Json filtered = json_workspace(
+              filter_workspace_for_caller(ws_ev->state, c.caller));
+          Json env = make_event_envelope(translated->name, cur, local_host,
+                                         std::move(filtered));
+          queue_raw(c, std::make_shared<const Bytes>(build_ws_text(env.dump())));
+          continue;
+        }
+      } else if (const auto *lc = std::get_if<TerminalLifecycleEvent>(&msg)) {
+        if (constrained) {
+          std::optional<uint64_t> owning_sp =
+              cur_ws ? find_session_space_id(*cur_ws, lc->session_id)
+                     : std::nullopt;
+          if (!allows_session(c.caller, lc->session_id.value, owning_sp))
+            continue;
+        }
+      } else if (const auto *st = std::get_if<TerminalStatusUpdate>(&msg)) {
+        if (constrained) {
+          std::optional<uint64_t> owning_sp =
+              cur_ws ? find_session_space_id(*cur_ws, st->session_id)
+                     : std::nullopt;
+          if (!allows_session(c.caller, st->session_id.value, owning_sp))
+            continue;
+        }
+      } else if (const auto *po = std::get_if<PromptOpened>(&msg)) {
+        if (constrained && po->session_id.value) {
+          std::optional<uint64_t> owning_sp =
+              cur_ws ? find_session_space_id(*cur_ws, po->session_id)
+                     : std::nullopt;
+          if (!allows_session(c.caller, po->session_id.value, owning_sp))
+            continue;
+        }
+      }
+      if (!shared_frame) {
         Json env = make_event_envelope(translated->name, cur, local_host,
                                        translated->payload);
-        frame = std::make_shared<const Bytes>(build_ws_text(env.dump()));
+        shared_frame = std::make_shared<const Bytes>(build_ws_text(env.dump()));
       }
-      queue_raw(c, frame);
+      queue_raw(c, shared_frame);
     }
     cleanup_dropped();
   }
@@ -2256,13 +3282,15 @@ struct WsV2Server::Impl {
   void on_fleet_update(const FleetPeerInfo &peer) {
     if (clients.empty())
       return;
-    std::string local_host = host.peer_id ? host.peer_id() : "local";
+    std::string local_host = local_host_id();
     uint64_t cur = host.current_cursor ? host.current_cursor() : 0;
     std::shared_ptr<const Bytes> frame;
     for (auto &[fd, c] : clients) {
       if (!c.upgraded || c.drop || c.closing)
         continue;
       if (!has_scopes(c.caller, Scope::FleetRead))
+        continue;
+      if (!allows_host(c.caller, peer.id))
         continue;
       if (!frame) {
         Json env = make_event_envelope("fleet.updated", cur, local_host,
@@ -2328,9 +3356,18 @@ WsV2Server::~WsV2Server() = default;
 
 const std::string &WsV2Server::socket_path() const { return impl->sock_path; }
 
+const std::string &WsV2Server::tcp_listen_address() const {
+  return impl->bound_tcp_addr;
+}
+
 bool WsV2Server::owns_fd(int fd) const {
   return (impl->listener.fd >= 0 && fd == impl->listener.fd) ||
+         (impl->tcp_listener.fd >= 0 && fd == impl->tcp_listener.fd) ||
          impl->clients.contains(fd);
+}
+
+void WsV2Server::revoke_token(std::string_view token_id) {
+  impl->revoke_token(token_id);
 }
 
 void WsV2Server::handle_fd(int fd, uint32_t events) {

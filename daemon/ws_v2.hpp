@@ -1,4 +1,7 @@
 #pragma once
+#include "daemon/audit.hpp"
+#include "daemon/auth.hpp"
+#include "daemon/crypto.hpp"
 #include "daemon/ops.hpp"
 #include "shared/io.hpp"
 #include "shared/protocol.hpp"
@@ -57,6 +60,15 @@ struct WsV2Host {
   std::function<void(uint64_t cookie, const std::string &path)>
       unwatch_transcript;
   std::function<uint64_t()> now_ms;
+  std::function<uint64_t()> wall_now_ms;
+  AuthStore *auth_store{nullptr};
+  AuditLog *audit_log{nullptr};
+  const HostIdentity *host_identity{nullptr};
+  KnownPeersStore *known_peers{nullptr};
+  std::function<std::string()> mesh_listen_addr;
+  std::function<void(const std::string &token_id)> on_token_revoked;
+  std::string tcp_listen_addr;
+  bool tcp_tls{false};
 };
 
 class WsV2Server {
@@ -71,11 +83,13 @@ public:
   WsV2Server &operator=(const WsV2Server &) = delete;
 
   const std::string &socket_path() const;
+  const std::string &tcp_listen_address() const;
   bool owns_fd(int fd) const;
   void handle_fd(int fd, uint32_t events);
   void tick(uint64_t now_ms);
   int next_timeout_ms(uint64_t now_ms) const;
 
+  void revoke_token(std::string_view token_id);
   void on_event(uint64_t seq, const Message &msg);
   void on_fleet_update(const FleetPeerInfo &peer);
   void on_terminal_frame(SessionId sid);

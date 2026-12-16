@@ -1,5 +1,6 @@
 // `side2ctl ws-serve` — Phone Protocol v1 bridge. See docs/PHONE_PROTOCOL.md.
 #include "tools/ws_bridge.hpp"
+#include "daemon/config_store.hpp"
 #include "shared/io.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <ghostty/vt.h>
 #include <iostream>
@@ -145,12 +147,84 @@ size_t utf8_complete_prefix(std::string_view s) {
 }
 
 std::string default_token_path() {
+  if (const char *ov = getenv("SIDE2_PHONE_TOKEN_FILE"); ov && *ov)
+    return ov;
   const char *xdg = getenv("XDG_CONFIG_HOME");
   std::string base = xdg && *xdg ? std::string(xdg)
                                  : std::string(getenv("HOME") ? getenv("HOME")
                                                               : ".") +
                                        "/.config";
   return base + "/side2/phone_token";
+}
+
+bool verify_v1_token(std::string_view presented, const std::string &legacy_token,
+                     const std::string &state_dir_override,
+                     bool explicit_cli_token) {
+  if (presented.empty())
+    return false;
+  std::string state_dir = state_dir_override;
+  if (state_dir.empty()) {
+    if (const char *env = getenv("SIDE2_STATE_DIR"); env && *env)
+      state_dir = env;
+    else
+      state_dir = side2::default_state();
+  }
+  std::filesystem::path tokens_path =
+      std::filesystem::path(state_dir) / "tokens.json";
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(tokens_path, ec) && !ec) {
+    try {
+      std::ifstream in(tokens_path, std::ios::binary);
+      if (in) {
+        auto doc = json::parse(in, nullptr, false);
+        if (doc.is_object() && doc.contains("tokens") &&
+            doc["tokens"].is_array()) {
+          uint64_t now_ms = uint64_t(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::system_clock::now().time_since_epoch())
+                  .count());
+          std::string presented_hash = side2::sha256_hex(presented);
+          bool matched = false;
+          bool matched_active = false;
+          bool legacy_phone_revoked = false;
+          for (const auto &item : doc["tokens"]) {
+            if (!item.is_object())
+              continue;
+            std::string tid = item.value("token_id", std::string{});
+            uint64_t revoked_at = item.value("revoked_at_ms", uint64_t{0});
+            uint64_t expires_at = item.value("expires_at_ms", uint64_t{0});
+            if (tid == "legacy-phone" && revoked_at > 0)
+              legacy_phone_revoked = true;
+            std::string h = item.value("sha256_hash", std::string{});
+            if (h.size() == presented_hash.size()) {
+              volatile unsigned char diff = 0;
+              for (size_t i = 0; i < h.size(); ++i)
+                diff = static_cast<unsigned char>(
+                    diff | static_cast<unsigned char>(h[i] ^ presented_hash[i]));
+              if (diff == 0) {
+                matched = true;
+                matched_active =
+                    (revoked_at == 0) &&
+                    (expires_at == 0 || now_ms < expires_at);
+              }
+            }
+          }
+          if (matched)
+            return matched_active;
+          if (!explicit_cli_token && legacy_phone_revoked)
+            return false;
+        }
+      }
+    } catch (...) {
+    }
+  }
+  if (legacy_token.size() != presented.size())
+    return false;
+  volatile unsigned char diff = 0;
+  for (size_t i = 0; i < legacy_token.size(); ++i)
+    diff = static_cast<unsigned char>(
+        diff | static_cast<unsigned char>(legacy_token[i] ^ presented[i]));
+  return diff == 0;
 }
 
 namespace {
@@ -647,7 +721,7 @@ struct PeerSpec {
 
 struct Options {
   std::string listen = "127.0.0.1:8782";
-  std::string token, token_file, socket;
+  std::string token, token_file, socket, state_dir;
   bool print_token{};
   bool fleet{};
   std::vector<PeerSpec> cli_peers;
@@ -1315,7 +1389,8 @@ void Server::handle_http(Conn &c) {
   }
   if (presented.empty())
     presented = query_param(target, "token");
-  if (presented.empty() || !constant_time_equal(presented, token)) {
+  if (presented.empty() ||
+      !verify_v1_token(presented, token, opt.state_dir, !opt.token.empty())) {
     std::cerr << "side2 phone bridge: rejected unauthenticated request\n";
     http_reply(c, "401 Unauthorized", "missing or invalid token\n",
                "WWW-Authenticate: Bearer realm=\"side2\"\r\n");
@@ -4168,6 +4243,8 @@ int ws_serve_main(int argc, char **argv, const std::string &socket_path) {
         o.token_file = value();
       else if (a == "--socket")
         o.socket = value();
+      else if (a == "--state-dir")
+        o.state_dir = value();
       else if (a == "--print-token")
         o.print_token = true;
       else if (a == "--fleet")
