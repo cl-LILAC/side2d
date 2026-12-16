@@ -1,10 +1,17 @@
 #pragma once
 #include "daemon/lua_daemon.hpp"
+#include "daemon/ops.hpp"
 #include "shared/io.hpp"
 #include <functional>
 #include <map>
 #include <string>
+#include <vector>
 namespace side2 {
+struct McpConstraints {
+  std::vector<uint64_t> allowed_space_ids;
+  std::vector<uint64_t> allowed_session_ids;
+  std::vector<std::string> allowed_hosts;
+};
 struct McpHostOps {
   std::function<SpaceState(const SpaceCreate &, bool focus)> create_space;
   std::function<TabState(const TabCreate &, bool focus)> create_tab;
@@ -43,8 +50,12 @@ class Mcp {
   std::map<uint64_t, Answered> answered;
   std::map<BufferId, std::vector<Annotation>> notes;
   Json access(std::string_view, const Json &);
-  Json tool(const std::string &, const Json &, SessionId caller_sid);
+  Json tool(const std::string &, const Json &, SessionId caller_sid,
+            const CallerContext &caller, const McpConstraints &constraints);
+  Json fleet_directory_json(const CallerContext &caller,
+                            const McpConstraints &constraints) const;
   Json tools() const;
+  Json resources() const;
   void finish(uint64_t, std::string, int, const std::string &);
 
 public:
@@ -53,7 +64,11 @@ public:
   void rpc(uint64_t owner, const std::string &wire, Reply reply) {
     rpc(owner, {}, wire, std::move(reply));
   }
-  void rpc(uint64_t owner, SessionId caller_sid, const std::string &, Reply);
+  void rpc(uint64_t owner, SessionId caller_sid, const std::string &wire,
+           Reply reply);
+  void rpc(uint64_t owner, SessionId caller_sid, const CallerContext &caller,
+           const std::string &wire, Reply reply,
+           const McpConstraints &constraints = {});
   PromptResult answer(const PromptAnswer &);
   PromptListing prompts() const;
   AnnotationsUpdated annotations(BufferId) const;

@@ -3,6 +3,7 @@
 #include "tools/ws_bridge.hpp"
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <csignal>
 #include <cstring>
@@ -14,12 +15,15 @@
 #include <nlohmann/json.hpp>
 #include <poll.h>
 #include <sstream>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 using namespace side2;
 int mcp_bridge(side2::Fd sock, std::string socket_path, uint16_t hello_version,
-               std::string client_name);
+               std::string client_name, std::string profile = "default",
+               std::string token_file = {});
 
 namespace {
 void set_nonblock(int fd) {
@@ -135,7 +139,8 @@ int stdio_connect_bridge(int sock_fd) {
 void usage() {
   throw std::runtime_error(
       "commands:\n"
-      "  connect | mcp | status | activity\n"
+      "  connect | mcp [--profile NAME] [--token-file PATH] | status | "
+      "activity\n"
       "  term-list | term-new [program args...] | term-rename <id> [name]\n"
       "  buf-list | buf-open [path]\n"
       "  space ls | space new <name> [--cwd DIR] | space rm <id>\n"
@@ -150,7 +155,8 @@ void usage() {
       "[--harness H] [--external-id ID | --external-id-from-hook] [--seq N]\n"
       "  wait <session_id> [--timeout SEC]\n"
       "  hook-install <claude|codex|agy> [--dry-run] [--config-path PATH]\n"
-      "  mcp-install <claude|codex|agy> [--dry-run] [--config-path PATH]\n"
+      "  mcp-install <claude|codex|agy> [--profile NAME] [--dry-run] "
+      "[--config-path PATH]\n"
       "  register-session <session_id> --harness <name> --external-id <id> "
       "[--cwd DIR]\n"
       "  fleet [list [--json] | reconnect <id>]\n"
@@ -159,13 +165,31 @@ void usage() {
       "           Phone Protocol v1 WebSocket bridge (docs/PHONE_PROTOCOL.md)");
 }
 
+void validate_mcp_profile(std::string_view profile) {
+  if (profile.empty() || profile.size() > 64 || profile.front() == '.')
+    throw std::runtime_error("invalid MCP profile name: " +
+                             std::string(profile));
+  for (unsigned char ch : profile) {
+    if (!(std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.'))
+      throw std::runtime_error("invalid MCP profile name: " +
+                               std::string(profile));
+  }
+}
+
 int install_mcp_config(const std::string &harness, bool dry_run,
-                       std::string config_path) {
+                       std::string config_path, std::string profile) {
+  if (!profile.empty())
+    validate_mcp_profile(profile);
   const char *home = getenv("HOME");
   std::string h = home ? home : ".";
   std::string bin = "side2ctl";
   if (std::filesystem::exists(h + "/.local/bin/side2ctl"))
     bin = h + "/.local/bin/side2ctl";
+  nlohmann::json mcp_args = nlohmann::json::array({"mcp"});
+  if (!profile.empty()) {
+    mcp_args.push_back("--profile");
+    mcp_args.push_back(profile);
+  }
   if (harness == "codex") {
     if (config_path.empty())
       config_path = h + "/.codex/config.toml";
@@ -176,8 +200,11 @@ int install_mcp_config(const std::string &harness, bool dry_run,
     }
     const std::string header = "[mcp_servers.side2]";
     const std::string transport = "command = " + nlohmann::json(bin).dump() +
-                                  "\nargs = [\"mcp\"]\n";
-    const std::string runtime = "env_vars = [\"XDG_RUNTIME_DIR\"]\n";
+                                  "\nargs = " + mcp_args.dump() + "\n";
+    const std::string runtime =
+        "env_vars = [\"XDG_RUNTIME_DIR\", \"SIDE2_SOCKET\", "
+        "\"SIDE2_SESSION_ID\", \"SIDE2_MCP_PROFILE\", "
+        "\"SIDE2_MCP_TOKEN_FILE\"]\n";
     std::istringstream lines(raw);
     std::string line;
     bool found = false;
@@ -198,12 +225,33 @@ int install_mcp_config(const std::string &harness, bool dry_run,
     if (!found) {
       if (!raw.empty() && raw.back() != '\n') raw.push_back('\n');
       raw += "\n" + header + "\n" + transport + runtime;
-    } else if (raw.compare(std::min(offset, raw.size()), transport.size(), transport) == 0) {
-      // Upgrade an existing generated stanza while preserving custom env lists.
-      auto next = raw.find("\n[", offset);
-      auto section = raw.substr(offset, next - offset);
-      if (section.find("env_vars") == std::string::npos)
-        raw.insert(offset + transport.size(), runtime);
+    } else {
+      size_t sec_start = std::min(offset, raw.size());
+      size_t sec_end = raw.find("\n[", sec_start);
+      if (sec_end == std::string::npos)
+        sec_end = raw.size();
+      else
+        sec_end += 1; // keep leading newline before next table header
+      std::string section = raw.substr(sec_start, sec_end - sec_start);
+      if (section.starts_with(transport)) {
+        // Upgrade an existing generated stanza while preserving custom env lists.
+        if (section.find("env_vars") == std::string::npos)
+          raw.insert(sec_start + transport.size(), runtime);
+      } else if (!profile.empty()) {
+        // Update args line in existing stanza when an explicit --profile is requested.
+        std::string new_args = "args = " + mcp_args.dump() + "\n";
+        auto args_pos = section.find("args = ");
+        if (args_pos != std::string::npos) {
+          auto eol = section.find('\n', args_pos);
+          size_t line_end = eol == std::string::npos ? section.size() : eol + 1;
+          section.replace(args_pos, line_end - args_pos, new_args);
+        } else {
+          section = transport + section;
+        }
+        if (section.find("env_vars") == std::string::npos)
+          section += runtime;
+        raw.replace(sec_start, sec_end - sec_start, section);
+      }
     }
     if (dry_run) {
       std::cout << "# dry-run target: " << config_path << "\n" << raw;
@@ -249,7 +297,7 @@ int install_mcp_config(const std::string &harness, bool dry_run,
     root["mcpServers"] = nlohmann::json::object();
   nlohmann::json entry{
       {"command", bin},
-      {"args", nlohmann::json::array({"mcp"})},
+      {"args", std::move(mcp_args)},
   };
   if (harness == "claude")
     entry["type"] = "stdio";
@@ -447,16 +495,82 @@ int main(int argc, char **argv) {
       std::string harness = argv[i++];
       bool dry_run = false;
       std::string cfg;
+      std::string profile;
       while (i < argc) {
         std::string a = argv[i++];
         if (a == "--dry-run")
           dry_run = true;
         else if (a == "--config-path" && i < argc)
           cfg = argv[i++];
+        else if (a == "--profile" && i < argc)
+          profile = argv[i++];
         else
           throw std::runtime_error("unknown option: " + a);
       }
-      return install_mcp_config(harness, dry_run, std::move(cfg));
+      return install_mcp_config(harness, dry_run, std::move(cfg),
+                                std::move(profile));
+    }
+    if (cmd == "mcp") {
+      std::string profile = "default";
+      if (const char *env_prof = getenv("SIDE2_MCP_PROFILE");
+          env_prof && *env_prof)
+        profile = env_prof;
+      std::string token_file;
+      if (const char *env_tf = getenv("SIDE2_MCP_TOKEN_FILE");
+          env_tf && *env_tf)
+        token_file = env_tf;
+      while (i < argc) {
+        std::string a = argv[i++];
+        if (a == "--profile" && i < argc)
+          profile = argv[i++];
+        else if (a == "--token-file" && i < argc)
+          token_file = argv[i++];
+        else if (a == "--socket" && i < argc)
+          path = argv[i++];
+        else
+          throw std::runtime_error("unknown mcp option: " + a);
+      }
+      validate_mcp_profile(profile);
+      std::string client_name = "side2-mcp";
+      if (const char *env_sid = getenv("SIDE2_SESSION_ID");
+          env_sid && *env_sid) {
+        try {
+          size_t pos = 0;
+          uint64_t sid = std::stoull(env_sid, &pos);
+          if (sid > 0 && pos == std::strlen(env_sid))
+            client_name += ":sid=" + std::to_string(sid);
+        } catch (...) {
+        }
+      }
+      // Cold-start resilient: enter mcp_bridge() immediately even if local
+      // side2d is not yet reachable (passing invalid Fd{}).
+      Fd sock;
+      try {
+        Fd candidate = connect_local(path);
+        timeval tv{2, 0};
+        setsockopt(candidate.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(candidate.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        uint64_t seq = 0;
+        send_packet(candidate.fd, {{++seq}, Hello{protocol_version, client_name}});
+        for (;;) {
+          auto p = receive_packet(candidate.fd);
+          if (p.request_id.value != seq)
+            continue;
+          if (auto *e = std::get_if<ErrorResponse>(&p.message))
+            throw std::runtime_error(e->message);
+          std::get<Welcome>(p.message);
+          break;
+        }
+        timeval zero{0, 0};
+        setsockopt(candidate.fd, SOL_SOCKET, SO_RCVTIMEO, &zero, sizeof zero);
+        setsockopt(candidate.fd, SOL_SOCKET, SO_SNDTIMEO, &zero, sizeof zero);
+        sock = std::move(candidate);
+      } catch (const std::exception &) {
+        sock = Fd{};
+      }
+      return mcp_bridge(std::move(sock), std::move(path), protocol_version,
+                        std::move(client_name), std::move(profile),
+                        std::move(token_file));
     }
     if (cmd == "ws-serve") // connects per phone; must not hold a socket here
       return side2::phone::ws_serve_main(argc - i, argv + i, path);
@@ -497,24 +611,9 @@ int main(int argc, char **argv) {
       }
     };
     std::string client_name = "side2ctl";
-    if (cmd == "mcp") {
-      client_name = "side2-mcp";
-      if (const char *env_sid = getenv("SIDE2_SESSION_ID");
-          env_sid && *env_sid) {
-        try {
-          size_t pos = 0;
-          uint64_t sid = std::stoull(env_sid, &pos);
-          if (sid > 0 && pos == std::strlen(env_sid))
-            client_name += ":sid=" + std::to_string(sid);
-        } catch (...) {
-        }
-      }
-    }
     uint16_t hello_ver =
         (cmd == "fleet") ? wire_v5_server_revision : protocol_version;
     auto w = std::get<Welcome>(call(Hello{hello_ver, client_name}));
-    if (cmd == "mcp")
-      return mcp_bridge(std::move(sock), path, hello_ver, client_name);
 
     if (cmd == "status") {
       auto ws = std::get<WorkspaceState>(call(WorkspaceGet{}));
