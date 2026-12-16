@@ -135,7 +135,7 @@ int stdio_connect_bridge(int sock_fd) {
 void usage() {
   throw std::runtime_error(
       "commands:\n"
-      "  connect | mcp | status\n"
+      "  connect | mcp | status | activity\n"
       "  term-list | term-new [program args...] | term-rename <id> [name]\n"
       "  buf-list | buf-open [path]\n"
       "  space ls | space new <name> [--cwd DIR] | space rm <id>\n"
@@ -460,6 +460,26 @@ int main(int argc, char **argv) {
     }
     if (cmd == "ws-serve") // connects per phone; must not hold a socket here
       return side2::phone::ws_serve_main(argc - i, argv + i, path);
+    if (cmd == "activity") {
+      if (i != argc)
+        usage();
+      auto observer = connect_local(path + ".activity");
+      std::string data;
+      std::array<char, 4096> block{};
+      while (data.size() < 128 * 1024 && !data.ends_with('\n')) {
+        pollfd f{observer.fd, POLLIN, 0};
+        if (poll(&f, 1, 3000) <= 0)
+          break;
+        auto n = read(observer.fd, block.data(), block.size());
+        if (n <= 0)
+          break;
+        data.append(block.data(), size_t(n));
+      }
+      if (!data.ends_with('\n') || !nlohmann::json::accept(data))
+        throw std::runtime_error("incomplete activity snapshot");
+      std::cout << data;
+      return 0;
+    }
     auto sock = connect_local(path);
     if (cmd == "connect")
       return stdio_connect_bridge(sock.fd);

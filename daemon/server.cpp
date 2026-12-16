@@ -1,3 +1,4 @@
+#include "daemon/activity.hpp"
 #include "daemon/fleet.hpp"
 #include "daemon/holder.hpp"
 #include "daemon/lsp.hpp"
@@ -906,6 +907,7 @@ class Server {
   bool use_holders{true};
   ReapConfig reap_cfg;
   Fd socket_lock, listener, loop, signals;
+  Activity activity;
   bool bound{}, running{true};
   DaemonId id;
   std::map<int, Client> clients;
@@ -1121,6 +1123,22 @@ class Server {
     for (auto &[sid, t] : terminals)
       out.push_back(t->summary);
     return out;
+  }
+  std::string activity_snapshot() const {
+    // Use already published state. Do not probe processes, attach to panes,
+    // clear unread marks or issue fresh RPCs to other hosts for observers.
+    std::vector<AgentStatusUpdate> reports;
+    for (const auto &[sid, probe] : probes) {
+      if (!probe.has_published_status)
+        continue;
+      AgentStatusUpdate item{};
+      item.session_id = sid;
+      item.state = probe.published_state;
+      item.harness = probe.published.first;
+      reports.push_back(std::move(item));
+    }
+    return activity_json(now_ms(), fleet->local_label(), store.workspace(),
+                         list(), reports, mcp->prompts(), fleet->list_peers());
   }
   void arm(HeldTerminal &t) {
     if (t.fd.fd >= 0)
@@ -2427,6 +2445,7 @@ class Server {
     int status;
     pid_t pid;
     while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+      activity.reaped(pid, status);
       lsp->reaped(pid);
       if (fleet)
         fleet->reaped(pid);
@@ -2568,6 +2587,9 @@ public:
           enqueue_terminal_send(sid, std::move(bytes), append_cr, delay_ms);
         },
         std::move(host_ops));
+    activity.open(path);
+    if (activity.fd() >= 0)
+      watch(activity.fd(), EPOLLIN, EPOLL_CTL_ADD);
     watch(listener.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(signals.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(watcher.fd.fd, EPOLLIN, EPOLL_CTL_ADD);
@@ -2703,6 +2725,10 @@ public:
           timeout = timeout < 0 ? wait_ms : std::min(timeout, wait_ms);
         }
       }
+      if (activity.timeout(loop_now) == 0)
+        activity.publish(activity_snapshot(), loop_now);
+      if (int wait = activity.timeout(loop_now); wait >= 0)
+        timeout = timeout < 0 ? wait : std::min(timeout, wait);
       if (any_pending)
         timeout =
             timeout < 0 ? pending_wait_ms : std::min(timeout, pending_wait_ms);
@@ -2733,6 +2759,8 @@ public:
         auto flags = events[i].events;
         if (fd == listener.fd)
           accept_client();
+        else if (fd == activity.fd())
+          activity.serve(activity_snapshot());
         else if (fd == watcher.fd.fd)
           reconcile();
         else if (fd == transcript_watcher.fd())
