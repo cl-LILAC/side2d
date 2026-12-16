@@ -101,7 +101,7 @@ fi
 LOCAL_SHA="$(sha256sum "$LOCAL_BIN" | awk '{print $1}')"
 echo "=== Staging $LOCAL_BIN (sha256=$LOCAL_SHA) -> $TARGET ==="
 
-REMOTE_STAGE="$(ssh "$TARGET" 'mktemp -d "${TMPDIR:-/tmp}/side2-deploy.XXXXXX"')"
+REMOTE_STAGE="$(ssh "$TARGET" "sh -c 'mktemp -d \"\${TMPDIR:-/tmp}/side2-deploy.XXXXXX\"'")"
 if [ -z "$REMOTE_STAGE" ]; then
   echo "error: failed to create remote staging directory on $TARGET" >&2
   exit 1
@@ -110,7 +110,7 @@ fi
 cleanup_remote() {
   case "${REMOTE_STAGE:-}" in
     */side2-deploy.*)
-      ssh "$TARGET" "rm -rf -- '$REMOTE_STAGE'" >/dev/null 2>&1 || true
+      ssh "$TARGET" "sh -c 'rm -rf -- \"\$1\"' _ '$REMOTE_STAGE'" >/dev/null 2>&1 || true
       ;;
   esac
 }
