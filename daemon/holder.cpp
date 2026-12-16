@@ -1,4 +1,5 @@
 #include "daemon/holder.hpp"
+#include "daemon/log.hpp"
 #include "daemon/self_exe.hpp"
 #include <algorithm>
 #include <array>
@@ -6,7 +7,6 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
-#include <iostream>
 #include <map>
 #include <poll.h>
 #include <signal.h>
@@ -712,7 +712,7 @@ int side2_hold_main(int argc, char **argv) {
     srv.run();
     return 0;
   } catch (const std::exception &e) {
-    std::cerr << "side2d hold: " << e.what() << '\n';
+    SIDE2_LOG_ERROR("holder", "side2d hold: " << e.what());
     return 1;
   }
 }

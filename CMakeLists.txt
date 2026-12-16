@@ -50,7 +50,9 @@ target_include_directories(side2_shared PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${
 
 add_executable(side2d
   tools/side2_unified.cpp
-  daemon/server.cpp daemon/store.cpp daemon/terminal.cpp daemon/agent_status.cpp
+  daemon/server.cpp daemon/store.cpp daemon/workspace_store.cpp
+  daemon/config_store.cpp daemon/image_fetch.cpp daemon/reaper.cpp
+  daemon/terminal.cpp daemon/agent_status.cpp
   daemon/holder.cpp daemon/syntax.cpp daemon/search.cpp daemon/watcher.cpp
   daemon/transcript_watch.cpp daemon/fleet.cpp daemon/activity.cpp
   daemon/lsp.cpp daemon/mcp.cpp daemon/lua_daemon.cpp

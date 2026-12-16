@@ -1,4 +1,5 @@
 #include "daemon/agent_status.hpp"
+#include "daemon/log.hpp"
 #include "daemon/self_exe.hpp"
 #include "shared/io.hpp"
 #ifdef SIDE2_TEST_DESKTOP
@@ -3643,6 +3644,133 @@ void dead_terminal_reap(const std::string &daemon_exe) {
   }
 }
 
+void log_structured_tests(const std::string &daemon_exe) {
+  // 1. Secret redaction (Bearer, token=, phone_token, secret).
+  check(side2::log::redact("Authorization: Bearer eyJabc.def.ghi") ==
+            "Authorization: Bearer [REDACTED]",
+        "redact bearer header");
+  check(side2::log::redact("ws://host:8080/ws?token=supersecret123&role=ro") ==
+            "ws://host:8080/ws?token=[REDACTED]&role=ro",
+        "redact query token param");
+  check(side2::log::redact(R"({"phone_token": "pt-999", "ok": true})") ==
+            R"({"phone_token": "[REDACTED]", "ok": true})",
+        "redact json phone_token");
+  check(side2::log::redact("phone_token=abc123 secret=xyz789 keep=ok") ==
+            "phone_token=[REDACTED] secret=[REDACTED] keep=ok",
+        "redact kv phone_token and secret");
+  check(side2::log::redact(R"({"secret":"s3cr3t\"esc"})") ==
+            R"({"secret":"[REDACTED]"})",
+        "redact json escaped secret");
+  check(side2::log::redact("side2d: recovered workspace (2 spaces)") ==
+            "side2d: recovered workspace (2 spaces)",
+        "preserve non-secret message");
+
+  // 2. JSON & text formatting + debug-level redaction.
+  auto json_line = side2::log::format_line(
+      side2::log::Level::Debug, "ws",
+      "connect Bearer tok123\n\"quoted\" \\slash", side2::log::Format::Json,
+      1700000000123ULL);
+  check(json_line.find("\"ts_ms\":1700000000123") != std::string::npos,
+        "json ts_ms");
+  check(json_line.find("\"level\":\"debug\"") != std::string::npos,
+        "json level");
+  check(json_line.find("\"component\":\"ws\"") != std::string::npos,
+        "json component");
+  check(json_line.find("tok123") == std::string::npos,
+        "json debug redacts secret");
+  check(json_line.find("Bearer [REDACTED]\\n\\\"quoted\\\" \\\\slash") !=
+            std::string::npos,
+        "json escapes msg");
+  check(json_line.back() == '\n' &&
+            json_line.find('\n') == json_line.size() - 1,
+        "json single line");
+
+  auto text_line = side2::log::format_line(
+      side2::log::Level::Warn, "server", "phone_token=abc\nline2",
+      side2::log::Format::Text, 1700000000000ULL);
+  check(text_line.find("[warn] [server] phone_token=[REDACTED]\\nline2\n") !=
+            std::string::npos,
+        "text format single line + redacted");
+
+  // 3. Level / format parsing and configure().
+  check(side2::log::parse_level("DEBUG") == side2::log::Level::Debug,
+        "parse debug");
+  check(side2::log::parse_level("warn") == side2::log::Level::Warn,
+        "parse warn");
+  check(side2::log::parse_format("JSON") == side2::log::Format::Json,
+        "parse json");
+  auto saved_level = side2::log::current_level();
+  auto saved_fmt = side2::log::current_format();
+  side2::log::configure(side2::log::Level::Warn, side2::log::Format::Json);
+  check(!side2::log::enabled(side2::log::Level::Info), "info filtered");
+  check(side2::log::enabled(side2::log::Level::Warn), "warn enabled");
+  check(side2::log::enabled(side2::log::Level::Error), "error enabled");
+  side2::log::configure(saved_level, saved_fmt);
+
+  // 4. Live daemon startup logs effective Lua script origin & SHA-256 in JSON.
+  std::string tmp = fs::absolute(".side2-logtest-XXXXXX");
+  check(mkdtemp(tmp.data()), "mkdtemp logtest");
+  struct Cleanup {
+    std::string dir;
+    ~Cleanup() { fs::remove_all(dir); }
+  } cleanup{tmp};
+  std::string lua_path = tmp + "/custom.lua";
+  {
+    std::ofstream out(lua_path, std::ios::binary);
+    out << "-- side2 log test\n";
+  }
+  // SHA-256("-- side2 log test\n"): verify 64-hex digest + explicit origin.
+  std::string sock = tmp + "/run/side2.sock";
+  std::string state = tmp + "/state";
+  std::string stderr_file = tmp + "/stderr.log";
+  pid_t child = fork();
+  check(child >= 0, "fork logtest daemon");
+  if (child == 0) {
+    int errfd = open(stderr_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (errfd >= 0) {
+      dup2(errfd, STDERR_FILENO);
+      close(errfd);
+    }
+    std::vector<const char *> argv{daemon_exe.c_str(),
+                                   "--socket",
+                                   sock.c_str(),
+                                   "--state-dir",
+                                   state.c_str(),
+                                   "--no-holders",
+                                   "--daemon-lua",
+                                   lua_path.c_str(),
+                                   "--log-format=json",
+                                   "--log-level=info",
+                                   nullptr};
+    execv(daemon_exe.c_str(), const_cast<char *const *>(argv.data()));
+    _exit(127);
+  }
+  // Wait for socket to come up, then stop cleanly.
+  bool up = false;
+  for (int i = 0; i < 200; ++i) {
+    if (fs::exists(sock)) {
+      up = true;
+      break;
+    }
+    std::this_thread::sleep_for(20ms);
+  }
+  kill(child, SIGTERM);
+  int st = 0;
+  waitpid(child, &st, 0);
+  check(up, "logtest daemon started");
+  std::ifstream err_in(stderr_file);
+  std::string log_out((std::istreambuf_iterator<char>(err_in)), {});
+  check(log_out.find("\"level\":\"info\"") != std::string::npos,
+        "daemon json info log emitted");
+  check(log_out.find("\"component\":\"server\"") != std::string::npos,
+        "daemon json server component");
+  check(log_out.find("daemon lua script origin=explicit") != std::string::npos,
+        "daemon lua explicit origin logged");
+  check(log_out.find("sha256=") != std::string::npos &&
+            log_out.find("sha256=none") == std::string::npos,
+        "daemon lua sha256 digest logged");
+}
+
 } // namespace
 int main(int argc, char **argv) {
   try {
@@ -3687,6 +3815,7 @@ int main(int argc, char **argv) {
     else if (suite == "codec") {
       codec(f);
       config_sync(f);
+      log_structured_tests(daemon_exe);
     } else if (suite == "wire_v5")
       wire_v5(f, daemon_exe);
     else if (suite == "config_sync")

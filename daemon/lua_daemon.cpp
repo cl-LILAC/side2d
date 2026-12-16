@@ -1,6 +1,6 @@
+#include "daemon/log.hpp"
 #include "daemon/lua_daemon.hpp"
 #include <cmath>
-#include <iostream>
 #include <lua.hpp>
 extern "C" {
 #include <luajit.h>
@@ -282,7 +282,7 @@ void DaemonLua::event(std::string_view name, const Json &value) {
     try {
       vm->invoke(ref, value);
     } catch (const std::exception &e) {
-      std::cerr << "daemon Lua event: " << e.what() << '\n';
+      SIDE2_LOG_WARN("lua", "daemon Lua event: " << e.what());
     }
 }
 } // namespace side2

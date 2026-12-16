@@ -1,5 +1,6 @@
 #include "daemon/mcp.hpp"
 #include "daemon/agent_status.hpp"
+#include "daemon/log.hpp"
 #include "daemon/search.hpp"
 #include <algorithm>
 #include <cctype>
@@ -7,7 +8,6 @@
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
-#include <iostream>
 #include <memory>
 #include <set>
 #include <sys/random.h>
@@ -509,7 +509,7 @@ Mcp::Mcp(DaemonId id, Call call, Emit emit, bool allow, std::string file,
   try {
     lua.reload();
   } catch (const std::exception &e) {
-    std::cerr << "daemon Lua: " << e.what() << '\n';
+    SIDE2_LOG_WARN("mcp", "daemon Lua: " << e.what());
   }
 }
 void Mcp::reload() {

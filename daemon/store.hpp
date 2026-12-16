@@ -3,8 +3,11 @@
 #include "shared/io.hpp"
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
+#include <span>
 #include <thread>
 
 namespace side2 {
@@ -46,7 +49,14 @@ class Store {
   WorkspaceState workspace_;
   std::map<BufferId, std::vector<ProposalCreated>> pending;
   uint64_t next_proposal{1};
+  static void write_all(int fd, std::span<const uint8_t> b);
+  static void sync_directory(const std::filesystem::path &p);
+  static void atomic_file(const std::filesystem::path &target,
+                          const std::function<void(int)> &writer);
   void shift(const BufferEdit &);
+  void load_workspace(
+      const std::function<void(const std::string &, const char *,
+                               const std::string &)> &quarantine);
   void commit_workspace(WorkspaceState);
   void save_disk_baselines();
   void load_disk_baselines();
