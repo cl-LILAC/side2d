@@ -1,0 +1,254 @@
+{
+  "schema_version": 1,
+  "source_reference": [
+    "tests/indicators_and_resume.lua",
+    "tests/active_tab_resume.lua",
+    "lua/ui/templates.lua",
+    "lua/ui/harness_transcript.lua"
+  ],
+  "resume_argv_cases": [
+    {
+      "name": "claude_external_id",
+      "keep": { "harness": "claude", "external_session_id": "live", "cwd": "/work" },
+      "expected_argv": ["claude", "--resume", "live"]
+    },
+    {
+      "name": "codex_external_id",
+      "keep": { "harness": "codex", "external_session_id": "chat", "cwd": "/work" },
+      "expected_argv": ["codex", "resume", "chat"]
+    },
+    {
+      "name": "agy_external_id",
+      "keep": { "harness": "agy", "external_session_id": "second", "cwd": "/work" },
+      "expected_argv": ["agy", "--resume", "second"]
+    },
+    {
+      "name": "custom_keep_argv_fallback",
+      "keep": { "enabled": true, "cwd": "/test", "argv": ["test-command"] },
+      "expected_argv": ["test-command"]
+    },
+    {
+      "name": "harness_without_external_id_falls_back_to_argv",
+      "keep": { "enabled": true, "harness": "claude", "external_session_id": "", "argv": ["claude"] },
+      "expected_argv": ["claude"]
+    },
+    {
+      "name": "empty_keep_produces_empty_argv",
+      "keep": { "enabled": false, "harness": "codex", "external_session_id": "" },
+      "expected_argv": []
+    }
+  ],
+  "status_aggregation_cases": [
+    {
+      "name": "tab_and_space_status_counts",
+      "tabs": {
+        "1": { "nodes": [{ "session_id": 11 }, { "session_id": 12 }, { "session_id": 13 }, { "session_id": 14 }] },
+        "2": { "nodes": [{ "session_id": 12 }, { "session_id": 15 }] }
+      },
+      "statuses": {
+        "11": { "alive": true, "pending_prompt": true },
+        "12": { "alive": true, "agent_state": "working" },
+        "13": { "alive": true, "unread": true },
+        "14": { "alive": true, "agent_state": "unknown" },
+        "15": { "alive": true, "agent_state": "blocked", "attention": true }
+      },
+      "expected_tab_1": { "blocked": 1, "working": 1, "unread": 1, "running": 4 },
+      "expected_space": { "blocked": 2, "working": 1, "unread": 1, "running": 5 },
+      "expected_visit_tab_1_clears": [13],
+      "expected_tab_2_attention_untouched": true
+    }
+  ],
+  "visit_and_resume_cases": [
+    {
+      "name": "inactive_tab_and_inactive_space_stay_dormant",
+      "active_space_id": 99,
+      "space": { "id": 4, "active_tab_id": 3 },
+      "tab": {
+        "id": 3,
+        "active_leaf": 1,
+        "nodes": [
+          { "kind": "terminal", "session_id": 0, "keep": { "cwd": "/work", "harness": "codex", "external_session_id": "chat" } },
+          { "kind": "terminal", "session_id": 0, "keep": { "cwd": "/work", "harness": "agy", "external_session_id": "second" } }
+        ]
+      },
+      "expected_launches": 0
+    },
+    {
+      "name": "auto_resume_setting_disabled",
+      "settings": { "auto_resume_tabs": false },
+      "active_space_id": 4,
+      "space": { "id": 4, "active_tab_id": 3 },
+      "expected_launches": 0
+    },
+    {
+      "name": "multi_leaf_resumes_one_per_visit_and_registers_session",
+      "settings": { "auto_resume_tabs": true },
+      "active_space_id": 4,
+      "space": { "id": 4, "active_tab_id": 3 },
+      "tab": {
+        "id": 3,
+        "active_leaf": 1,
+        "nodes": [
+          { "kind": "terminal", "session_id": 0, "keep": { "cwd": "/work", "harness": "codex", "external_session_id": "chat" } },
+          { "kind": "terminal", "session_id": 0, "keep": { "cwd": "/work", "harness": "agy", "external_session_id": "second" } }
+        ]
+      },
+      "steps": [
+        {
+          "action": "visit",
+          "expected_launched_argv": ["codex", "resume", "chat"],
+          "expected_cwd": "/work",
+          "expected_select": true,
+          "expected_register_session": { "harness": "codex", "external_session_id": "chat", "cwd": "/work" }
+        },
+        {
+          "action": "visit",
+          "expected_launched_argv": ["agy", "--resume", "second"],
+          "expected_cwd": "/work",
+          "expected_select": false,
+          "expected_active_leaf": 1,
+          "expected_register_session": { "harness": "agy", "external_session_id": "second", "cwd": "/work" }
+        },
+        {
+          "action": "switch_away_and_revisit_after_exit",
+          "expected_additional_launches": 0,
+          "reason": "attempt_key (tab.id/leaf_idx/external_session_id) prevents exited auto-resumes from looping"
+        }
+      ]
+    },
+    {
+      "name": "live_exit_guard_and_host_isolation",
+      "tab": {
+        "id": 4,
+        "active_leaf": 1,
+        "nodes": [
+          { "kind": "terminal", "session_id": 81, "keep": { "cwd": "/work", "harness": "claude", "external_session_id": "live" } }
+        ]
+      },
+      "steps": [
+        {
+          "host": "local",
+          "summaries_observed_prior": { "81": { "alive": true } },
+          "summaries_on_visit": {},
+          "expected_launches": 0,
+          "reason": "session 81 was observed alive in local client state.seen; deliberate exit must not auto-resume"
+        },
+        {
+          "host": "remote",
+          "status_override": { "81": { "was_alive": true } },
+          "expected_launches": 0,
+          "reason": "native client set was_alive=true between Lua frames"
+        },
+        {
+          "host": "remote",
+          "status_override": {},
+          "expected_launches": 1,
+          "expected_launched_argv": ["claude", "--resume", "live"],
+          "reason": "remote host recovery state is isolated from local host seen table"
+        }
+      ]
+    },
+    {
+      "name": "launch_failure_and_tab_update_rollback_then_manual_retry",
+      "tab": {
+        "id": 5,
+        "active_leaf": 1,
+        "nodes": [
+          { "kind": "terminal", "session_id": 0, "keep": { "enabled": true, "cwd": "/test", "argv": ["test-command"] } }
+        ]
+      },
+      "steps": [
+        {
+          "action": "auto_visit_with_launch_error",
+          "expected_session_id": 0,
+          "expected_resume_error_non_empty": true,
+          "expected_second_auto_visit_skips": true
+        },
+        {
+          "action": "manual_resume_with_tab_update_error",
+          "expected_orphan_terminal_killed": true,
+          "expected_resume_error_contains": "update failed",
+          "expected_auto_visit_after_failure_skips": true
+        },
+        {
+          "action": "manual_resume_succeeds",
+          "expected_session_id_nonzero": true,
+          "expected_resume_error": null
+        }
+      ]
+    }
+  ],
+  "external_session_id_matching_cases": [
+    {
+      "name": "claude_exact_session_id_in_cwd_dir",
+      "harness": "claude",
+      "query": { "external_session_id": "S1", "cwd": "/work/proj" },
+      "expected_how": "session_id",
+      "expected_suffix": "/.claude/projects/-work-proj/S1.jsonl"
+    },
+    {
+      "name": "claude_session_id_found_across_project_dirs",
+      "harness": "claude",
+      "query": { "external_session_id": "S1", "cwd": "/nowhere" },
+      "expected_how": "session_id",
+      "expected_suffix": "/.claude/projects/-work-proj/S1.jsonl"
+    },
+    {
+      "name": "claude_newest_transcript_for_cwd_when_no_session_id",
+      "harness": "claude",
+      "query": { "cwd": "/work/proj" },
+      "expected_how": "cwd",
+      "expected_suffix": "/.claude/projects/-work-proj/S2.jsonl"
+    },
+    {
+      "name": "unsafe_external_session_id_rejected",
+      "harness": "claude",
+      "query": { "external_session_id": "x'; rm -rf /; '", "cwd": "/no/such" },
+      "expected_path": null,
+      "rule": "safe_id matches ^[A-Za-z0-9._-]+$ only; shell metacharacters are never shelled"
+    },
+    {
+      "name": "codex_session_id_lookup",
+      "harness": "codex",
+      "query": { "external_session_id": "019a-c0de" },
+      "expected_how": "session_id",
+      "expected_suffix": "019a-c0de.jsonl"
+    },
+    {
+      "name": "codex_cwd_match_beats_newer_foreign_rollout",
+      "harness": "codex",
+      "query": { "cwd": "/work/proj/" },
+      "expected_how": "cwd",
+      "expected_suffix": "019a-c0de.jsonl"
+    },
+    {
+      "name": "agy_session_id_lookup",
+      "harness": "agy",
+      "query": { "external_session_id": "zzz-999" },
+      "expected_how": "session_id",
+      "expected_suffix": "/brain/zzz-999/.system_generated/logs/transcript.jsonl"
+    },
+    {
+      "name": "agy_history_jsonl_var_home_normalized",
+      "harness": "agy",
+      "query": { "cwd": "/home/me/proj" },
+      "history_workspace": "/var/home/me/proj",
+      "expected_how": "cwd",
+      "expected_suffix": "/brain/abc-123/.system_generated/logs/transcript.jsonl"
+    },
+    {
+      "name": "explicit_override_wins_over_session_id",
+      "harness": "claude",
+      "query": { "override": "/explicit.jsonl", "external_session_id": "S1" },
+      "expected_how": "override",
+      "expected_path": "/explicit.jsonl"
+    },
+    {
+      "name": "path_normalization_rules",
+      "inputs": [
+        { "in": "/var/home/a/b/", "out": "/home/a/b" },
+        { "in": "file:///x", "out": "/x" }
+      ]
+    }
+  ]
+}
