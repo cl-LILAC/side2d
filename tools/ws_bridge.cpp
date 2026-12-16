@@ -2246,6 +2246,96 @@ void Server::handle_json(Conn &c, std::string_view text) {
              [start_row](Message &reply) -> json {
                return scrollback_json(std::get<ScrollbackRows>(reply), start_row);
              });
+    } else if (type == "tab.rename") {
+      auto tid = u64("tab_id");
+      if (!tid) {
+        fail(c, type, id, "bad_request", "tab_id is required");
+        return;
+      }
+      auto title = trim(str("title"), " \t\r\n\v\f");
+      if (title.empty() || title.size() > 256 || !valid_utf8(title)) {
+        fail(c, type, id, "bad_request",
+             "title must be 1..256 bytes of UTF-8 after trimming");
+        return;
+      }
+      uint64_t cid = c.cid;
+      job(c, type, id, {WorkspaceGet{}},
+          [this, cid, type, id, tid, title](Job &jb) {
+            auto cit = conns.find(cid);
+            if (cit == conns.end() || cit->second->dead)
+              return;
+            auto &conn = *cit->second;
+            if (jb.failed[0]) {
+              fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
+              return;
+            }
+            const auto &ws = std::get<WorkspaceState>(jb.parts[0]);
+            auto it = std::find_if(ws.tabs.begin(), ws.tabs.end(),
+                                   [&](const auto &t) { return t.tab_id == TabId{tid}; });
+            if (it == ws.tabs.end()) {
+              fail(conn, type, id, "not_found", "unknown tab");
+              return;
+            }
+            TabUpdate upd{it->tab_id, title, it->pinned, it->active_leaf,
+                          it->nodes, it->labels, it->meta_json};
+            job(conn, type, id, {std::move(upd)},
+                [this, cid, tid, title](Job &jb2) {
+                  auto cit2 = conns.find(cid);
+                  if (cit2 == conns.end() || cit2->second->dead)
+                    return;
+                  auto &conn2 = *cit2->second;
+                  if (jb2.failed[0])
+                    fail(conn2, jb2.request, jb2.id, jb2.err_code, jb2.err_msg);
+                  else
+                    respond(conn2, jb2.request, jb2.id,
+                            {{"tab_id", tid}, {"title", title}});
+                });
+          });
+    } else if (type == "space.rename") {
+      auto spid = u64("space_id");
+      if (!spid) {
+        fail(c, type, id, "bad_request", "space_id is required");
+        return;
+      }
+      auto name = trim(str("name"), " \t\r\n\v\f");
+      if (name.empty() || name.size() > 128 || !valid_utf8(name)) {
+        fail(c, type, id, "bad_request",
+             "name must be 1..128 bytes of UTF-8 after trimming");
+        return;
+      }
+      uint64_t cid = c.cid;
+      job(c, type, id, {WorkspaceGet{}},
+          [this, cid, type, id, spid, name](Job &jb) {
+            auto cit = conns.find(cid);
+            if (cit == conns.end() || cit->second->dead)
+              return;
+            auto &conn = *cit->second;
+            if (jb.failed[0]) {
+              fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
+              return;
+            }
+            const auto &ws = std::get<WorkspaceState>(jb.parts[0]);
+            auto it = std::find_if(ws.spaces.begin(), ws.spaces.end(),
+                                   [&](const auto &s) { return s.space_id == SpaceId{spid}; });
+            if (it == ws.spaces.end()) {
+              fail(conn, type, id, "not_found", "unknown space");
+              return;
+            }
+            SpaceUpdate upd{it->space_id, name, it->cwd, it->active_tab_id,
+                            it->labels, it->meta_json};
+            job(conn, type, id, {std::move(upd)},
+                [this, cid, spid, name](Job &jb2) {
+                  auto cit2 = conns.find(cid);
+                  if (cit2 == conns.end() || cit2->second->dead)
+                    return;
+                  auto &conn2 = *cit2->second;
+                  if (jb2.failed[0])
+                    fail(conn2, jb2.request, jb2.id, jb2.err_code, jb2.err_msg);
+                  else
+                    respond(conn2, jb2.request, jb2.id,
+                            {{"space_id", spid}, {"name", name}});
+                });
+          });
     } else if (type == "tab.close") {
       auto tid = u64("tab_id");
       if (!tid) {
@@ -3705,6 +3795,116 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
               respond(conn, jb.request, jb.id,
                       {{"host", uname}, {"session_id", sid}});
             }
+          });
+    } else if (type == "tab.rename") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      auto tid = u64("tab_id");
+      if (!tid) {
+        fail(c, type, id, "bad_request", "tab_id is required");
+        return;
+      }
+      auto title = trim(str("title"), " \t\r\n\v\f");
+      if (title.empty() || title.size() > 256 || !valid_utf8(title)) {
+        fail(c, type, id, "bad_request",
+             "title must be 1..256 bytes of UTF-8 after trimming");
+        return;
+      }
+      std::string uname = u->spec.name;
+      upstream_job(
+          *u, type, id, {WorkspaceGet{}},
+          [this, cid, uname, type, id, tid, title](Job &jb) {
+            auto cit = conns.find(cid);
+            if (cit == conns.end() || cit->second->dead)
+              return;
+            auto &conn = *cit->second;
+            if (jb.failed[0]) {
+              fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
+              return;
+            }
+            const auto &ws = std::get<WorkspaceState>(jb.parts[0]);
+            auto it = std::find_if(ws.tabs.begin(), ws.tabs.end(),
+                                   [&](const auto &t) { return t.tab_id == TabId{tid}; });
+            if (it == ws.tabs.end()) {
+              fail(conn, type, id, "not_found", "unknown tab");
+              return;
+            }
+            auto *up = find_upstream(uname);
+            if (!up || up->fd.fd < 0) {
+              fail(conn, type, id, "io", "upstream disconnected");
+              return;
+            }
+            TabUpdate upd{it->tab_id, title, it->pinned, it->active_leaf,
+                          it->nodes, it->labels, it->meta_json};
+            upstream_job(
+                *up, type, id, {std::move(upd)},
+                [this, cid, uname, tid, title](Job &jb2) {
+                  auto cit2 = conns.find(cid);
+                  if (cit2 == conns.end() || cit2->second->dead)
+                    return;
+                  auto &conn2 = *cit2->second;
+                  if (jb2.failed[0])
+                    fail(conn2, jb2.request, jb2.id, jb2.err_code, jb2.err_msg);
+                  else
+                    respond(conn2, jb2.request, jb2.id,
+                            {{"host", uname}, {"tab_id", tid}, {"title", title}});
+                });
+          });
+    } else if (type == "space.rename") {
+      auto *u = target_upstream();
+      if (!u)
+        return;
+      auto spid = u64("space_id");
+      if (!spid) {
+        fail(c, type, id, "bad_request", "space_id is required");
+        return;
+      }
+      auto name = trim(str("name"), " \t\r\n\v\f");
+      if (name.empty() || name.size() > 128 || !valid_utf8(name)) {
+        fail(c, type, id, "bad_request",
+             "name must be 1..128 bytes of UTF-8 after trimming");
+        return;
+      }
+      std::string uname = u->spec.name;
+      upstream_job(
+          *u, type, id, {WorkspaceGet{}},
+          [this, cid, uname, type, id, spid, name](Job &jb) {
+            auto cit = conns.find(cid);
+            if (cit == conns.end() || cit->second->dead)
+              return;
+            auto &conn = *cit->second;
+            if (jb.failed[0]) {
+              fail(conn, jb.request, jb.id, jb.err_code, jb.err_msg);
+              return;
+            }
+            const auto &ws = std::get<WorkspaceState>(jb.parts[0]);
+            auto it = std::find_if(ws.spaces.begin(), ws.spaces.end(),
+                                   [&](const auto &s) { return s.space_id == SpaceId{spid}; });
+            if (it == ws.spaces.end()) {
+              fail(conn, type, id, "not_found", "unknown space");
+              return;
+            }
+            auto *up = find_upstream(uname);
+            if (!up || up->fd.fd < 0) {
+              fail(conn, type, id, "io", "upstream disconnected");
+              return;
+            }
+            SpaceUpdate upd{it->space_id, name, it->cwd, it->active_tab_id,
+                            it->labels, it->meta_json};
+            upstream_job(
+                *up, type, id, {std::move(upd)},
+                [this, cid, uname, spid, name](Job &jb2) {
+                  auto cit2 = conns.find(cid);
+                  if (cit2 == conns.end() || cit2->second->dead)
+                    return;
+                  auto &conn2 = *cit2->second;
+                  if (jb2.failed[0])
+                    fail(conn2, jb2.request, jb2.id, jb2.err_code, jb2.err_msg);
+                  else
+                    respond(conn2, jb2.request, jb2.id,
+                            {{"host", uname}, {"space_id", spid}, {"name", name}});
+                });
           });
     } else if (type == "tab.close") {
       auto *u = target_upstream();

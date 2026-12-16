@@ -330,6 +330,36 @@ def check_creation(port, ws, root, host=None):
     cleared_term = next(t for t in inbox_cleared["terminals"] if t.get("host") == host and t["session_id"] == custom["session_id"])
     assert cleared_term["title"] == "Build" and "pane_name" not in cleared_term, cleared_term
 
+    # Rename tab and space over side2.phone.v1 (validation, not_found, field preservation)
+    for rid, method, fields in [
+        (253, "tab.rename", {}),
+        (254, "tab.rename", {"tab_id": custom["tab"]["tab_id"], "title": "   "}),
+        (255, "tab.rename", {"tab_id": custom["tab"]["tab_id"], "title": "x" * 257}),
+        (256, "space.rename", {}),
+        (257, "space.rename", {"space_id": space["space_id"], "name": "   "}),
+        (258, "space.rename", {"space_id": space["space_id"], "name": "x" * 129}),
+    ]:
+        bad = ws.request(rid, method, **route, **fields)
+        assert not bad["ok"] and bad["error"]["code"] == "bad_request", bad
+    nf_tab = ws.request(259, "tab.rename", tab_id=999999, title="Nope", **route)
+    assert not nf_tab["ok"] and nf_tab["error"]["code"] == "not_found", nf_tab
+    nf_sp = ws.request(260, "space.rename", space_id=999999, name="Nope", **route)
+    assert not nf_sp["ok"] and nf_sp["error"]["code"] == "not_found", nf_sp
+
+    tr = request(261, "tab.rename", tab_id=custom["tab"]["tab_id"], title="  glish  ")
+    assert tr["tab_id"] == custom["tab"]["tab_id"] and tr["title"] == "glish", tr
+    if host:
+        assert tr["host"] == host, tr
+    sr = request(262, "space.rename", space_id=space["space_id"], name="  Renamed Space  ")
+    assert sr["space_id"] == space["space_id"] and sr["name"] == "Renamed Space", sr
+    if host:
+        assert sr["host"] == host, sr
+    ws_renamed = request(263, "workspace.get")
+    renamed_tab = next(t for t in ws_renamed["tabs"] if t["tab_id"] == custom["tab"]["tab_id"])
+    assert renamed_tab["title"] == "glish" and renamed_tab["panes"][0]["session_id"] == custom["session_id"], renamed_tab
+    renamed_space = next(s for s in ws_renamed["spaces"] if s["space_id"] == space["space_id"])
+    assert renamed_space["name"] == "Renamed Space" and renamed_space["cwd"] == str(root), renamed_space
+
     # Close terminal, close tab, and delete space over side2.phone.v1 (and reject bad/missing IDs)
     for rid, method, fields in [
         (245, "terminal.close", {}),
