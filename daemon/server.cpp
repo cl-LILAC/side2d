@@ -1,8 +1,12 @@
 #include "daemon/activity.hpp"
+#include "daemon/config_store.hpp"
 #include "daemon/fleet.hpp"
 #include "daemon/holder.hpp"
+#include "daemon/image_fetch.hpp"
+#include "daemon/log.hpp"
 #include "daemon/lsp.hpp"
 #include "daemon/mcp.hpp"
+#include "daemon/reaper.hpp"
 #include "daemon/search.hpp"
 #include "daemon/store.hpp"
 #include "daemon/terminal.hpp"
@@ -11,22 +15,18 @@
 #include "shared/embedded_assets.hpp"
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <memory>
 #include <set>
 #include <sstream>
 #include <sys/epoll.h>
-#include <sys/file.h>
 #include <sys/random.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -53,299 +53,10 @@ fs::path daemon_home() {
   throw Problem(ErrorCode::Io, "daemon HOME unavailable");
 }
 
-constexpr size_t config_file_limit = 256 * 1024;
-constexpr std::array<const char *, 3> config_names = {
-    "keybinds.lua", "preferences.lua", "fleet.lua"};
-
-bool allowed_config(std::string_view path) {
-  if (std::find(config_names.begin(), config_names.end(), path) !=
-      config_names.end())
-    return true;
-  if (!path.starts_with("themes/") || !path.ends_with(".lua") ||
-      path.find("..") != path.npos)
-    return false;
-  path.remove_prefix(std::string_view("themes/").size());
-  path.remove_suffix(4);
-  constexpr std::string_view allowed =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-      "abcdefghijklmnopqrstuvwxyz0123456789._-";
-  return !path.empty() && path.front() != '.' &&
-         path.find_first_not_of(allowed) == path.npos;
-}
-
-// SHA-256 for the bounded in-memory config bytes. Keep the static daemon
-// independent of a crypto DSO, external process, or optional kernel module.
-std::string config_sha256(std::string_view bytes) {
-  static constexpr uint32_t k[] = {
-      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
-      0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
-      0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-      0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
-      0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-      0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-      0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-      0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-      0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
-  std::array<uint32_t, 8> hash{0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                               0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-  Bytes padded(bytes.begin(), bytes.end());
-  padded.push_back(0x80);
-  padded.resize((padded.size() + 8 + 63) / 64 * 64);
-  uint64_t bits = bytes.size() * 8;
-  for (size_t i = 0; i < 8; ++i)
-    padded[padded.size() - 1 - i] = uint8_t(bits >> (8 * i));
-  for (size_t pos = 0; pos < padded.size(); pos += 64) {
-    uint32_t w[64]{};
-    for (size_t i = 0; i < 16; ++i)
-      for (size_t j = 0; j < 4; ++j)
-        w[i] = (w[i] << 8) | padded[pos + i * 4 + j];
-    for (size_t i = 16; i < 64; ++i) {
-      auto x = w[i - 15], y = w[i - 2];
-      w[i] = w[i - 16] + (std::rotr(x, 7) ^ std::rotr(x, 18) ^ (x >> 3)) +
-             w[i - 7] + (std::rotr(y, 17) ^ std::rotr(y, 19) ^ (y >> 10));
-    }
-    auto [a, b, c, d, e, f, g, h] = hash;
-    for (size_t i = 0; i < 64; ++i) {
-      auto t1 = h + (std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25)) +
-                ((e & f) ^ (~e & g)) + k[i] + w[i];
-      auto t2 = (std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22)) +
-                ((a & b) ^ (a & c) ^ (b & c));
-      h = g;
-      g = f;
-      f = e;
-      e = d + t1;
-      d = c;
-      c = b;
-      b = a;
-      a = t1 + t2;
-    }
-    std::array state{a, b, c, d, e, f, g, h};
-    for (size_t i = 0; i < hash.size(); ++i)
-      hash[i] += state[i];
-  }
-  std::string hex;
-  for (auto word : hash)
-    for (int shift = 28; shift >= 0; shift -= 4)
-      hex += "0123456789abcdef"[(word >> shift) & 15];
-  return hex;
-}
-
-[[noreturn]] void config_error(const char *action) {
-  int e = errno;
-  auto code = e == ENOENT ? ErrorCode::Missing
-              : e == ELOOP || e == ENOTDIR || e == ENAMETOOLONG || e == ENXIO
-                  ? ErrorCode::Invalid
-                  : ErrorCode::Io;
-  throw Problem(code, std::string(action) + ": " + strerror(e));
-}
-
-Fd config_directory(int parent, const char *name, bool create) {
-  if (create && mkdirat(parent, name, 0700) < 0 && errno != EEXIST)
-    config_error("create config directory");
-  Fd dir(openat(parent, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-  if (dir.fd < 0)
-    config_error("open config directory");
-  return dir;
-}
-
-Fd config_root(bool create) {
-  const char *xdg = getenv("XDG_CONFIG_HOME");
-  fs::path base = xdg && fs::path(xdg).is_absolute()
-                      ? fs::path(xdg)
-                      : daemon_home() / ".config";
-  if (create)
-    fs::create_directories(base);
-  Fd parent(open(base.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-  if (parent.fd < 0)
-    config_error("open config home");
-  return config_directory(parent.fd, "side2", create);
-}
-
-struct ConfigTarget {
-  Fd dir;
-  std::string name;
-};
-// Supply a byte count on writes so all validation precedes directory creation.
-ConfigTarget config_target(const std::string &path,
-                           std::optional<size_t> put_size = {}) {
-  if (!allowed_config(path))
-    throw Problem(ErrorCode::Invalid, "path outside config sync allowlist");
-  if (put_size && *put_size > config_file_limit)
-    throw Problem(ErrorCode::Limit, "config file exceeds 256 KiB");
-  bool create = put_size.has_value();
-  auto dir = config_root(create);
-  if (path.starts_with("themes/"))
-    return {config_directory(dir.fd, "themes", create), path.substr(7)};
-  return {std::move(dir), path};
-}
-
 uint64_t file_mtime_ms(const struct stat &st) {
   return st.st_mtim.tv_sec < 0 ? 0
                                : uint64_t(st.st_mtim.tv_sec) * 1000 +
                                      st.st_mtim.tv_nsec / 1000000;
-}
-ConfigFileData read_config(int dir, const std::string &name,
-                           const std::string &path) {
-  struct stat st {};
-  if (fstatat(dir, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0)
-    config_error("stat config path");
-  if (!S_ISREG(st.st_mode))
-    throw Problem(ErrorCode::Invalid, "expected regular config file");
-  Fd file(openat(dir, name.c_str(),
-                 O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | O_NOFOLLOW));
-  if (file.fd < 0)
-    config_error("open config file");
-  if (fstat(file.fd, &st) < 0)
-    config_error("stat config file");
-  if (!S_ISREG(st.st_mode))
-    throw Problem(ErrorCode::Invalid, "expected regular config file");
-  if (uint64_t(st.st_size) > config_file_limit)
-    throw Problem(ErrorCode::Limit, "config file exceeds 256 KiB");
-  ConfigFileData out{path, file_mtime_ms(st), {}, {}};
-  out.content.reserve(st.st_size);
-  char buf[8192];
-  for (;;) {
-    auto n = read(file.fd, buf, sizeof buf);
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n < 0)
-      config_error("read config file");
-    if (!n)
-      break;
-    if (out.content.size() + n > config_file_limit)
-      throw Problem(ErrorCode::Limit, "config file exceeds 256 KiB");
-    out.content.append(buf, n);
-  }
-  struct stat final_stat {};
-  if (fstat(file.fd, &final_stat) < 0)
-    config_error("stat config file");
-  if (out.content.size() != uint64_t(st.st_size) ||
-      st.st_mtim.tv_sec != final_stat.st_mtim.tv_sec ||
-      st.st_mtim.tv_nsec != final_stat.st_mtim.tv_nsec)
-    throw Problem(ErrorCode::Io, "config file changed during read");
-  out.sha256 = config_sha256(out.content);
-  return out;
-}
-
-ConfigManifest config_manifest() {
-  ConfigManifest out;
-  auto collect = [&](int dir, const std::string &name,
-                     const std::string &relpath) {
-    try {
-      auto file = read_config(dir, name, relpath);
-      out.files.push_back({relpath, file.mtime_ms, std::move(file.sha256),
-                           file.content.size()});
-    } catch (const Problem &e) {
-      if (e.code != ErrorCode::Missing && e.code != ErrorCode::Invalid &&
-          e.code != ErrorCode::Limit)
-        throw;
-    }
-  };
-  Fd root;
-  try {
-    root = config_root(false);
-  } catch (const Problem &e) {
-    if (e.code == ErrorCode::Missing)
-      return out;
-    throw;
-  }
-  for (auto name : config_names)
-    collect(root.fd, name, name);
-  try {
-    auto themes = config_directory(root.fd, "themes", false);
-    auto *stream = fdopendir(themes.fd);
-    if (!stream)
-      config_error("list config themes");
-    auto close_dir = [](DIR *dir) { closedir(dir); };
-    std::unique_ptr<DIR, decltype(close_dir)> entries(stream, close_dir);
-    themes.fd = -1; // fdopendir owns it.
-    for (;;) {
-      errno = 0;
-      auto *entry = readdir(stream);
-      if (!entry) {
-        if (errno)
-          config_error("list config themes");
-        break;
-      }
-      auto path = std::string("themes/") + entry->d_name;
-      if (allowed_config(path))
-        collect(dirfd(stream), entry->d_name, path);
-    }
-  } catch (const Problem &e) {
-    if (e.code != ErrorCode::Missing && e.code != ErrorCode::Invalid)
-      throw;
-  }
-  std::sort(out.files.begin(), out.files.end(),
-            [](const auto &a, const auto &b) { return a.relpath < b.relpath; });
-  return out;
-}
-
-bool put_config(const ConfigFilePut &m) {
-  auto [dir, name] = config_target(m.relpath, m.content.size());
-  // Serialize the compare-and-replace across daemon instances sharing this
-  // root.
-  if (flock(dir.fd, LOCK_EX) < 0)
-    config_error("lock config directory");
-  auto new_sha = config_sha256(m.content);
-  try {
-    auto old = read_config(dir.fd, name, m.relpath);
-    if (old.sha256 == new_sha)
-      return false;
-    if (old.mtime_ms > m.mtime_ms ||
-        (old.mtime_ms == m.mtime_ms && old.sha256 > new_sha))
-      return false;
-  } catch (const Problem &e) {
-    if (e.code != ErrorCode::Missing)
-      throw;
-  }
-  std::string tmp = name + ".tmp." + std::to_string(getpid());
-  if (tmp.size() > NAME_MAX)
-    tmp = ".side2.tmp." + std::to_string(getpid());
-  auto create_temp = [&] {
-    return Fd(openat(dir.fd, tmp.c_str(),
-                     O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY | O_CLOEXEC,
-                     0600));
-  };
-  Fd file = create_temp();
-  if (file.fd < 0 && errno == EEXIST) {
-    // A crashed process may have left the pid-based name behind.
-    uint64_t suffix{};
-    if (getrandom(&suffix, sizeof suffix, 0) != sizeof suffix)
-      config_error("choose temporary config name");
-    tmp = ".side2.tmp." + std::to_string(suffix);
-    file = create_temp();
-  }
-  if (file.fd < 0)
-    config_error("create temporary config file");
-  try {
-    size_t pos = 0;
-    while (pos < m.content.size()) {
-      auto n = write(file.fd, m.content.data() + pos, m.content.size() - pos);
-      if (n < 0 && errno == EINTR)
-        continue;
-      if (n <= 0)
-        config_error("write temporary config file");
-      pos += n;
-    }
-    timespec times[2]{
-        {0, UTIME_OMIT},
-        {time_t(m.mtime_ms / 1000), long(m.mtime_ms % 1000) * 1000000}};
-    if (futimens(file.fd, times) < 0 || fchmod(file.fd, 0600) < 0)
-      config_error("set config metadata");
-    struct stat st {};
-    if (fstat(file.fd, &st) < 0)
-      config_error("stat temporary config file");
-    if (file_mtime_ms(st) != m.mtime_ms)
-      throw Problem(ErrorCode::Invalid, "mtime outside filesystem range");
-    if (renameat(dir.fd, tmp.c_str(), dir.fd, name.c_str()) < 0)
-      config_error("replace config file");
-  } catch (...) {
-    unlinkat(dir.fd, tmp.c_str(), 0);
-    throw;
-  }
-  return true;
 }
 
 bool inside(const fs::path &path, const fs::path &root) {
@@ -646,235 +357,6 @@ find_transcript(const TranscriptFind &req, uint64_t earliest_ms = 0,
   return {};
 }
 
-bool is_allowed_image_path(const fs::path &real, const fs::path &home,
-                           const fs::path &tmp_root,
-                           const fs::path &var_tmp_root,
-                           const std::optional<fs::path> &cwd_root) {
-  for (const char *forbidden : {"/etc", "/proc", "/sys", "/dev"}) {
-    fs::path fp(forbidden);
-    if (real == fp || inside(real, fp))
-      return false;
-  }
-  bool in_root = inside(real, home) || inside(real, tmp_root) ||
-                 inside(real, var_tmp_root) ||
-                 (cwd_root && inside(real, *cwd_root));
-  if (!in_root)
-    return false;
-  if (inside(real, home)) {
-    static constexpr std::array<const char *, 11> sensitive = {
-        ".ssh",           ".gnupg", ".aws",    ".kube",
-        ".docker",        ".netrc", ".npmrc",  ".pypirc",
-        ".git-credentials", ".password-store", ".pki"};
-    auto rel = real.lexically_relative(home);
-    if (!rel.empty()) {
-      auto first = rel.begin()->string();
-      for (const char *s : sensitive)
-        if (first == s)
-          return false;
-    }
-    auto keyrings = home / ".local/share/keyrings";
-    if (real == keyrings || inside(real, keyrings))
-      return false;
-  }
-  return true;
-}
-
-std::string sniff_image_mime(std::string_view bytes) {
-  if (bytes.size() >= 8 &&
-      std::memcmp(bytes.data(), "\x89PNG\r\n\x1a\n", 8) == 0)
-    return "image/png";
-  if (bytes.size() >= 3 && uint8_t(bytes[0]) == 0xff &&
-      uint8_t(bytes[1]) == 0xd8 && uint8_t(bytes[2]) == 0xff)
-    return "image/jpeg";
-  if (bytes.size() >= 6 &&
-      (bytes.substr(0, 6) == "GIF87a" || bytes.substr(0, 6) == "GIF89a"))
-    return "image/gif";
-  if (bytes.size() >= 2 && bytes[0] == 'B' && bytes[1] == 'M')
-    return "image/bmp";
-  if (bytes.size() >= 12 && bytes.substr(0, 4) == "RIFF" &&
-      bytes.substr(8, 4) == "WEBP")
-    return "image/webp";
-  return {};
-}
-
-ImageData fetch_image(const ImageFetch &m) {
-  if (m.path.empty() || m.path.size() > 4096 ||
-      m.path.find('\0') != std::string::npos)
-    throw Problem(ErrorCode::Invalid, "invalid image path");
-  if (m.cwd.size() > 4096 || m.cwd.find('\0') != std::string::npos)
-    throw Problem(ErrorCode::Invalid, "invalid image cwd");
-
-  std::string raw = m.path;
-  if (raw.starts_with("file://"))
-    raw.erase(0, 7);
-  if (raw.empty())
-    throw Problem(ErrorCode::Invalid, "empty image path");
-
-  auto home = daemon_home();
-  std::error_code root_ec;
-  fs::path tmp_root = fs::canonical("/tmp", root_ec);
-  if (root_ec)
-    tmp_root = "/tmp";
-  root_ec.clear();
-  fs::path var_tmp_root = fs::canonical("/var/tmp", root_ec);
-  if (root_ec)
-    var_tmp_root = "/var/tmp";
-
-  std::optional<fs::path> cwd_root;
-  if (!m.cwd.empty()) {
-    std::error_code cwd_ec;
-    auto canon_cwd = fs::canonical(m.cwd, cwd_ec);
-    if (!cwd_ec && (canon_cwd == home || inside(canon_cwd, home) ||
-                    canon_cwd == tmp_root || inside(canon_cwd, tmp_root) ||
-                    canon_cwd == var_tmp_root ||
-                    inside(canon_cwd, var_tmp_root))) {
-      cwd_root = std::move(canon_cwd);
-    }
-  }
-
-  fs::path candidate;
-  if (raw == "~" || raw.starts_with("~/")) {
-    candidate = raw.size() > 2 ? home / raw.substr(2) : home;
-  } else {
-    fs::path p(raw);
-    if (p.is_absolute()) {
-      candidate = std::move(p);
-    } else if (!m.cwd.empty()) {
-      fs::path base(m.cwd);
-      if (!base.is_absolute())
-        throw Problem(ErrorCode::Invalid, "image cwd must be absolute");
-      candidate = base / p;
-    } else {
-      throw Problem(ErrorCode::Invalid, "image path must be absolute");
-    }
-  }
-
-  std::error_code ec;
-  auto weak = fs::weakly_canonical(candidate, ec);
-  if (ec)
-    throw Problem(ErrorCode::Invalid, "cannot resolve image path");
-  if (!is_allowed_image_path(weak, home, tmp_root, var_tmp_root, cwd_root))
-    throw Problem(ErrorCode::Invalid, "image path outside allowed roots");
-
-  auto real = fs::canonical(candidate, ec);
-  if (ec) {
-    if (ec == std::errc::no_such_file_or_directory)
-      throw Problem(ErrorCode::Missing, "image file not found");
-    if (ec == std::errc::too_many_symbolic_link_levels ||
-        ec == std::errc::not_a_directory ||
-        ec == std::errc::filename_too_long)
-      throw Problem(ErrorCode::Invalid, "invalid image path");
-    throw Problem(ErrorCode::Io,
-                  "cannot canonicalize image path: " + ec.message());
-  }
-  if (!is_allowed_image_path(real, home, tmp_root, var_tmp_root, cwd_root))
-    throw Problem(ErrorCode::Invalid, "image path outside allowed roots");
-
-  constexpr uint32_t default_image_max_bytes = 2 * 1024 * 1024;
-  constexpr uint32_t min_image_max_bytes = 1024;
-  constexpr uint32_t max_image_max_bytes = 4 * 1024 * 1024;
-  uint32_t limit = m.max_bytes == 0
-                       ? default_image_max_bytes
-                       : std::clamp(m.max_bytes, min_image_max_bytes,
-                                    max_image_max_bytes);
-
-  struct stat st {};
-  if (lstat(real.c_str(), &st) < 0) {
-    int e = errno;
-    auto code = e == ENOENT ? ErrorCode::Missing
-                : e == ELOOP || e == ENOTDIR || e == ENAMETOOLONG
-                    ? ErrorCode::Invalid
-                    : ErrorCode::Io;
-    throw Problem(code, std::string("stat image: ") + strerror(e));
-  }
-  if (!S_ISREG(st.st_mode))
-    throw Problem(ErrorCode::Invalid, "expected regular image file");
-
-  Fd fd(open(real.c_str(),
-             O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY));
-  if (fd.fd < 0) {
-    int e = errno;
-    auto code = e == ENOENT ? ErrorCode::Missing
-                : e == ELOOP || e == ENOTDIR || e == ENAMETOOLONG || e == ENXIO
-                    ? ErrorCode::Invalid
-                    : ErrorCode::Io;
-    throw Problem(code, std::string("open image: ") + strerror(e));
-  }
-  if (fstat(fd.fd, &st) < 0)
-    throw Problem(ErrorCode::Io,
-                  std::string("fstat image: ") + strerror(errno));
-  if (!S_ISREG(st.st_mode))
-    throw Problem(ErrorCode::Invalid, "expected regular image file");
-  if (st.st_size < 0 || uint64_t(st.st_size) > limit)
-    throw Problem(ErrorCode::Limit, "image file exceeds max_bytes");
-
-  std::string bytes;
-  bytes.reserve(size_t(st.st_size));
-  char buf[16384];
-  for (;;) {
-    auto n = read(fd.fd, buf, sizeof buf);
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n < 0)
-      throw Problem(ErrorCode::Io,
-                    std::string("read image: ") + strerror(errno));
-    if (n == 0)
-      break;
-    if (bytes.size() + size_t(n) > limit)
-      throw Problem(ErrorCode::Limit, "image file exceeds max_bytes");
-    bytes.append(buf, size_t(n));
-  }
-
-  auto mime = sniff_image_mime(bytes);
-  if (mime.empty())
-    throw Problem(ErrorCode::Invalid, "not a supported image file");
-
-  return ImageData{real.string(), std::move(mime), std::move(bytes),
-                   file_mtime_ms(st)};
-}
-
-enum class AutoCloseExited : uint8_t { Clean, All, Off };
-
-struct ReapConfig {
-  uint64_t dead_orphan_ttl_s{60};
-  uint64_t dead_kept_ttl_s{48 * 3600};
-  AutoCloseExited auto_close_exited{AutoCloseExited::Clean};
-  uint64_t auto_close_grace_s{5};
-};
-
-uint64_t parse_ttl_seconds(std::string_view raw, const char *name) {
-  if (raw.empty())
-    throw std::runtime_error(std::string("empty value for ") + name);
-  for (char ch : raw)
-    if (ch < '0' || ch > '9')
-      throw std::runtime_error(
-          std::string("expected non-negative integer seconds for ") + name);
-  try {
-    return std::stoull(std::string(raw));
-  } catch (const std::exception &) {
-    throw std::runtime_error(std::string("invalid seconds for ") + name);
-  }
-}
-
-AutoCloseExited parse_auto_close_mode(std::string_view raw, const char *name) {
-  std::string lower;
-  lower.reserve(raw.size());
-  for (char ch : raw)
-    lower.push_back(ch >= 'A' && ch <= 'Z' ? char(ch - 'A' + 'a') : ch);
-  if (lower == "clean")
-    return AutoCloseExited::Clean;
-  if (lower == "all")
-    return AutoCloseExited::All;
-  if (lower == "off" || lower == "none" || lower == "false" || lower == "0")
-    return AutoCloseExited::Off;
-  throw std::runtime_error(std::string("expected clean|all|off for ") + name);
-}
-
-bool is_clean_exit_status(int32_t exit_status) {
-  return exit_status == 0 || exit_status == 128 + SIGHUP ||
-         exit_status == 128 + SIGTERM;
-}
-
 struct Client {
   Fd socket;
   uint64_t cookie{};
@@ -1154,57 +636,19 @@ class Server {
                         std::chrono::system_clock::now().time_since_epoch())
                         .count());
   }
-  std::string dead_since_path() const { return state_dir + "/dead_terminals"; }
-  void load_dead_since() {
-    dead_since_ms.clear();
-    std::ifstream in(dead_since_path());
-    if (!in)
-      return;
-    uint64_t sid{}, ts{};
-    while (in >> sid >> ts)
-      if (sid && ts)
-        dead_since_ms[SessionId{sid}] = ts;
-  }
-  void save_dead_since() const {
-    auto target = dead_since_path();
-    if (dead_since_ms.empty()) {
-      std::error_code ec;
-      fs::remove(target, ec);
-      return;
-    }
-    auto tmp = target + ".tmp";
-    Fd fd(open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600));
-    if (fd.fd < 0)
-      return;
-    std::ostringstream out;
-    for (const auto &[sid, ts] : dead_since_ms)
-      out << sid.value << ' ' << ts << '\n';
-    auto s = out.str();
-    const char *p = s.data();
-    size_t rem = s.size();
-    while (rem > 0) {
-      auto n = write(fd.fd, p, rem);
-      if (n < 0 && errno == EINTR)
-        continue;
-      if (n <= 0) {
-        unlink(tmp.c_str());
-        return;
-      }
-      p += n;
-      rem -= size_t(n);
-    }
-    (void)fsync(fd.fd);
-    fd = Fd{};
-    if (rename(tmp.c_str(), target.c_str()) != 0)
-      unlink(tmp.c_str());
+  std::vector<ReapCandidate> reap_candidates() const {
+    std::vector<ReapCandidate> out;
+    out.reserve(terminals.size());
+    for (const auto &[sid, t] : terminals)
+      out.push_back({sid, t->summary.alive, t->summary.exit_status});
+    return out;
   }
   bool record_terminal_dead(SessionId sid, bool persist = true) {
     auto [it, inserted] = dead_since_ms.emplace(sid, wall_now_ms());
     if (inserted && persist)
-      save_dead_since();
+      save_dead_timestamps(state_dir, dead_since_ms);
     return inserted;
   }
-  enum class ReapPaneAction : uint8_t { None, DetachKeep, ClosePane };
   bool destroy_terminal(SessionId sid,
                         ReapPaneAction pane_action = ReapPaneAction::None,
                         bool persist_dead = true) {
@@ -1228,7 +672,7 @@ class Server {
     pending_exit.erase(sid);
     bool removed_dead = dead_since_ms.erase(sid) > 0;
     if (removed_dead && persist_dead)
-      save_dead_since();
+      save_dead_timestamps(state_dir, dead_since_ms);
     bool ws_changed = false;
     if (pane_action == ReapPaneAction::ClosePane)
       ws_changed = store.close_terminal_pane(sid);
@@ -1239,60 +683,17 @@ class Server {
     return true;
   }
   void reap_dead_terminals() {
-    if (terminals.empty())
-      return;
-    if (reap_cfg.dead_orphan_ttl_s == 0 && reap_cfg.dead_kept_ttl_s == 0 &&
-        reap_cfg.auto_close_exited == AutoCloseExited::Off)
-      return;
-    std::set<SessionId> referenced;
-    for (const auto &tab : store.workspace().tabs)
-      for (const auto &node : tab.nodes)
-        if (!node.is_split && node.kind == PaneKind::Terminal &&
-            node.session_id.value)
-          referenced.insert(node.session_id);
-    uint64_t now = wall_now_ms();
     bool dead_dirty = false;
-    std::vector<std::pair<SessionId, ReapPaneAction>> to_reap;
-    auto secs_to_ms = [](uint64_t s) -> uint64_t {
-      return s > (UINT64_MAX / 1000) ? UINT64_MAX : s * 1000;
-    };
-    for (const auto &[sid, t] : terminals) {
-      if (t->summary.alive)
-        continue;
-      auto [dit, inserted] = dead_since_ms.emplace(sid, now);
-      if (inserted)
-        dead_dirty = true;
-      if (dit->second > now + 60000) {
-        dit->second = now;
-        dead_dirty = true;
-      }
-      uint64_t age_ms = now > dit->second ? now - dit->second : 0;
-      bool is_ref = referenced.contains(sid);
-      if (!is_ref) {
-        if (reap_cfg.dead_orphan_ttl_s > 0 &&
-            age_ms >= secs_to_ms(reap_cfg.dead_orphan_ttl_s))
-          to_reap.emplace_back(sid, ReapPaneAction::None);
-        continue;
-      }
-      bool auto_close =
-          reap_cfg.auto_close_exited == AutoCloseExited::All ||
-          (reap_cfg.auto_close_exited == AutoCloseExited::Clean &&
-           is_clean_exit_status(t->summary.exit_status));
-      if (auto_close) {
-        if (age_ms >= secs_to_ms(reap_cfg.auto_close_grace_s))
-          to_reap.emplace_back(sid, ReapPaneAction::ClosePane);
-        continue;
-      }
-      if (reap_cfg.dead_kept_ttl_s > 0 &&
-          age_ms >= secs_to_ms(reap_cfg.dead_kept_ttl_s))
-        to_reap.emplace_back(sid, ReapPaneAction::DetachKeep);
-    }
-    for (const auto &[sid, action] : to_reap) {
-      if (destroy_terminal(sid, action, /*persist_dead=*/false))
+    auto to_reap =
+        plan_reap_sweep(reap_cfg, store.workspace(), reap_candidates(),
+                        dead_since_ms, wall_now_ms(), dead_dirty);
+    for (const auto &decision : to_reap) {
+      if (destroy_terminal(decision.session_id, decision.action,
+                           /*persist_dead=*/false))
         dead_dirty = true;
     }
     if (dead_dirty)
-      save_dead_since();
+      save_dead_timestamps(state_dir, dead_since_ms);
   }
   // Keep guesses outside the holder's tracker. Its registered identity is
   // authoritative and participates in stale-hook rejection.
@@ -1384,7 +785,7 @@ class Server {
               {ag.session_id, ag.harness, ag.external_session_id, cwd}))
         emit(WorkspaceStateUpdated{store.workspace()});
     } catch (const std::exception &e) {
-      std::cerr << "persist session identity: " << e.what() << '\n';
+      SIDE2_LOG_WARN("server", "persist session identity: " << e.what());
       return false;
     }
     return true;
@@ -1762,7 +1163,7 @@ class Server {
             }
             publish_proposals(b.buffer_id);
           } catch (const std::exception &e) {
-            std::cerr << "disk reconciliation: " << e.what() << '\n';
+            SIDE2_LOG_WARN("server", "disk reconciliation: " << e.what());
           }
         }
   }
@@ -2139,14 +1540,13 @@ class Server {
             return publish_agent(t);
           } else if constexpr (std::is_same_v<T, ConfigManifestGet>) {
             c.config_capable = true;
-            return config_manifest();
+            return read_config_manifest();
           } else if constexpr (std::is_same_v<T, ConfigFileGet>) {
             c.config_capable = true;
-            auto target = config_target(m.relpath);
-            return read_config(target.dir.fd, target.name, m.relpath);
+            return read_config_file(m.relpath);
           } else if constexpr (std::is_same_v<T, ConfigFilePut>) {
             c.config_capable = true;
-            if (put_config(m))
+            if (write_config_file(m))
               emit(ConfigChanged{m.relpath, m.mtime_ms});
             return Ack{};
           } else if constexpr (std::is_same_v<T, TranscriptFind>) {
@@ -2532,14 +1932,15 @@ class Server {
         struct stat st{};
         if (lstat(sock_path.c_str(), &st) == 0) {
           store.reserve_session_id(raw_id);
-          std::cerr << "side2d: failed to recover holder term-" << raw_id
-                    << " (" << sock_path << "): "
-                    << (reason.empty() ? "unavailable" : reason)
-                    << " (preserved on disk; session id reserved)\n";
+          SIDE2_LOG_WARN("holder",
+                         "side2d: failed to recover holder term-"
+                             << raw_id << " (" << sock_path << "): "
+                             << (reason.empty() ? "unavailable" : reason)
+                             << " (preserved on disk; session id reserved)");
         } else {
-          std::cerr << "side2d: skipped stale holder term-" << raw_id << " ("
-                    << sock_path << "): "
-                    << (reason.empty() ? "removed" : reason) << "\n";
+          SIDE2_LOG_INFO("holder", "side2d: skipped stale holder term-"
+                                       << raw_id << " (" << sock_path << "): "
+                                       << (reason.empty() ? "removed" : reason));
         }
       }
     }
@@ -2634,26 +2035,11 @@ public:
     watch(transcript_watcher.fd(), EPOLLIN, EPOLL_CTL_ADD);
     fleet = std::make_unique<FleetMesh>(loop.fd);
     fleet->load_default_config();
-    load_dead_since();
+    dead_since_ms = load_dead_timestamps(state_dir);
     recover_holders();
-    {
-      bool dead_dirty = false;
-      for (const auto &[sid, t] : terminals) {
-        if (!t->summary.alive)
-          dead_dirty |= record_terminal_dead(sid, false);
-      }
-      for (auto it = dead_since_ms.begin(); it != dead_since_ms.end();) {
-        auto tit = terminals.find(it->first);
-        if (tit == terminals.end() || tit->second->summary.alive) {
-          it = dead_since_ms.erase(it);
-          dead_dirty = true;
-        } else {
-          ++it;
-        }
-      }
-      if (dead_dirty)
-        save_dead_since();
-    }
+    if (reconcile_dead_timestamps(dead_since_ms, reap_candidates(),
+                                  wall_now_ms()))
+      save_dead_timestamps(state_dir, dead_since_ms);
     for (auto &s : store.list())
       if (!s.path.empty()) {
         try {
@@ -2683,7 +2069,7 @@ public:
           watcher.track(s.path, cur.text);
           lsp->sync(s.buffer_id);
         } catch (const std::exception &e) {
-          std::cerr << e.what() << '\n';
+          SIDE2_LOG_WARN("server", "startup buffer reconciliation: " << e.what());
         }
       }
   }
@@ -2864,20 +2250,31 @@ int main(int argc, char **argv) {
       reap.auto_close_grace_s =
           side2::parse_ttl_seconds(env, "SIDE2_AUTO_CLOSE_GRACE_S");
     std::string script = "lua/daemon/init.lua";
-    if (auto env = getenv("SIDE2_DAEMON_LUA"))
+    std::string script_origin = "none";
+    if (auto env = getenv("SIDE2_DAEMON_LUA")) {
       script = env;
-    else if (!std::filesystem::exists(script)) {
+      script_origin = script.empty() ? "none" : "explicit";
+    } else if (std::filesystem::exists(script)) {
+      script_origin = "cwd";
+    } else {
       auto exe_rel =
           std::filesystem::read_symlink("/proc/self/exe").parent_path() /
           script;
-      if (std::filesystem::exists(exe_rel))
+      if (std::filesystem::exists(exe_rel)) {
         script = exe_rel.string();
-      else {
+        script_origin = "exe-relative";
+      } else {
         auto emb = side2::materialize_embedded_assets();
-        if (!emb.empty())
-          script = (std::filesystem::path(emb) / script).string();
+        if (!emb.empty()) {
+          auto emb_path = std::filesystem::path(emb) / script;
+          script = emb_path.string();
+          if (std::filesystem::exists(emb_path))
+            script_origin = "embedded";
+        }
       }
     }
+    auto log_level = side2::log::current_level();
+    auto log_format = side2::log::current_format();
     auto configure = [&](std::string value) {
       auto eq = value.find('=');
       if (eq == value.npos)
@@ -2901,6 +2298,14 @@ int main(int argc, char **argv) {
       }
       if (opt == "--holders") {
         holders = true;
+        continue;
+      }
+      if (opt.starts_with("--log-level=")) {
+        log_level = side2::log::parse_level(std::string_view(opt).substr(12));
+        continue;
+      }
+      if (opt.starts_with("--log-format=")) {
+        log_format = side2::log::parse_format(std::string_view(opt).substr(13));
         continue;
       }
       if (opt.starts_with("--auto-close-exited=")) {
@@ -2927,8 +2332,13 @@ int main(int argc, char **argv) {
         throw std::runtime_error("expected value for " + opt);
       if (opt == "--socket")
         path = argv[++i];
-      else if (opt == "--daemon-lua")
+      else if (opt == "--daemon-lua") {
         script = argv[++i];
+        script_origin = script.empty() ? "none" : "explicit";
+      } else if (opt == "--log-level")
+        log_level = side2::log::parse_level(argv[++i]);
+      else if (opt == "--log-format")
+        log_format = side2::log::parse_format(argv[++i]);
       else if (opt == "--lsp-cmd")
         configure(argv[++i]);
       else if (opt == "--state-dir")
@@ -2948,6 +2358,30 @@ int main(int argc, char **argv) {
       else
         throw std::runtime_error("unknown option " + opt);
     }
+    side2::log::configure(log_level, log_format);
+    {
+      std::string resolved_path = script.empty() ? "none" : script;
+      std::string digest = "none";
+      std::error_code ec;
+      if (!script.empty() && std::filesystem::is_regular_file(script, ec) &&
+          !ec) {
+        auto canon = std::filesystem::weakly_canonical(script, ec);
+        if (!ec)
+          resolved_path = canon.string();
+        std::ifstream in(script, std::ios::binary);
+        if (in) {
+          std::string content((std::istreambuf_iterator<char>(in)), {});
+          if (!in.bad())
+            digest = side2::sha256_hex(content);
+        }
+      } else if (script_origin != "explicit") {
+        script_origin = "none";
+      }
+      SIDE2_LOG_INFO("server", "daemon lua script origin="
+                                   << script_origin
+                                   << " path=" << resolved_path
+                                   << " sha256=" << digest);
+    }
     sigset_t boot_mask;
     sigemptyset(&boot_mask);
     for (int sig : {SIGTERM, SIGINT, SIGCHLD, SIGPIPE})
@@ -2960,7 +2394,7 @@ int main(int argc, char **argv) {
     server.run();
     return 0;
   } catch (const std::exception &e) {
-    std::cerr << "side2d: " << e.what() << '\n';
+    SIDE2_LOG_ERROR("server", "side2d: " << e.what());
     return 1;
   }
 }

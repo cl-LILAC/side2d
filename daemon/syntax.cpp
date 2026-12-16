@@ -1,6 +1,6 @@
 #include "daemon/syntax.hpp"
+#include "daemon/log.hpp"
 #include "daemon/lua_daemon.hpp"
-#include <iostream>
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -303,7 +303,8 @@ BufferHighlights Syntax::highlights(const BufferSnapshot &b, uint32_t first,
         DaemonLua::color_text(extension, text.substr(pos, end-pos), pos, out.spans);
         return out;
       } catch (const std::exception &e) {
-        std::cerr << "syntax highlighter ." << extension << ": " << e.what() << '\n';
+        SIDE2_LOG_WARN("syntax",
+                       "syntax highlighter ." << extension << ": " << e.what());
         out.spans.clear();
       }
     }

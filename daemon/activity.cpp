@@ -1,9 +1,9 @@
 #include "daemon/activity.hpp"
+#include "daemon/log.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <fcntl.h>
-#include <iostream>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -124,8 +124,9 @@ void Activity::open(const std::string &daemon_path) {
   token_file = env("SIDE2_ACTIVITY_TOKEN_FILE");
   if (!url.empty() &&
       (!url.starts_with("https://") || ca.empty() || token_file.empty())) {
-    std::cerr
-        << "side2d: invalid HTTPS activity configuration, push disabled\n";
+    SIDE2_LOG_WARN(
+        "activity",
+        "side2d: invalid HTTPS activity configuration, push disabled");
     url.clear();
   }
   // The parent directory is already private and the daemon holds its lock.
@@ -254,9 +255,12 @@ pid_t push(const std::string &url, const std::string &ca,
 } // namespace
 
 void Activity::report(bool success) {
-  if (failed == success)
-    std::cerr << (success ? "side2d: activity delivery restored\n"
-                          : "side2d: activity delivery failed\n");
+  if (failed == success) {
+    if (success)
+      SIDE2_LOG_INFO("activity", "side2d: activity delivery restored");
+    else
+      SIDE2_LOG_WARN("activity", "side2d: activity delivery failed");
+  }
   failed = !success;
 }
 void Activity::publish(const std::string &json, uint64_t now) {

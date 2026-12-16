@@ -1,4 +1,5 @@
 #include "daemon/fleet.hpp"
+#include "daemon/log.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
@@ -1065,6 +1066,11 @@ struct FleetMesh::Impl {
       p.info.state = FleetPeerState::Reconnecting;
       p.next_retry_ms = now + p.backoff_ms;
       p.backoff_ms = std::min(kMaxBackoffMs, p.backoff_ms * 2);
+      if (!p.info.error.empty()) {
+        SIDE2_LOG_WARN("fleet", "peer " << p.spec.id
+                                        << " disconnected, reconnecting: "
+                                        << p.info.error);
+      }
     } else {
       p.info.state = FleetPeerState::Disconnected;
       p.next_retry_ms = 0;
@@ -1117,6 +1123,9 @@ struct FleetMesh::Impl {
     p.ping_waiting = false;
     p.next_ping_ms = p.ping_supported ? now : 0;
     p.dirty = true;
+    SIDE2_LOG_INFO("fleet", "peer " << p.spec.id << " connected via "
+                                    << p.info.transport << " ("
+                                    << p.info.active_target << ")");
 
     // Kick off an immediate heartbeat ping so rtt_ms is measured right away.
     if (p.ping_supported)
