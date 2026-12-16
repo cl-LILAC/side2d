@@ -16,7 +16,7 @@ def run(daemon):
             "side2_terminal_read","side2_list_terminals","side2_terminal_send",
             "side2_register_session","side2_list_spaces","side2_create_space",
             "side2_create_tab","side2_split_pane","side2_close_tab",
-            "side2_close_pane","side2_rename_terminal","list_buffers"
+            "side2_close_pane","side2_rename_terminal","side2_fleet_status","list_buffers"
         },names
         path=root/"source.txt"
         path.write_text("zero\nαβfunction\n")

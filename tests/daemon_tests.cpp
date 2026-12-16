@@ -2554,7 +2554,8 @@ void agent_status(Fixture &f) {
     sa << in_a.rdbuf();
     check(sc.str().find("\"side2\"") != std::string::npos &&
               sx.str().find("[mcp_servers.side2]") != std::string::npos &&
-              sx.str().find("env_vars = [\"XDG_RUNTIME_DIR\"]") != std::string::npos &&
+              sx.str().find("env_vars = [\"XDG_RUNTIME_DIR\"") != std::string::npos &&
+              sx.str().find("\"SIDE2_MCP_PROFILE\"") != std::string::npos &&
               sa.str().find("\"side2\"") != std::string::npos,
           "mcp-install wrote valid claude, codex & agy entries");
   }

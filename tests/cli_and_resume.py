@@ -81,7 +81,7 @@ def main(daemon_path):
 
             codex_config = tmp / "config.toml"
             run_ctl(ctl, sock, "mcp-install", "codex", "--config-path", codex_config)
-            forwarded = 'env_vars = ["XDG_RUNTIME_DIR"]\n'
+            forwarded = 'env_vars = ["XDG_RUNTIME_DIR", "SIDE2_SOCKET", "SIDE2_SESSION_ID", "SIDE2_MCP_PROFILE", "SIDE2_MCP_TOKEN_FILE"]\n'
             generated = codex_config.read_text()
             assert generated.count(forwarded) == 1
             legacy = generated.replace(forwarded, "").replace("[mcp_servers.side2]", "[mcp_servers.side2] # local")

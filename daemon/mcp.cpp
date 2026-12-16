@@ -99,7 +99,169 @@ bool is_fleet_routable(std::string_view name) {
          name == "side2_close_tab" || name == "side2_close_pane" ||
          name == "side2_list_terminals" || name == "side2_terminal_read" ||
          name == "side2_terminal_send" || name == "side2_register_session" ||
-         name == "side2_rename_terminal";
+         name == "side2_rename_terminal" || name == "side2_fleet_status";
+}
+
+void require_scope(const CallerContext &caller, uint64_t required,
+                   std::string_view action) {
+  if (!has_scopes(caller, required)) {
+    throw PermissionDenied("permission_denied: " + std::string(action) +
+                           " requires scope " + format_scopes(required));
+  }
+}
+
+template <typename Container>
+bool id_container_contains(const Container &c, uint64_t needle) {
+  for (const auto &v : c) {
+    if constexpr (requires { v.value; }) {
+      if (v.value == needle)
+        return true;
+    } else {
+      if (uint64_t(v) == needle)
+        return true;
+    }
+  }
+  return false;
+}
+
+template <typename Container>
+bool host_container_contains(const Container &c, std::string_view id,
+                             std::string_view label) {
+  auto low_id = lower_str(trim_str(id));
+  auto low_lbl = lower_str(trim_str(label));
+  for (const auto &v : c) {
+    auto entry = lower_str(trim_str(v));
+    if (entry.empty())
+      continue;
+    if ((!low_id.empty() && entry == low_id) ||
+        (!low_lbl.empty() && entry == low_lbl))
+      return true;
+  }
+  return false;
+}
+
+template <typename Ctx>
+bool has_space_constraint(const Ctx &caller, const McpConstraints &extra) {
+  if (!extra.allowed_space_ids.empty())
+    return true;
+  if constexpr (requires { caller.allowed_space_ids; }) {
+    if (!caller.allowed_space_ids.empty())
+      return true;
+  }
+  if constexpr (requires { caller.constraints.allowed_space_ids; }) {
+    if (!caller.constraints.allowed_space_ids.empty())
+      return true;
+  }
+  return false;
+}
+
+template <typename Ctx>
+bool is_space_allowed(const Ctx &caller, const McpConstraints &extra,
+                      uint64_t space_id) {
+  if (!extra.allowed_space_ids.empty() &&
+      !id_container_contains(extra.allowed_space_ids, space_id))
+    return false;
+  if constexpr (requires { caller.allowed_space_ids; }) {
+    if (!caller.allowed_space_ids.empty() &&
+        !id_container_contains(caller.allowed_space_ids, space_id))
+      return false;
+  }
+  if constexpr (requires { caller.constraints.allowed_space_ids; }) {
+    if (!caller.constraints.allowed_space_ids.empty() &&
+        !id_container_contains(caller.constraints.allowed_space_ids, space_id))
+      return false;
+  }
+  return true;
+}
+
+template <typename Ctx>
+bool has_session_constraint(const Ctx &caller, const McpConstraints &extra) {
+  if (!extra.allowed_session_ids.empty())
+    return true;
+  if constexpr (requires { caller.allowed_session_ids; }) {
+    if (!caller.allowed_session_ids.empty())
+      return true;
+  }
+  if constexpr (requires { caller.constraints.allowed_session_ids; }) {
+    if (!caller.constraints.allowed_session_ids.empty())
+      return true;
+  }
+  return false;
+}
+
+template <typename Ctx>
+bool is_session_allowed(const Ctx &caller, const McpConstraints &extra,
+                        uint64_t session_id) {
+  if (!extra.allowed_session_ids.empty() &&
+      !id_container_contains(extra.allowed_session_ids, session_id))
+    return false;
+  if constexpr (requires { caller.allowed_session_ids; }) {
+    if (!caller.allowed_session_ids.empty() &&
+        !id_container_contains(caller.allowed_session_ids, session_id))
+      return false;
+  }
+  if constexpr (requires { caller.constraints.allowed_session_ids; }) {
+    if (!caller.constraints.allowed_session_ids.empty() &&
+        !id_container_contains(caller.constraints.allowed_session_ids,
+                               session_id))
+      return false;
+  }
+  return true;
+}
+
+template <typename Ctx>
+bool has_host_constraint(const Ctx &caller, const McpConstraints &extra) {
+  if (!extra.allowed_hosts.empty())
+    return true;
+  if constexpr (requires { caller.allowed_hosts; }) {
+    if (!caller.allowed_hosts.empty())
+      return true;
+  }
+  if constexpr (requires { caller.constraints.allowed_hosts; }) {
+    if (!caller.constraints.allowed_hosts.empty())
+      return true;
+  }
+  return false;
+}
+
+template <typename Ctx>
+bool is_host_allowed(const Ctx &caller, const McpConstraints &extra,
+                     std::string_view host_id,
+                     std::string_view host_label = {}) {
+  if (!extra.allowed_hosts.empty() &&
+      !host_container_contains(extra.allowed_hosts, host_id, host_label))
+    return false;
+  if constexpr (requires { caller.allowed_hosts; }) {
+    if (!caller.allowed_hosts.empty() &&
+        !host_container_contains(caller.allowed_hosts, host_id, host_label))
+      return false;
+  }
+  if constexpr (requires { caller.constraints.allowed_hosts; }) {
+    if (!caller.constraints.allowed_hosts.empty() &&
+        !host_container_contains(caller.constraints.allowed_hosts, host_id,
+                                 host_label))
+      return false;
+  }
+  return true;
+}
+
+uint64_t required_scope_for_routed_tool(std::string_view name) {
+  if (name == "side2_list_terminals")
+    return Scope::TermMeta;
+  if (name == "side2_terminal_read")
+    return Scope::TermRead;
+  if (name == "side2_terminal_send")
+    return Scope::TermWrite;
+  if (name == "side2_list_spaces")
+    return Scope::WorkspaceRead;
+  if (name == "side2_fleet_status")
+    return Scope::FleetRead;
+  if (name == "side2_create_space" || name == "side2_create_tab" ||
+      name == "side2_split_pane" || name == "side2_close_tab" ||
+      name == "side2_close_pane" || name == "side2_rename_terminal" ||
+      name == "side2_register_session")
+    return Scope::WorkspaceWrite;
+  return Scope::All;
 }
 std::string command_title_hint(const std::string &cmd) {
   auto t = trim_str(cmd);
@@ -493,7 +655,12 @@ Json builtin_specs() {
               {{"session_id", num},
                {"name", str},
                {"host", str}},
-              {"session_id"})});
+              {"session_id"}),
+       schema("side2_fleet_status",
+              "Return the live SIDE2 mesh MCP directory: local host, daemon "
+              "ID, capabilities, custom Lua tools, and Fleet peer summaries. "
+              "Optional host routes via the Fleet peer mesh.",
+              {{"host", str}})});
 }
 } // namespace
 Mcp::Mcp(DaemonId id, Call call, Emit emit, bool allow, std::string file,
@@ -522,6 +689,52 @@ Json Mcp::tools() const {
   for (auto &spec : lua.list(false))
     out.push_back(spec);
   return out;
+}
+Json Mcp::resources() const {
+  auto out = lua.list(true);
+  out.push_back(
+      {{"uri", "side2://fleet/mcp-directory"},
+       {"name", "Fleet MCP Directory"},
+       {"description",
+        "Live SIDE2 mesh MCP directory: local host, capabilities, custom Lua "
+        "tools, and Fleet peers."},
+       {"mimeType", "application/json"}});
+  return out;
+}
+Json Mcp::fleet_directory_json(const CallerContext &caller,
+                               const McpConstraints &constraints) const {
+  require_scope(caller, Scope::FleetRead, "side2_fleet_status");
+  std::string local_label =
+      host_ops.local_host_label ? host_ops.local_host_label() : "local";
+  Json custom_tools = array();
+  for (const auto &spec : lua.list(false)) {
+    if (spec.is_object() && spec.contains("name") && spec["name"].is_string()) {
+      auto tname = spec["name"].get<std::string>();
+      if (!tname.empty())
+        custom_tools.push_back(std::move(tname));
+    }
+  }
+  Json peers = array();
+  if (host_ops.list_fleet_peers) {
+    for (const auto &fp : host_ops.list_fleet_peers().peers) {
+      if (!is_host_allowed(caller, constraints, fp.id, fp.label))
+        continue;
+      peers.push_back({{"id", fp.id},
+                       {"label", fp.label},
+                       {"state", fleet_state_name(fp.state)},
+                       {"transport", fp.transport},
+                       {"active_target", fp.active_target},
+                       {"rtt_ms", fp.rtt_ms},
+                       {"error", fp.error},
+                       {"terminal_count", fp.terminals.size()},
+                       {"capabilities", fp.capabilities}});
+    }
+  }
+  return {{"local_host", std::move(local_label)},
+          {"daemon_id", std::to_string(daemon.value)},
+          {"allow_terminal_read", allow_terminal},
+          {"custom_lua_tools", std::move(custom_tools)},
+          {"peers", std::move(peers)}};
 }
 PromptListing Mcp::prompts() const {
   PromptListing out;
@@ -579,9 +792,28 @@ Json Mcp::access(std::string_view op, const Json &arg) {
   }
   return values;
 }
-Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
+Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
+               const CallerContext &caller, const McpConstraints &constraints) {
+  auto check_session_access = [&](SessionId sid, std::string_view action) {
+    if (!is_session_allowed(caller, constraints, sid.value))
+      throw PermissionDenied("permission_denied: " + std::string(action) +
+                             " denied for session " +
+                             std::to_string(sid.value));
+    if (has_space_constraint(caller, constraints)) {
+      auto ws = std::get<WorkspaceState>(call(WorkspaceGet{}));
+      auto loc = find_session_loc(ws, sid);
+      if (!loc ||
+          !is_space_allowed(caller, constraints, loc->tab->space_id.value))
+        throw PermissionDenied("permission_denied: " + std::string(action) +
+                               " denied outside allowed spaces");
+    }
+  };
   BufferId id{a.value("buffer_id", context.buffer_id.value)};
+  if (name == "side2_fleet_status") {
+    return fleet_directory_json(caller, constraints);
+  }
   if (name == "side2_read_buffer") {
+    require_scope(caller, Scope::BufferRead, name);
     auto b = std::get<BufferSnapshot>(call(BufferGet{id}));
     uint64_t start = 0, end = 0;
     if (context.buffer_id == id && boundary(b.text, context.selection_start) &&
@@ -615,6 +847,7 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
             {"selection", selection}};
   }
   if (name == "side2_propose_edit") {
+    require_scope(caller, Scope::BufferPropose, name);
     BufferProposeDiff req{
         id, {a.at("base_rev").get<uint64_t>()}, a.at("label"), {}};
     for (auto &h : a.at("hunks"))
@@ -624,6 +857,7 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
     return {{"proposal_id", p.proposal_id}, {"hunks", p.hunks.size()}};
   }
   if (name == "side2_workspace_context") {
+    require_scope(caller, Scope::WorkspaceRead, name);
     auto dir = std::filesystem::current_path().string();
     std::string path;
     uint64_t cursor = 0;
@@ -657,6 +891,7 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
             {"git_status", git}};
   }
   if (name == "side2_navigate") {
+    require_scope(caller, Scope::BufferWrite, name);
     auto b = std::get<BufferSnapshot>(call(BufferOpen{a.at("path")}));
     auto p = std::get<BufferOffset>(call(
         BufferPosition{b.buffer_id, a.value("line", 1u), a.value("col", 1u)}));
@@ -671,6 +906,7 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
     return {{"buffer_id", b.buffer_id.value}, {"cursor_byte_offset", p.offset}};
   }
   if (name == "side2_annotate") {
+    require_scope(caller, Scope::BufferWrite, name);
     auto b = std::get<BufferSnapshot>(call(BufferGet{id}));
     uint32_t line = a.at("line");
     auto text = a.value("text", std::string());
@@ -688,9 +924,11 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
     return {{"count", items.size()}};
   }
   if (name == "side2_terminal_read") {
+    require_scope(caller, Scope::TermRead, name);
     if (!allow_terminal)
-      throw std::runtime_error("permission_denied");
+      throw PermissionDenied("permission_denied: terminal read disabled by daemon");
     SessionId sid{a.at("session_id")};
+    check_session_access(sid, name);
     auto n = std::clamp(a.value("max_rows", 32u), 1u, 128u);
     auto screen = std::get<TerminalFrame>(call(TerminalAttach{sid, {}}));
     auto count =
@@ -714,6 +952,7 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
             {"blocks", blocks}};
   }
   if (name == "side2_list_terminals") {
+    require_scope(caller, Scope::TermMeta, name);
     auto list = std::get<TerminalListing>(call(TerminalList{}));
     auto agents = std::get<AgentStatusListing>(call(AgentStatusList{}));
     auto ws = std::get<WorkspaceState>(call(WorkspaceGet{}));
@@ -752,22 +991,35 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
       }
     }
     Json out = array();
+    const bool space_constrained = has_space_constraint(caller, constraints);
+    uint64_t visible_focused = 0;
     for (const auto &t : list.terminals) {
+      if (!is_session_allowed(caller, constraints, t.session_id.value))
+        continue;
+      auto loc_it = loc_map.find(t.session_id);
+      if (space_constrained) {
+        if (loc_it == loc_map.end() ||
+            !is_space_allowed(caller, constraints,
+                              loc_it->second.space_id.value))
+          continue;
+      }
+      if (t.session_id == context.session_id)
+        visible_focused = context.session_id.value;
       Json item = {{"session_id", t.session_id.value},
                    {"cols", t.cols},
                    {"rows", t.rows},
                    {"alive", t.alive},
                    {"exit_status", t.exit_status}};
-      if (auto it = loc_map.find(t.session_id); it != loc_map.end()) {
-        item["space_id"] = it->second.space_id.value;
-        item["space_name"] = it->second.space_name;
-        item["tab_id"] = it->second.tab_id.value;
-        item["tab_title"] = it->second.tab_title;
-        if (!it->second.pane_name.empty())
-          item["pane_name"] = it->second.pane_name;
-        item["cwd"] = it->second.cwd;
-        if (!it->second.template_name.empty())
-          item["template"] = it->second.template_name;
+      if (loc_it != loc_map.end()) {
+        item["space_id"] = loc_it->second.space_id.value;
+        item["space_name"] = loc_it->second.space_name;
+        item["tab_id"] = loc_it->second.tab_id.value;
+        item["tab_title"] = loc_it->second.tab_title;
+        if (!loc_it->second.pane_name.empty())
+          item["pane_name"] = loc_it->second.pane_name;
+        item["cwd"] = loc_it->second.cwd;
+        if (!loc_it->second.template_name.empty())
+          item["template"] = loc_it->second.template_name;
       }
       if (auto it = status_map.find(t.session_id); it != status_map.end()) {
         item["agent_status"] = {
@@ -785,13 +1037,17 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
       }
       out.push_back(std::move(item));
     }
-    return {{"focused_session_id", context.session_id.value},
+    if (!space_constrained && !has_session_constraint(caller, constraints))
+      visible_focused = context.session_id.value;
+    return {{"focused_session_id", visible_focused},
             {"terminals", std::move(out)}};
   }
   if (name == "side2_terminal_send") {
+    require_scope(caller, Scope::TermWrite, name);
     SessionId sid{a.at("session_id").get<uint64_t>()};
     if (!sid.value)
       throw Problem(ErrorCode::Invalid, "missing session_id");
+    check_session_access(sid, name);
     std::string text = a.at("text").get<std::string>();
     if (!valid_utf8(text) || text.size() > 65536)
       throw Problem(ErrorCode::Invalid, "invalid or oversized terminal text");
@@ -833,11 +1089,13 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
             {"submitted", submit}};
   }
   if (name == "side2_register_session") {
+    require_scope(caller, Scope::WorkspaceWrite, name);
     uint64_t default_sid =
         caller_sid.value ? caller_sid.value : context.session_id.value;
     SessionId sid{a.value("session_id", default_sid)};
     if (!sid.value)
       throw Problem(ErrorCode::Invalid, "missing session_id");
+    check_session_access(sid, name);
     call(TerminalSessionRegister{sid, a.at("harness"),
                                  a.at("external_session_id"),
                                  a.value("cwd", std::string())});
@@ -862,6 +1120,7 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
     return std::get<TabState>(call(req));
   };
   if (name == "side2_list_spaces") {
+    require_scope(caller, Scope::WorkspaceRead, name);
     auto ws = std::get<WorkspaceState>(call(WorkspaceGet{}));
     auto list = std::get<TerminalListing>(call(TerminalList{}));
     auto agents = std::get<AgentStatusListing>(call(AgentStatusList{}));
@@ -875,8 +1134,14 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
     for (const auto &t : ws.tabs)
       tab_map[t.tab_id] = &t;
 
+    const bool sess_constrained = has_session_constraint(caller, constraints);
     Json spaces_json = array();
+    uint64_t visible_active_space = 0;
     for (const auto &sp : ws.spaces) {
+      if (!is_space_allowed(caller, constraints, sp.space_id.value))
+        continue;
+      if (sp.space_id == ws.active_space_id)
+        visible_active_space = ws.active_space_id.value;
       Json tabs_json = array();
       std::set<TabId> seen_tabs;
       auto emit_tab = [&](const TabState &t) {
@@ -884,6 +1149,9 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
         for (uint32_t i = 0; i < t.nodes.size(); ++i) {
           const auto &n = t.nodes[i];
           if (n.is_split)
+            continue;
+          if (n.kind == PaneKind::Terminal && sess_constrained &&
+              !is_session_allowed(caller, constraints, n.session_id.value))
             continue;
           Json p = {{"leaf_index", i}, {"kind", pane_kind_name(n.kind)}};
           if (n.kind == PaneKind::Terminal) {
@@ -935,8 +1203,10 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
     }
 
     Json fleet_json = array();
-    if (host_ops.list_fleet_peers) {
+    if (host_ops.list_fleet_peers && has_scopes(caller, Scope::FleetRead)) {
       for (const auto &fp : host_ops.list_fleet_peers().peers) {
+        if (!is_host_allowed(caller, constraints, fp.id, fp.label))
+          continue;
         fleet_json.push_back({{"id", fp.id},
                               {"label", fp.label},
                               {"state", fleet_state_name(fp.state)},
@@ -945,14 +1215,23 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
                               {"active_target", fp.active_target}});
       }
     }
+    uint64_t visible_focused =
+        (!sess_constrained ||
+         is_session_allowed(caller, constraints, context.session_id.value))
+            ? context.session_id.value
+            : 0;
     return {{"host", local_label()},
-            {"active_space_id", ws.active_space_id.value},
+            {"active_space_id", visible_active_space},
             {"caller_session_id", caller_sid.value},
-            {"focused_session_id", context.session_id.value},
+            {"focused_session_id", visible_focused},
             {"spaces", std::move(spaces_json)},
             {"fleet_hosts", std::move(fleet_json)}};
   }
   if (name == "side2_create_space") {
+    require_scope(caller, Scope::WorkspaceWrite, name);
+    if (has_space_constraint(caller, constraints))
+      throw PermissionDenied(
+          "permission_denied: side2_create_space denied for space-constrained caller");
     std::string sp_name = trim_str(a.at("name").get<std::string>());
     if (sp_name.empty() || sp_name.size() > 128 || !valid_utf8(sp_name))
       throw Problem(ErrorCode::Invalid,
@@ -964,6 +1243,8 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
                    !a["command"].get<std::string>().empty();
     std::string tpl = a.value("template", std::string(has_argv || has_cmd ? "" : "shell"));
     bool make_tab = has_argv || has_cmd || (tpl != "none");
+    if (make_tab)
+      require_scope(caller, Scope::TermLifecycle, name);
 
     std::optional<PreparedPane> pane;
     if (make_tab) {
@@ -1005,6 +1286,14 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
     }
   }
   if (name == "side2_create_tab") {
+    require_scope(caller, Scope::WorkspaceWrite, name);
+    bool req_path = a.contains("path") && !a["path"].is_null() &&
+                    !a["path"].get<std::string>().empty();
+    std::string req_kind = a.value("kind", std::string(req_path ? "editor" : "terminal"));
+    if (req_kind == "editor")
+      require_scope(caller, Scope::BufferWrite, name);
+    else
+      require_scope(caller, Scope::TermLifecycle, name);
     auto ws = std::get<WorkspaceState>(call(WorkspaceGet{}));
     bool focus = a.value("focus", false);
     SpaceId target_space{};
@@ -1016,6 +1305,8 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
       const auto *sp = find_space(ws, target_space);
       if (!sp)
         throw Problem(ErrorCode::Missing, "unknown space_id");
+      if (!is_space_allowed(caller, constraints, target_space.value))
+        throw PermissionDenied("permission_denied: space_id not allowed");
       target_space_name = sp->name;
       fallback_cwd = sp->cwd;
     } else if (a.contains("space_name") && !a["space_name"].is_null() &&
@@ -1024,6 +1315,8 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
       const auto *sp = find_space_by_name(ws, sname);
       if (!sp)
         throw Problem(ErrorCode::Missing, "unknown space_name: " + sname);
+      if (!is_space_allowed(caller, constraints, sp->space_id.value))
+        throw PermissionDenied("permission_denied: space not allowed");
       target_space = sp->space_id;
       target_space_name = sp->name;
       fallback_cwd = sp->cwd;
@@ -1041,12 +1334,17 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
           target_space = ws.spaces.front().space_id;
       }
       if (target_space.value) {
+        if (!is_space_allowed(caller, constraints, target_space.value))
+          throw PermissionDenied("permission_denied: target space not allowed");
         if (const auto *sp = find_space(ws, target_space)) {
           target_space_name = sp->name;
           if (fallback_cwd.empty())
             fallback_cwd = sp->cwd;
         }
       } else {
+        if (has_space_constraint(caller, constraints))
+          throw PermissionDenied(
+              "permission_denied: cannot create default space under space constraint");
         std::string init_cwd =
             validate_dir_cwd(a.value("cwd", std::string()), "");
         auto sp = do_create_space(SpaceCreate{"default", init_cwd, {}, ""},
@@ -1092,6 +1390,14 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
     }
   }
   if (name == "side2_split_pane") {
+    require_scope(caller, Scope::WorkspaceWrite, name);
+    bool req_path = a.contains("path") && !a["path"].is_null() &&
+                    !a["path"].get<std::string>().empty();
+    std::string req_kind = a.value("kind", std::string(req_path ? "editor" : "terminal"));
+    if (req_kind == "editor")
+      require_scope(caller, Scope::BufferWrite, name);
+    else
+      require_scope(caller, Scope::TermLifecycle, name);
     auto ws = std::get<WorkspaceState>(call(WorkspaceGet{}));
     bool focus = a.value("focus", false);
     const TabState *tab = nullptr;
@@ -1100,6 +1406,8 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
 
     if (a.contains("session_id") && !a["session_id"].is_null()) {
       SessionId sid{a.at("session_id").get<uint64_t>()};
+      if (!is_session_allowed(caller, constraints, sid.value))
+        throw PermissionDenied("permission_denied: session_id not allowed");
       auto loc = find_session_loc(ws, sid);
       if (!loc)
         throw Problem(ErrorCode::Missing, "unknown terminal session_id in tabs");
@@ -1137,6 +1445,9 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
         throw Problem(ErrorCode::Missing, "no tab available to split");
       target_idx = tab->active_leaf;
     }
+
+    if (!is_space_allowed(caller, constraints, tab->space_id.value))
+      throw PermissionDenied("permission_denied: target tab space not allowed");
 
     if (tab->nodes.empty())
       throw Problem(ErrorCode::Invalid, "tab has no layout nodes");
@@ -1223,6 +1534,7 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
     }
   }
   if (name == "side2_close_tab") {
+    require_scope(caller, Scope::WorkspaceWrite, name);
     TabId tid{a.at("tab_id").get<uint64_t>()};
     if (!tid.value)
       throw Problem(ErrorCode::Invalid, "missing tab_id");
@@ -1232,10 +1544,17 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
     if (!tab)
       throw Problem(ErrorCode::Missing, "unknown tab_id");
     SpaceId sid = tab->space_id;
+    if (!is_space_allowed(caller, constraints, sid.value))
+      throw PermissionDenied("permission_denied: tab space not allowed");
     std::vector<SessionId> term_sids;
     for (const auto &n : tab->nodes)
       if (!n.is_split && n.kind == PaneKind::Terminal && n.session_id.value)
         term_sids.push_back(n.session_id);
+    if (terminate && !term_sids.empty())
+      require_scope(caller, Scope::TermLifecycle, name);
+    for (auto tsid : term_sids)
+      if (!is_session_allowed(caller, constraints, tsid.value))
+        throw PermissionDenied("permission_denied: tab contains disallowed session");
     call(TabClose{tid});
     Json closed = array();
     if (terminate) {
@@ -1250,6 +1569,7 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
             {"closed_sessions", std::move(closed)}};
   }
   if (name == "side2_close_pane") {
+    require_scope(caller, Scope::WorkspaceWrite, name);
     bool has_sid = a.contains("session_id") && !a["session_id"].is_null();
     bool has_tid = a.contains("tab_id") && !a["tab_id"].is_null();
     if (!has_sid && !has_tid)
@@ -1282,6 +1602,14 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
                                : SessionId{};
     SpaceId space_id = tab->space_id;
     TabId tab_id = tab->tab_id;
+    if (!is_space_allowed(caller, constraints, space_id.value))
+      throw PermissionDenied("permission_denied: pane space not allowed");
+    if (closed_sid.value) {
+      if (!is_session_allowed(caller, constraints, closed_sid.value))
+        throw PermissionDenied("permission_denied: pane session not allowed");
+      if (terminate)
+        require_scope(caller, Scope::TermLifecycle, name);
+    }
     if (tab->nodes.size() == 1) {
       call(TabClose{tab_id});
       if (terminate && closed_sid.value)
@@ -1362,10 +1690,12 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
             {"remaining_leaves", remaining}};
   }
   if (name == "side2_rename_terminal") {
+    require_scope(caller, Scope::WorkspaceWrite, name);
     uint64_t sid = a.at("session_id").get<uint64_t>();
     std::string new_name = trim_str(a.value("name", std::string()));
     if (!sid)
       throw Problem(ErrorCode::Invalid, "session_id must be positive");
+    check_session_access(SessionId{sid}, name);
     if (new_name.size() > 256 || !valid_utf8(new_name))
       throw Problem(ErrorCode::Invalid, "invalid terminal name");
     call(TerminalRename{SessionId{sid}, new_name});
@@ -1373,6 +1703,12 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid) {
             {"session_id", sid},
             {"name", new_name}};
   }
+  if (caller.scopes != Scope::All &&
+      (has_space_constraint(caller, constraints) ||
+       has_session_constraint(caller, constraints) ||
+       !has_scopes(caller, Scope::WorkspaceRead)))
+    throw PermissionDenied("permission_denied: custom Lua tool '" + name +
+                           "' denied for attenuated caller");
   return lua.call(false, name, a);
 }
 void Mcp::finish(uint64_t id, std::string status, int choice,
@@ -1429,6 +1765,13 @@ void Mcp::event(const Message &m) {
 }
 void Mcp::rpc(uint64_t owner, SessionId caller_sid, const std::string &wire,
               Reply reply) {
+  CallerContext default_caller;
+  default_caller.scopes = default_scopes_from_env("SIDE2_MCP_DEFAULT_SCOPES");
+  rpc(owner, caller_sid, default_caller, wire, std::move(reply));
+}
+void Mcp::rpc(uint64_t owner, SessionId caller_sid, const CallerContext &caller,
+              const std::string &wire, Reply reply,
+              const McpConstraints &constraints) {
   Json id = nullptr;
   bool tool_call = false;
   try {
@@ -1468,14 +1811,22 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const std::string &wire,
     else if (method == "tools/list")
       data = {{"tools", tools()}};
     else if (method == "resources/list")
-      data = {{"resources", lua.list(true)}};
+      data = {{"resources", resources()}};
     else if (method == "resources/read") {
       auto uri = params.at("uri").get<std::string>();
-      auto value = lua.call(true, uri, params);
-      data = {{"contents", Json::array({{{"uri", uri},
-                                         {"text", value.is_string()
-                                                      ? value.get<std::string>()
-                                                      : value.dump()}}})}};
+      if (uri == "side2://fleet/mcp-directory") {
+        auto dir = fleet_directory_json(caller, constraints);
+        data = {{"contents",
+                 Json::array({{{"uri", uri},
+                               {"mimeType", "application/json"},
+                               {"text", dir.dump()}}})}};
+      } else {
+        auto value = lua.call(true, uri, params);
+        data = {{"contents", Json::array({{{"uri", uri},
+                                           {"text", value.is_string()
+                                                        ? value.get<std::string>()
+                                                        : value.dump()}}})}};
+      }
     } else if (method == "tools/call") {
       tool_call = true;
       auto name = params.at("name").get<std::string>();
@@ -1493,6 +1844,11 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const std::string &wire,
                                      : (lower_str(host) == "local" ||
                                         lower_str(host) == "localhost");
           if (!is_local) {
+            require_scope(caller, Scope::FleetRoute, name);
+            require_scope(caller, required_scope_for_routed_tool(name), name);
+            if (!is_host_allowed(caller, constraints, host))
+              throw PermissionDenied("permission_denied: host '" + host +
+                                     "' not allowed");
             if (!host_ops.call_fleet_peer)
               throw Problem(ErrorCode::Io, "fleet routing unavailable");
             Json fwd_args = args;
@@ -1557,6 +1913,12 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const std::string &wire,
         }
       }
       if (name == "side2_ask_user") {
+        if (!has_scopes(caller, Scope::PromptRead) &&
+            !has_scopes(caller, Scope::PromptAnswer) &&
+            !has_scopes(caller, Scope::TermWrite))
+          throw PermissionDenied(
+              "permission_denied: side2_ask_user requires prompt:read, "
+              "prompt:answer, or term:write");
         auto question = args.at("question").get<std::string>();
         auto options = args.at("options").get<std::vector<std::string>>();
         if (question.empty() || question.size() > 4096 || options.empty() ||
@@ -1569,6 +1931,18 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const std::string &wire,
             caller_sid.value ? caller_sid.value : context.session_id.value;
         SessionId sid{args.value("session_id", default_sid)};
         if (sid.value) {
+          if (!is_session_allowed(caller, constraints, sid.value))
+            throw PermissionDenied(
+                "permission_denied: side2_ask_user denied for session " +
+                std::to_string(sid.value));
+          if (has_space_constraint(caller, constraints)) {
+            auto ws = std::get<WorkspaceState>(call(WorkspaceGet{}));
+            auto loc = find_session_loc(ws, sid);
+            if (!loc || !is_space_allowed(caller, constraints,
+                                          loc->tab->space_id.value))
+              throw PermissionDenied(
+                  "permission_denied: side2_ask_user denied outside allowed spaces");
+          }
           auto terms = std::get<TerminalListing>(call(TerminalList{}));
           if (std::none_of(terms.terminals.begin(), terms.terminals.end(),
                            [&](auto &t) { return t.session_id == sid; }))
@@ -1579,7 +1953,7 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const std::string &wire,
         emit(p);
         return;
       }
-      data = result(tool(name, args, caller_sid));
+      data = result(tool(name, args, caller_sid, caller, constraints));
     } else {
       reply(response(id, {{"code", -32601}, {"message", "Method not found"}},
                      true));
@@ -1592,10 +1966,13 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const std::string &wire,
   } catch (const std::exception &e) {
     if (tool_call) {
       auto p = dynamic_cast<const Problem *>(&e);
-      auto code = p && p->code == ErrorCode::RevisionConflict
+      auto pd = dynamic_cast<const PermissionDenied *>(&e);
+      std::string_view msg = e.what();
+      bool denied = pd != nullptr || msg == "permission_denied" ||
+                    msg.starts_with("permission_denied:");
+      auto code = denied ? "permission_denied"
+                  : (p && p->code == ErrorCode::RevisionConflict)
                       ? "revision_conflict"
-                  : std::string_view(e.what()) == "permission_denied"
-                      ? "permission_denied"
                       : "tool_error";
       reply(
           response(id, result({{"error", code}, {"message", e.what()}}, true)));
