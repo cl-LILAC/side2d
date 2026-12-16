@@ -179,6 +179,37 @@ bool is_question_counter_line(std::string_view line) {
          std::isspace(static_cast<unsigned char>(line[i]));
 }
 
+bool starts_with_braille_spinner(std::string_view s);
+
+bool is_live_interrupt_status_line(std::string_view line,
+                                   bool above_upper_rule) {
+  if (!contains_ci(line, "esc to interrupt"))
+    return false;
+  if (!above_upper_rule)
+    return true;
+  // Above the upper input rule, real Codex/Claude status lines end with
+  // `esc to interrupt)` or `esc to interrupt` (never inside quoted prose like
+  // `'... (13m 12s • esc to interrupt)'`) and start with a status/spinner glyph.
+  auto trimmed = trim(line);
+  auto low = to_lower(trimmed);
+  if (!low.ends_with("esc to interrupt") &&
+      !low.ends_with("esc to interrupt)"))
+    return false;
+  auto pos = low.rfind("esc to interrupt");
+  if (pos > 0 &&
+      (low[pos - 1] == '\'' || low[pos - 1] == '"' || low[pos - 1] == '`'))
+    return false;
+  if (starts_with_braille_spinner(trimmed))
+    return true;
+  static constexpr std::string_view status_prefixes[] = {
+      "◦ ", "• ", "· ", "* ", "✳ ", "✶ ", "✻ ", "✽ ", "✢ ", "○ ", "● "};
+  for (auto p : status_prefixes) {
+    if (trimmed.starts_with(p))
+      return true;
+  }
+  return false;
+}
+
 bool is_question_footer_line(std::string_view line, size_t numbered_options) {
   bool has_nav_arrows = contains_ci(line, "↑/↓ navigate") ||
                         contains_ci(line, "↑/↓ to navigate");
@@ -1006,8 +1037,10 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
 
   // 2. Harness-aware screen classifier (working vs idle — NEVER collapses
   //    arbitrary shell output into idle!)
-  bool known_harness =
-      !harness.empty() || !visible_agent_harness(recent).empty();
+  std::string detected_harness = visible_agent_harness(recent);
+  std::string effective_harness =
+      !harness.empty() ? harness : detected_harness;
+  bool known_harness = !effective_harness.empty();
   for (const auto &line : recent) {
     if (contains_ci(line, "claude code") || contains_ci(line, "codex") ||
         contains_ci(line, "antigravity") ||
@@ -1070,7 +1103,7 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
 
     const size_t work_scan_n = std::min<size_t>(
         recent.size(),
-        upper_rule_idx ? std::max<size_t>(*upper_rule_idx + 5, 10) : 10);
+        upper_rule_idx ? std::min<size_t>(*upper_rule_idx + 4, 10) : chrome_n);
 
     // Antigravity (`agy`) keeps its framed `>` input box visible while working,
     // printing `esc to cancel` in the bottom footer (below upper_rule_idx) and
@@ -1086,7 +1119,7 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
     }
     if (has_cancel_footer) {
       std::string detail = "Working";
-      for (size_t i = 0; i < work_scan_n; ++i) {
+      for (size_t i = 0; i < std::min<size_t>(recent.size(), 10); ++i) {
         const auto &line = recent[i];
         if (starts_with_braille_spinner(line) ||
             starts_with_ci(line, "thinking…") ||
@@ -1106,13 +1139,12 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
 
     for (size_t i = 0; i < work_scan_n; ++i) {
       const auto &line = recent[i];
-      bool explicit_interrupt = contains_ci(line, "esc to interrupt");
-      // Ignore prose sitting strictly above the input box's upper rule (or past
-      // bottom chrome_n when no rule) unless it carries the explicit live
-      // `esc to interrupt` status hint (e.g. Codex status above wrapped Tip).
-      if (((upper_rule_idx && i > *upper_rule_idx) ||
-           (!upper_rule_idx && i >= chrome_n)) &&
-          !explicit_interrupt)
+      bool above_rule = (upper_rule_idx && i > *upper_rule_idx);
+      bool explicit_interrupt =
+          is_live_interrupt_status_line(line, above_rule);
+      // Ignore prose sitting strictly above the input box's upper rule unless
+      // it is an unquoted live `esc to interrupt` status line (e.g. Codex).
+      if (above_rule && !explicit_interrupt)
         continue;
       if (starts_with_braille_spinner(line) || explicit_interrupt ||
           starts_with_ci(line, "thinking…") ||

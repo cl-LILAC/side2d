@@ -2291,18 +2291,31 @@ void agent_status(Fixture &f) {
                     "◦ Verifying image digest (11m 22s • esc to interrupt)",
             "working Codex screen with esc to interrupt at recent[6] sets Working");
 
-      // Prose above the upper rule starting with Braille or mentioning `esc to cancel`
-      // must NOT pin Working when idle (`? for shortcuts` footer).
+      // Prose above the upper rule starting with Braille or quoting `esc to interrupt`
+      // / `esc to cancel` must NOT pin Working when idle (`? for shortcuts` footer).
       agy.observe_screen({
+          "• 107 familiar -> working (screen:working, '• Verifying image digest (13m 12s • esc to interrupt)')",
           "⠋ example spinner line in docs (esc to cancel)",
           "────────────────────────────────────────────────────────",
           ">",
           "────────────────────────────────────────────────────────",
-          "? for shortcuts",
+          "? for shortcuts   auto · Gemini 4 Neon · high",
       });
       check(agy.status().state == AgentState::Idle &&
                 agy.status().source == "screen:prompt",
-            "Braille line above upper input rule ignored when idle");
+            "quoted esc to interrupt and Braille prose above upper input rule ignored when idle");
+
+      // Even Codex quoting `esc to interrupt` in prose must stay Idle when at prompt
+      codex_work.observe_screen({
+          "• 107 familiar -> working ('• Verifying image digest (13m 12s • esc to interrupt)')",
+          "────────────────────────────────────────────────────────",
+          "› Ask Codex to do anything",
+          "────────────────────────────────────────────────────────",
+          "← for agents · ? for shortcuts",
+      });
+      check(codex_work.status().state == AgentState::Idle &&
+                codex_work.status().source == "screen:prompt",
+            "Codex quoting esc to interrupt in reply prose stays Idle");
 
       // Interactive question TUIs: agy ask_question (beats prior hook Working!)
       agy.apply_report({SessionId{101}, AgentState::Working, "hook", "Running",
