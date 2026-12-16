@@ -2272,6 +2272,25 @@ void agent_status(Fixture &f) {
                     "⠋  Reading file daemon/agent_status.cpp...",
             "working agy screen with esc to cancel footer + spinner above rule sets Working");
 
+      // Live working Codex screen: `esc to interrupt` lands at recent[6] above
+      // `└ Tip:` + upper rule + `›` prompt + lower rule + 2-line footer.
+      AgentStatusTracker codex_work(SessionId{105});
+      codex_work.set_identity("codex", "ext-cx-work");
+      codex_work.observe_screen({
+          "◦ Verifying image digest (11m 22s • esc to interrupt)",
+          "└ Tip: Use /title to choose what appears in your terminal’s title.",
+          "────────────────────────────────────────────────────────",
+          "› Ask Codex to do anything",
+          "────────────────────────────────────────────────────────",
+          "GPT-6.3-Astra xhigh · ~ · Explore Cardputer and M5Stack ideas",
+          "← for agents · ? for shortcuts",
+      });
+      check(codex_work.status().state == AgentState::Working &&
+                codex_work.status().source == "screen:working" &&
+                codex_work.status().detail ==
+                    "◦ Verifying image digest (11m 22s • esc to interrupt)",
+            "working Codex screen with esc to interrupt at recent[6] sets Working");
+
       // Prose above the upper rule starting with Braille or mentioning `esc to cancel`
       // must NOT pin Working when idle (`? for shortcuts` footer).
       agy.observe_screen({

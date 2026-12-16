@@ -1059,13 +1059,18 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
     // printed above the input box is ignored when idle.
     std::optional<size_t> upper_rule_idx;
     if (prompt_idx) {
-      for (size_t i = *prompt_idx + 1; i < chrome_n; ++i) {
+      for (size_t i = *prompt_idx + 1;
+           i < std::min<size_t>(recent.size(), 8); ++i) {
         if (is_horizontal_rule(recent[i])) {
           upper_rule_idx = i;
           break;
         }
       }
     }
+
+    const size_t work_scan_n = std::min<size_t>(
+        recent.size(),
+        upper_rule_idx ? std::max<size_t>(*upper_rule_idx + 5, 10) : 10);
 
     // Antigravity (`agy`) keeps its framed `>` input box visible while working,
     // printing `esc to cancel` in the bottom footer (below upper_rule_idx) and
@@ -1081,7 +1086,7 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
     }
     if (has_cancel_footer) {
       std::string detail = "Working";
-      for (size_t i = 0; i < std::min<size_t>(recent.size(), 8); ++i) {
+      for (size_t i = 0; i < work_scan_n; ++i) {
         const auto &line = recent[i];
         if (starts_with_braille_spinner(line) ||
             starts_with_ci(line, "thinking…") ||
@@ -1099,12 +1104,15 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
       return;
     }
 
-    for (size_t i = 0; i < chrome_n; ++i) {
+    for (size_t i = 0; i < work_scan_n; ++i) {
       const auto &line = recent[i];
       bool explicit_interrupt = contains_ci(line, "esc to interrupt");
-      // Ignore prose sitting strictly above the input box's upper rule unless
-      // it carries the explicit live `esc to interrupt` status hint.
-      if (upper_rule_idx && i > *upper_rule_idx && !explicit_interrupt)
+      // Ignore prose sitting strictly above the input box's upper rule (or past
+      // bottom chrome_n when no rule) unless it carries the explicit live
+      // `esc to interrupt` status hint (e.g. Codex status above wrapped Tip).
+      if (((upper_rule_idx && i > *upper_rule_idx) ||
+           (!upper_rule_idx && i >= chrome_n)) &&
+          !explicit_interrupt)
         continue;
       if (starts_with_braille_spinner(line) || explicit_interrupt ||
           starts_with_ci(line, "thinking…") ||
