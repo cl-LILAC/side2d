@@ -1,12 +1,13 @@
-# Cached Fedora 41 headless build image with static LuaJIT 2.1 in /opt/side2-static
-# so dist/side2d is a single standalone mostly-static binary (zero graphics deps).
+# Cached Fedora 41 headless build image with static LuaJIT 2.1 and static
+# OpenSSL 3.x in /opt/side2-static so dist/side2d is a single standalone
+# mostly-static binary (zero graphics or dynamic OpenSSL deps).
 # Runtime dynamic deps are reduced to core system ABI only (libc, libm, libdl,
 # libpthread, libstdc++, libgcc_s, libutil).
 FROM registry.fedoraproject.org/fedora:41
 
 RUN dnf -y -q install \
     clang lld gcc gcc-c++ make cmake ninja-build pkgconf-pkg-config binutils \
-    git curl xz tar python3 \
+    git curl xz gzip tar perl-core python3 \
     && dnf clean all
 
 ENV PREFIX=/opt/side2-static
@@ -18,3 +19,17 @@ RUN git clone --depth 1 https://github.com/LuaJIT/LuaJIT.git /tmp/luajit \
     && make -C /tmp/luajit install BUILDMODE=static PREFIX=$PREFIX \
     && ([ -e "$PREFIX/include/luajit-2.1" ] || ln -sf "$PREFIX"/include/luajit-* "$PREFIX/include/luajit-2.1") \
     && rm -rf /tmp/luajit
+
+# Static OpenSSL 3.x (Ed25519 + TLS 1.3 mTLS mesh transport)
+ARG OPENSSL_VERSION=3.4.1
+ARG OPENSSL_SHA256=002a2d6b30b58bf4bea46c43bdd96365aaf8daa6c428782aa4feee06da197df3
+RUN curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" -o /tmp/openssl.tar.gz \
+    && echo "${OPENSSL_SHA256}  /tmp/openssl.tar.gz" | sha256sum -c - \
+    && mkdir -p /tmp/openssl \
+    && tar -xzf /tmp/openssl.tar.gz -C /tmp/openssl --strip-components=1 \
+    && cd /tmp/openssl \
+    && ./Configure linux-x86_64 no-shared no-tests no-docs no-comp no-apps \
+       --prefix=$PREFIX --libdir=lib \
+    && make -j$(nproc) build_libs \
+    && make install_dev \
+    && rm -rf /tmp/openssl /tmp/openssl.tar.gz

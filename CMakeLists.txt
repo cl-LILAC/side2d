@@ -56,22 +56,30 @@ add_executable(side2d
   daemon/holder.cpp daemon/syntax.cpp daemon/search.cpp daemon/watcher.cpp
   daemon/transcript_watch.cpp daemon/transcript_parser.cpp daemon/fleet.cpp daemon/activity.cpp
   daemon/lsp.cpp daemon/mcp.cpp daemon/lua_daemon.cpp
-  daemon/ops.cpp daemon/ws_v2.cpp
+  daemon/ops.cpp daemon/ws_v2.cpp daemon/crypto.cpp
   tools/side2ctl.cpp tools/mcp_bridge.cpp tools/ws_bridge.cpp tools/tui.cpp)
 target_compile_definitions(side2d PRIVATE SIDE2_UNIFIED_BINARY=1)
 
 find_package(PkgConfig REQUIRED)
+add_library(side2_openssl_deps INTERFACE)
 if(SIDE2_STATIC_DEPS)
   target_include_directories(side2d SYSTEM PRIVATE "${SIDE2_STATIC_PREFIX}/include/luajit-2.1")
   target_link_libraries(side2d PRIVATE "${SIDE2_STATIC_PREFIX}/lib/libluajit-5.1.a")
+  target_include_directories(side2_openssl_deps SYSTEM INTERFACE "${SIDE2_STATIC_PREFIX}/include")
+  target_link_libraries(side2_openssl_deps INTERFACE
+    "${SIDE2_STATIC_PREFIX}/lib/libssl.a"
+    "${SIDE2_STATIC_PREFIX}/lib/libcrypto.a"
+    dl pthread)
 else()
   pkg_check_modules(daemon_luajit REQUIRED IMPORTED_TARGET luajit)
   target_link_libraries(side2d PRIVATE PkgConfig::daemon_luajit)
+  pkg_check_modules(side2_openssl REQUIRED IMPORTED_TARGET openssl)
+  target_link_libraries(side2_openssl_deps INTERFACE PkgConfig::side2_openssl)
 endif()
 
 file(MAKE_DIRECTORY "${PROJECT_BINARY_DIR}/lua/daemon")
 configure_file(lua/daemon/init.lua "${PROJECT_BINARY_DIR}/lua/daemon/init.lua" COPYONLY)
-target_link_libraries(side2d PRIVATE side2_shared side2_grammars side2_json ghostty-vt-static util)
+target_link_libraries(side2d PRIVATE side2_shared side2_grammars side2_json side2_openssl_deps ghostty-vt-static util)
 
 # Convenience symlinks so side2ctl / side2 resolve directly to the unified side2d binary.
 add_custom_command(TARGET side2d POST_BUILD
@@ -93,6 +101,10 @@ if(BUILD_TESTING)
   target_link_libraries(transcript_stream_tests PRIVATE side2_shared side2_json)
   add_test(NAME transcript_stream_tests COMMAND transcript_stream_tests "${PROJECT_SOURCE_DIR}/tests/fixtures/transcripts")
   set_tests_properties(transcript_stream_tests PROPERTIES TIMEOUT 20)
+  add_executable(mesh_crypto_tests tests/mesh_crypto_tests.cpp daemon/crypto.cpp)
+  target_link_libraries(mesh_crypto_tests PRIVATE side2_shared side2_json side2_openssl_deps)
+  add_test(NAME mesh_crypto_tests COMMAND mesh_crypto_tests)
+  set_tests_properties(mesh_crypto_tests PROPERTIES TIMEOUT 20)
   add_executable(side2_daemon_tests tests/daemon_tests.cpp daemon/agent_status.cpp)
   target_link_libraries(side2_daemon_tests PRIVATE side2_shared)
   add_dependencies(side2_daemon_tests side2d)
