@@ -5,7 +5,7 @@ set -euo pipefail
 # a cached Fedora 41 container (glibc 2.40).
 #
 # Output:
-#   dist/side2d   (single binary: daemon + CLI + Vulkan GUI + embedded assets)
+#   dist/side2d   (single headless binary: daemon + CLI + rescue TUI + embedded daemon Lua)
 #
 # Usage:
 #   ./tools/build-static.sh
@@ -24,7 +24,7 @@ else
   exit 1
 fi
 
-IMAGE="${SIDE2_STATIC_IMAGE:-localhost/side2-static-builder:fc41}"
+IMAGE="${SIDE2_STATIC_IMAGE:-localhost/side2-static-builder:fc41-headless}"
 if [[ "${SIDE2_REBUILD_IMAGE:-0}" == "1" ]] || ! "$ENGINE" image exists "$IMAGE" 2>/dev/null; then
   echo "=== Building cached mostly-static builder image ($IMAGE) ==="
   "$ENGINE" build -t "$IMAGE" -f "$ROOT/packaging/static/Containerfile" "$ROOT/packaging/static"
@@ -44,24 +44,23 @@ mkdir -p "$ROOT/dist" "$ROOT/build-static"
     export TMPDIR="$TOOLS/tmp"
     export XDG_CACHE_HOME="$TOOLS/cache"
 
-    echo "=== Configuring & building unified mostly-static side2d ==="
+    echo "=== Configuring & building headless mostly-static side2d ==="
     cmake -S /work -B /work/build-static -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER=clang \
       -DCMAKE_CXX_COMPILER=clang++ \
-      -DSIDE2_BUILD_CLIENT=ON \
       -DSIDE2_STATIC_DEPS=ON \
       -DSIDE2_STATIC_PREFIX=/opt/side2-static \
       -DBUILD_TESTING=ON
 
     cmake --build /work/build-static --parallel "$(nproc)"
 
-    echo "=== Running headless CTest inside Fedora 41 container ==="
-    ctest --test-dir /work/build-static --output-on-failure \
-      -E "^(fuzzy_picker|inline_diff|lsp_ui|mcp_ui|multi_window|pane_modules|shader_effects|terminal_overlays|modal_editor|syntax_render|multi_view|dogfood_shell|multi_host|vim_grammar|pane_navigation|active_tab_resume|editor_playtest|theme_playtest|folding_playtest|pane_windows|pane_actions|hints_and_views|harness_view)$"
+    echo "=== Running full headless CTest suite inside Fedora 41 container ==="
+    ctest --test-dir /work/build-static --output-on-failure
 
     TMP_BIN="/work/dist/.side2d.tmp.$$"
-    trap 'rm -f "$TMP_BIN"' EXIT
+    cleanup_tmp() { rm -f "$TMP_BIN"; }
+    trap cleanup_tmp EXIT
     cp -f /work/build-static/side2d "$TMP_BIN"
     strip --strip-unneeded "$TMP_BIN" || true
     chmod +x "$TMP_BIN"
@@ -72,10 +71,11 @@ mkdir -p "$ROOT/dist" "$ROOT/build-static"
     readelf -d /work/dist/side2d | grep NEEDED
     echo "=== Full ldd dist/side2d ==="
     ldd /work/dist/side2d
-    if readelf -d /work/dist/side2d | grep NEEDED | grep -E "libSDL3|libluajit|libshaderc|libharfbuzz|libfreetype|libSPIRV"; then
-      echo "ERROR: non-core third-party shared library leaked into DT_NEEDED!" >&2
+    if readelf -d /work/dist/side2d | grep NEEDED | grep -E "libSDL3|libluajit|libshaderc|libharfbuzz|libfreetype|libSPIRV|libfontconfig|libvulkan"; then
+      echo "ERROR: non-core or graphics shared library leaked into DT_NEEDED!" >&2
       exit 1
     fi
+    stat -c "Exact size: %s bytes" /work/dist/side2d
     ls -lh /work/dist/side2d
     sha256sum /work/dist/side2d
   '

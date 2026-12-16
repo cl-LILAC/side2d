@@ -3,7 +3,6 @@ project(SIDE2 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-option(SIDE2_BUILD_CLIENT "Build Vulkan desktop client into unified side2d binary" ON)
 option(SIDE2_STATIC_DEPS "Statically link third-party libraries from SIDE2_STATIC_PREFIX" OFF)
 set(SIDE2_STATIC_PREFIX "/opt/side2-static" CACHE PATH "Prefix for statically built dependencies")
 
@@ -36,15 +35,14 @@ target_include_directories(side2_json SYSTEM INTERFACE "${jsonlib_SOURCE_DIR}/si
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 file(GLOB_RECURSE side2_asset_files CONFIGURE_DEPENDS
-  "${PROJECT_SOURCE_DIR}/lua/*.lua"
-  "${PROJECT_SOURCE_DIR}/shaders/effects/*.frag")
+  "${PROJECT_SOURCE_DIR}/lua/daemon/*.lua")
 set(EMBEDDED_ASSETS_CPP "${PROJECT_BINARY_DIR}/embedded_assets.cpp")
 add_custom_command(
   OUTPUT "${EMBEDDED_ASSETS_CPP}"
   COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/embed_assets.py"
           "${PROJECT_SOURCE_DIR}" "${EMBEDDED_ASSETS_CPP}"
   DEPENDS "${PROJECT_SOURCE_DIR}/tools/embed_assets.py" ${side2_asset_files}
-  COMMENT "Embedding default Lua & shader assets into side2d"
+  COMMENT "Embedding default daemon Lua assets into side2d"
   VERBATIM)
 
 add_library(side2_shared STATIC shared/protocol.cpp shared/io.cpp "${EMBEDDED_ASSETS_CPP}")
@@ -75,20 +73,11 @@ target_link_libraries(side2d PRIVATE side2_shared side2_grammars side2_json ghos
 # Convenience symlinks so side2ctl / side2 resolve directly to the unified side2d binary.
 add_custom_command(TARGET side2d POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E create_symlink side2d "${PROJECT_BINARY_DIR}/side2ctl"
+  COMMAND ${CMAKE_COMMAND} -E create_symlink side2d "${PROJECT_BINARY_DIR}/side2"
   VERBATIM)
-if(SIDE2_BUILD_CLIENT)
-  add_custom_command(TARGET side2d POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E create_symlink side2d "${PROJECT_BINARY_DIR}/side2"
-    VERBATIM)
-endif()
 
 include(CTest)
 if(BUILD_TESTING)
-  find_program(SIDE2_TEST_LUAJIT luajit)
-  if(SIDE2_TEST_LUAJIT)
-    add_test(NAME lua_indicators_and_resume COMMAND "${SIDE2_TEST_LUAJIT}" tests/indicators_and_resume.lua)
-    set_tests_properties(lua_indicators_and_resume PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" ENVIRONMENT "SIDE2_NO_USER_CONFIG=1")
-  endif()
   foreach(suite activity mcp_server mcp_benchmark cli_and_resume phone_ws_test tui_test install_release_test)
     add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:side2d>)
     set_tests_properties(${suite} PROPERTIES TIMEOUT 40 ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
@@ -105,8 +94,4 @@ if(BUILD_TESTING)
     set_tests_properties(${suite} PROPERTIES TIMEOUT 30)
   endforeach()
   set_tests_properties(lsp PROPERTIES ENVIRONMENT "SIDE2_LSP_MAP=cpp=${PROJECT_SOURCE_DIR}/tests/mock_lsp.py")
-endif()
-
-if(SIDE2_BUILD_CLIENT)
-  add_subdirectory(client)
 endif()

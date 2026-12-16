@@ -4,7 +4,6 @@ root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 tools="$root/.tools"
 mkdir -p "$tools"/{downloads,bin,tmp,zig-cache}
 
-SIDE2_BUILD_CLIENT="${SIDE2_BUILD_CLIENT:-ON}"
 SIDE2_RUN_TESTS="${SIDE2_RUN_TESTS:-1}"
 SIDE2_INSTALL_DIST="${SIDE2_INSTALL_DIST:-1}"
 SIDE2_JOBS="${SIDE2_JOBS:-4}"
@@ -15,8 +14,6 @@ if [[ -n "${SIDE2_BUILD_DIR:-}" ]]; then
     else
         build_dir="$root/$SIDE2_BUILD_DIR"
     fi
-elif [[ "$SIDE2_BUILD_CLIENT" == "OFF" ]]; then
-    build_dir="$root/build-daemon"
 else
     build_dir="$root/build"
 fi
@@ -54,12 +51,11 @@ fi
 export ZIG_GLOBAL_CACHE_DIR="$tools/zig-cache"
 
 run_payload() {
-    local src=$1 bdir=$2 client=$3 jobs=$4 run_tests=$5 install_dist=$6 ctest_extra=$7
+    local src=$1 bdir=$2 jobs=$3 run_tests=$4 install_dist=$5 ctest_extra=$6
     cmake -S "$src" -B "$bdir" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_C_COMPILER=clang \
         -DCMAKE_CXX_COMPILER=clang++ \
-        -DSIDE2_BUILD_CLIENT="$client" \
         -DBUILD_TESTING=ON
     cmake --build "$bdir" --parallel "$jobs"
     if [[ "$install_dist" == "1" ]]; then
@@ -85,9 +81,9 @@ cmd_env=(env TMPDIR="$tools/tmp" TMP="$tools/tmp" TEMP="$tools/tmp" XDG_CACHE_HO
 if [[ -x "$HOME/.local/bin/agent-heavy" ]]; then
     exec "$HOME/.local/bin/agent-heavy" "${cmd_env[@]}" \
         bash -eu -o pipefail -c "$(declare -f run_payload); run_payload \"\$@\"" \
-        side2-build "$root" "$build_dir" "$SIDE2_BUILD_CLIENT" "$SIDE2_JOBS" "$SIDE2_RUN_TESTS" "$SIDE2_INSTALL_DIST" "$SIDE2_CTEST_ARGS"
+        side2-build "$root" "$build_dir" "$SIDE2_JOBS" "$SIDE2_RUN_TESTS" "$SIDE2_INSTALL_DIST" "$SIDE2_CTEST_ARGS"
 else
     exec "${cmd_env[@]}" \
         bash -eu -o pipefail -c "$(declare -f run_payload); run_payload \"\$@\"" \
-        side2-build "$root" "$build_dir" "$SIDE2_BUILD_CLIENT" "$SIDE2_JOBS" "$SIDE2_RUN_TESTS" "$SIDE2_INSTALL_DIST" "$SIDE2_CTEST_ARGS"
+        side2-build "$root" "$build_dir" "$SIDE2_JOBS" "$SIDE2_RUN_TESTS" "$SIDE2_INSTALL_DIST" "$SIDE2_CTEST_ARGS"
 fi

@@ -1,85 +1,20 @@
-# Cached Fedora 41 build image with static third-party libs in /opt/side2-static
-# so dist/side2d is a single standalone mostly-static binary (no FUSE/AppImage).
+# Cached Fedora 41 headless build image with static LuaJIT 2.1 in /opt/side2-static
+# so dist/side2d is a single standalone mostly-static binary (zero graphics deps).
 # Runtime dynamic deps are reduced to core system ABI only (libc, libm, libdl,
-# libpthread, libfontconfig; Wayland/X11/Vulkan are dlopen'd on demand by SDL3/volk).
+# libpthread, libstdc++, libgcc_s, libutil).
 FROM registry.fedoraproject.org/fedora:41
 
 RUN dnf -y -q install \
     clang lld gcc gcc-c++ make cmake ninja-build pkgconf-pkg-config binutils \
-    git curl xz tar python3 glslc \
-    fontconfig-devel \
-    wayland-devel wayland-protocols-devel libxkbcommon-devel \
-    libX11-devel libXext-devel libXrandr-devel libXcursor-devel libXi-devel \
-    libXfixes-devel libXScrnSaver-devel dbus-devel \
-    zlib-ng-compat-static libpng-static \
+    git curl xz tar python3 \
     && dnf clean all
 
 ENV PREFIX=/opt/side2-static
 ENV CC=clang CXX=clang++
 
-# 1. Static LuaJIT 2.1
+# Static LuaJIT 2.1
 RUN git clone --depth 1 https://github.com/LuaJIT/LuaJIT.git /tmp/luajit \
     && make -C /tmp/luajit -j$(nproc) BUILDMODE=static PREFIX=$PREFIX CC=gcc \
     && make -C /tmp/luajit install BUILDMODE=static PREFIX=$PREFIX \
-    && ln -sf "$PREFIX"/include/luajit-* "$PREFIX/include/luajit-2.1" || true \
+    && ([ -e "$PREFIX/include/luajit-2.1" ] || ln -sf "$PREFIX"/include/luajit-* "$PREFIX/include/luajit-2.1") \
     && rm -rf /tmp/luajit
-
-# 2. Static FreeType 2.13.3
-RUN curl -fsSL https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz -o /tmp/ft.tar.xz \
-    && tar -xf /tmp/ft.tar.xz -C /tmp \
-    && cmake -S /tmp/freetype-2.13.3 -B /tmp/ft-build -G Ninja \
-       -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$PREFIX \
-       -DBUILD_SHARED_LIBS=OFF -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BZIP2=ON \
-       -DFT_DISABLE_BROTLI=ON -DFT_DISABLE_PNG=OFF -DFT_DISABLE_ZLIB=OFF \
-    && cmake --build /tmp/ft-build -j$(nproc) \
-    && cmake --install /tmp/ft-build \
-    && rm -rf /tmp/ft.tar.xz /tmp/freetype-2.13.3 /tmp/ft-build
-
-# 3. Static HarfBuzz 10.4.0 (with FreeType support)
-RUN curl -fsSL https://github.com/harfbuzz/harfbuzz/releases/download/10.4.0/harfbuzz-10.4.0.tar.xz -o /tmp/hb.tar.xz \
-    && tar -xf /tmp/hb.tar.xz -C /tmp \
-    && cmake -S /tmp/harfbuzz-10.4.0 -B /tmp/hb-build -G Ninja \
-       -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$PREFIX \
-       -DCMAKE_PREFIX_PATH=$PREFIX \
-       -DBUILD_SHARED_LIBS=OFF -DHB_HAVE_FREETYPE=ON -DHB_HAVE_GLIB=OFF \
-       -DHB_HAVE_GOBJECT=OFF -DHB_HAVE_ICU=OFF -DHB_HAVE_GRAPHITE2=OFF \
-       -DHB_BUILD_SUBSET=OFF -DHB_BUILD_TESTS=OFF -DHB_BUILD_UTILS=OFF \
-    && cmake --build /tmp/hb-build -j$(nproc) \
-    && cmake --install /tmp/hb-build \
-    && rm -rf /tmp/hb.tar.xz /tmp/harfbuzz-10.4.0 /tmp/hb-build
-
-# 4. Static SDL3 3.2.16 (Wayland/X11/Vulkan/libdecor loaded via dlopen at runtime -> headless-safe!)
-RUN dnf -y -q install mesa-libEGL-devel libdecor-devel && dnf clean all \
-    && curl -fsSL https://github.com/libsdl-org/SDL/releases/download/release-3.2.16/SDL3-3.2.16.tar.gz -o /tmp/sdl3.tar.gz \
-    && tar -xzf /tmp/sdl3.tar.gz -C /tmp \
-    && cmake -S /tmp/SDL3-3.2.16 -B /tmp/sdl3-build -G Ninja \
-       -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$PREFIX \
-       -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF \
-       -DSDL_AUDIO=OFF -DSDL_CAMERA=OFF -DSDL_JOYSTICK=OFF -DSDL_HAPTIC=OFF \
-       -DSDL_HIDAPI=OFF -DSDL_POWER=OFF -DSDL_SENSOR=OFF -DSDL_DIALOG=OFF \
-       -DSDL_WAYLAND=ON -DSDL_WAYLAND_SHARED=ON \
-       -DSDL_WAYLAND_LIBDECOR=ON -DSDL_WAYLAND_LIBDECOR_SHARED=ON \
-       -DSDL_X11=ON -DSDL_X11_SHARED=ON -DSDL_VULKAN=ON -DSDL_DBUS=ON \
-       -DSDL_IBUS=OFF -DSDL_LIBUDEV=OFF 2>&1 | tee /tmp/sdl3-cfg.log \
-    && grep -E "SDL_WAYLAND[[:space:]]+\(Wanted: ON\): ON" /tmp/sdl3-cfg.log \
-    && grep -E "SDL_X11[[:space:]]+\(Wanted: ON\): ON" /tmp/sdl3-cfg.log \
-    && cmake --build /tmp/sdl3-build -j$(nproc) \
-    && cmake --install /tmp/sdl3-build \
-    && rm -rf /tmp/sdl3.tar.gz /tmp/SDL3-3.2.16 /tmp/sdl3-build /tmp/sdl3-cfg.log
-
-# 5. Static shaderc (libshaderc_combined.a for live in-process GLSL -> SPIR-V)
-RUN git clone --depth 1 --branch v2025.1 https://github.com/google/shaderc.git /tmp/shaderc \
-    && python3 /tmp/shaderc/utils/git-sync-deps \
-    && cmake -S /tmp/shaderc -B /tmp/shaderc-build -G Ninja \
-       -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$PREFIX \
-       -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON \
-       -DSHADERC_SKIP_COPYRIGHT_CHECK=ON -DSPIRV_SKIP_TESTS=ON \
-       -DENABLE_CTEST=OFF -DENABLE_GLSLANG_BINARIES=OFF \
-    && cmake --build /tmp/shaderc-build -j$(nproc) --target shaderc_combined \
-    && mkdir -p $PREFIX/lib $PREFIX/include/shaderc \
-    && cp -a /tmp/shaderc/libshaderc/include/shaderc/. $PREFIX/include/shaderc/ \
-    && cp -a /tmp/shaderc-build/libshaderc/libshaderc_combined.a $PREFIX/lib/ \
-    && rm -rf /tmp/shaderc /tmp/shaderc-build
-
-# Copy static libpng/libz into $PREFIX/lib for unified CMake discovery
-RUN cp -a /usr/lib64/libpng16.a /usr/lib64/libz.a $PREFIX/lib/

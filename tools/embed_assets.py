@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate embedded_assets.cpp containing default lua/ and shaders/effects/ files."""
+"""Generate embedded_assets.cpp containing default lua/daemon/ files."""
 import hashlib
 from pathlib import Path
 import sys
@@ -9,8 +9,7 @@ def main(root_str, out_str):
     root = Path(root_str).resolve()
     out = Path(out_str)
     files = []
-    for pattern in ("lua/daemon/*.lua", "lua/ui/*.lua", "lua/ui/panes/*.lua",
-                    "lua/ui/overlays/*.lua", "shaders/effects/*.frag"):
+    for pattern in ("lua/daemon/*.lua",):
         for p in sorted(root.glob(pattern)):
             if p.is_file():
                 rel = p.relative_to(root).as_posix()
