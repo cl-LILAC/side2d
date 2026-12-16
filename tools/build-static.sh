@@ -60,9 +60,13 @@ mkdir -p "$ROOT/dist" "$ROOT/build-static"
     ctest --test-dir /work/build-static --output-on-failure \
       -E "^(fuzzy_picker|inline_diff|lsp_ui|mcp_ui|multi_window|pane_modules|shader_effects|terminal_overlays|modal_editor|syntax_render|multi_view|dogfood_shell|multi_host|vim_grammar|pane_navigation|active_tab_resume|editor_playtest|theme_playtest|folding_playtest|pane_windows|pane_actions|hints_and_views|harness_view)$"
 
-    cp -f /work/build-static/side2d /work/dist/side2d
-    strip --strip-unneeded /work/dist/side2d || true
-    chmod +x /work/dist/side2d
+    TMP_BIN="/work/dist/.side2d.tmp.$$"
+    trap 'rm -f "$TMP_BIN"' EXIT
+    cp -f /work/build-static/side2d "$TMP_BIN"
+    strip --strip-unneeded "$TMP_BIN" || true
+    chmod +x "$TMP_BIN"
+    mv -f "$TMP_BIN" /work/dist/side2d
+    trap - EXIT
 
     echo "=== Direct DT_NEEDED entries (readelf -d dist/side2d) ==="
     readelf -d /work/dist/side2d | grep NEEDED
