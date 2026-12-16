@@ -1542,4 +1542,128 @@ bool Store::detach_reaped_terminal(SessionId sid) {
     commit_workspace(std::move(*next));
   return next.has_value();
 }
+bool Store::close_terminal_pane(SessionId sid) {
+  if (!sid.value)
+    return false;
+  std::optional<WorkspaceState> next;
+  auto ws_ptr = [&]() -> WorkspaceState & {
+    if (!next)
+      next = workspace_;
+    return *next;
+  };
+  auto remove_tab_from_space = [](WorkspaceState &ws, SpaceId spid, TabId tid) {
+    for (auto &s : ws.spaces) {
+      if (s.space_id != spid)
+        continue;
+      auto pos = std::find(s.tab_order.begin(), s.tab_order.end(), tid);
+      size_t idx =
+          pos == s.tab_order.end() ? 0 : size_t(pos - s.tab_order.begin());
+      if (pos != s.tab_order.end())
+        s.tab_order.erase(pos);
+      if (s.active_tab_id == tid) {
+        if (s.tab_order.empty())
+          s.active_tab_id = {};
+        else
+          s.active_tab_id = s.tab_order[std::min(idx, s.tab_order.size() - 1)];
+      }
+      break;
+    }
+  };
+
+  for (;;) {
+    const WorkspaceState &cur = next ? *next : workspace_;
+    size_t found_tab = cur.tabs.size();
+    uint32_t found_leaf = UINT32_MAX;
+    for (size_t ti = 0; ti < cur.tabs.size() && found_tab == cur.tabs.size();
+         ++ti) {
+      const auto &tab = cur.tabs[ti];
+      for (uint32_t ni = 0; ni < tab.nodes.size(); ++ni) {
+        const auto &n = tab.nodes[ni];
+        if (!n.is_split && n.kind == PaneKind::Terminal &&
+            n.session_id == sid) {
+          found_tab = ti;
+          found_leaf = ni;
+          break;
+        }
+      }
+    }
+    if (found_tab == cur.tabs.size())
+      break;
+
+    auto &ws = ws_ptr();
+    auto &tab = ws.tabs[found_tab];
+    if (tab.nodes.size() <= 1) {
+      SpaceId spid = tab.space_id;
+      TabId tid = tab.tab_id;
+      ws.tabs.erase(ws.tabs.begin() + ptrdiff_t(found_tab));
+      remove_tab_from_space(ws, spid, tid);
+      continue;
+    }
+
+    auto nodes = tab.nodes;
+    uint32_t parent_idx = UINT32_MAX, sibling_idx = UINT32_MAX;
+    for (uint32_t i = 0; i < nodes.size(); ++i) {
+      if (nodes[i].is_split) {
+        if (nodes[i].first == found_leaf) {
+          parent_idx = i;
+          sibling_idx = nodes[i].second;
+          break;
+        }
+        if (nodes[i].second == found_leaf) {
+          parent_idx = i;
+          sibling_idx = nodes[i].first;
+          break;
+        }
+      }
+    }
+    if (parent_idx == UINT32_MAX) {
+      // Malformed split tree fallback: close tab cleanly rather than spinning.
+      SpaceId spid = tab.space_id;
+      TabId tid = tab.tab_id;
+      ws.tabs.erase(ws.tabs.begin() + ptrdiff_t(found_tab));
+      remove_tab_from_space(ws, spid, tid);
+      continue;
+    }
+
+    nodes[parent_idx] = nodes[sibling_idx];
+    std::vector<SplitNode> compacted;
+    std::map<uint32_t, uint32_t> remap;
+    auto clone_sub = [&](auto &self, uint32_t old_i) -> uint32_t {
+      const SplitNode cur_node = nodes[old_i];
+      uint32_t new_i = uint32_t(compacted.size());
+      remap[old_i] = new_i;
+      compacted.push_back(SplitNode{});
+      if (cur_node.is_split) {
+        uint32_t f = self(self, cur_node.first);
+        uint32_t s = self(self, cur_node.second);
+        SplitNode sp = cur_node;
+        sp.first = f;
+        sp.second = s;
+        compacted[new_i] = sp;
+      } else {
+        compacted[new_i] = cur_node;
+      }
+      return new_i;
+    };
+    clone_sub(clone_sub, 0);
+    uint32_t mapped_sibling = remap[parent_idx];
+    remap[sibling_idx] = mapped_sibling;
+    remap.erase(parent_idx);
+    uint32_t next_leaf = mapped_sibling;
+    if (auto it = remap.find(tab.active_leaf);
+        it != remap.end() && it->second < compacted.size() &&
+        !compacted[it->second].is_split) {
+      next_leaf = it->second;
+    } else {
+      while (next_leaf < compacted.size() && compacted[next_leaf].is_split)
+        next_leaf = compacted[next_leaf].first;
+    }
+    tab.active_leaf = next_leaf < compacted.size() ? next_leaf : 0;
+    tab.nodes = std::move(compacted);
+  }
+
+  if (next)
+    commit_workspace(std::move(*next));
+  return next.has_value();
+}
 } // namespace side2

@@ -3021,6 +3021,37 @@ void Server::handle_upstream_push(Upstream &u, Message &m) {
           }
         } else if constexpr (std::is_same_v<T, WorkspaceStateUpdated>) {
           u.workspace = x.state;
+          bool has_unreferenced_dead = false;
+          for (const auto &[tsid, t] : u.terminals) {
+            if (!t.alive) {
+              bool still_ref = false;
+              for (const auto &tab : x.state.tabs)
+                for (const auto &n : tab.nodes)
+                  if (!n.is_split && n.kind == PaneKind::Terminal &&
+                      n.session_id.value == tsid)
+                    still_ref = true;
+              if (!still_ref) {
+                has_unreferenced_dead = true;
+                break;
+              }
+            }
+          }
+          if (has_unreferenced_dead) {
+            std::string uname_copy = u.spec.name;
+            upstream_job(
+                u, "", nullptr, {TerminalList{}},
+                [this, uname_copy](Job &jb) {
+                  if (jb.failed[0])
+                    return;
+                  if (auto *up = find_upstream(uname_copy)) {
+                    up->terminals.clear();
+                    for (const auto &t :
+                         std::get<TerminalListing>(jb.parts[0]).terminals)
+                      up->terminals[t.session_id.value] = t;
+                  }
+                },
+                true);
+          }
           if (!u.ready)
             return;
           auto w = workspace_json(x.state);

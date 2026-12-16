@@ -2853,7 +2853,8 @@ void dead_terminal_reap(const std::string &daemon_exe) {
   //    until TabClose orphans them.
   {
     Fixture f(daemon_exe, false, false,
-              {"--dead-orphan-ttl", "1", "--dead-kept-ttl", "3600"});
+              {"--dead-orphan-ttl", "1", "--dead-kept-ttl", "3600",
+               "--auto-close-exited=off"});
     Client c(f.socket);
     auto sp = c.call<SpaceState>(SpaceCreate{"ReapSpace", "/tmp", {}, ""});
 
@@ -2889,7 +2890,8 @@ void dead_terminal_reap(const std::string &daemon_exe) {
   //    pane_name, and KeepSpec (clearing session_id to 0 for recovery).
   {
     Fixture f(daemon_exe, false, false,
-              {"--dead-orphan-ttl", "3600", "--dead-kept-ttl", "1"});
+              {"--dead-orphan-ttl", "3600", "--dead-kept-ttl", "1",
+               "--auto-close-exited=off"});
     Client c(f.socket);
     auto sp = c.call<SpaceState>(SpaceCreate{"KeepSpace", "/tmp", {}, ""});
     auto kept = c.call<TerminalCreated>(
@@ -2958,6 +2960,198 @@ void dead_terminal_reap(const std::string &daemon_exe) {
       check(!fs::exists(holder_sock), "holder socket unlinked on reap");
       check(!fs::exists(f.root + "/state/dead_terminals"),
             "dead_terminals cleaned when empty");
+    }
+  }
+
+  // 4. --auto-close-exited=clean: exit 0 & SIGHUP auto-close after grace (even
+  //    keep.enabled panes), compacting split trees and closing single-leaf tabs;
+  //    non-zero crash (exit 1) stays open for inspection.
+  {
+    Fixture f(daemon_exe, false, false,
+              {"--auto-close-exited=clean", "--auto-close-grace-s=1",
+               "--dead-orphan-ttl=3600", "--dead-kept-ttl=3600"});
+    Client c(f.socket);
+    auto sp = c.call<SpaceState>(SpaceCreate{"CleanSpace", "/tmp", {}, ""});
+
+    // 4a. Single-pane kept tab exiting cleanly (exit 0) -> tab closes after grace
+    auto sid_ok = c.call<TerminalCreated>(
+                       TerminalCreate{80, 24, "/tmp", {"/bin/sh", "-c", "true"}})
+                      .session_id;
+    SplitNode ok_leaf;
+    ok_leaf.kind = PaneKind::Terminal;
+    ok_leaf.session_id = sid_ok;
+    ok_leaf.keep.enabled = true;
+    ok_leaf.keep.harness = "agy";
+    ok_leaf.keep.external_session_id = "ext-clean-exit";
+    auto tab_ok = c.call<TabState>(
+        TabCreate{sp.space_id, "CleanExitTab", false, {ok_leaf}, {}, ""});
+
+    // 4b. Single-pane tab exiting via SIGHUP (129) -> tab closes after grace
+    auto sid_hup = c.call<TerminalCreated>(
+                        TerminalCreate{80, 24, "/tmp", {"/bin/cat"}})
+                       .session_id;
+    SplitNode hup_leaf;
+    hup_leaf.kind = PaneKind::Terminal;
+    hup_leaf.session_id = sid_hup;
+    auto tab_hup = c.call<TabState>(
+        TabCreate{sp.space_id, "SighupTab", false, {hup_leaf}, {}, ""});
+    c.call<Ack>(TerminalClose{sid_hup, SIGHUP});
+
+    // 4c. Single-pane tab crashing with exit 1 -> stays open for inspection
+    auto sid_crash =
+        c.call<TerminalCreated>(
+             TerminalCreate{80, 24, "/tmp", {"/bin/sh", "-c", "exit 1"}})
+            .session_id;
+    SplitNode crash_leaf;
+    crash_leaf.kind = PaneKind::Terminal;
+    crash_leaf.session_id = sid_crash;
+    auto tab_crash = c.call<TabState>(
+        TabCreate{sp.space_id, "CrashTab", false, {crash_leaf}, {}, ""});
+
+    // 4d. 3-pane split tree: live A, clean-exit B, live C (active_leaf = 4 = C)
+    //     When B exits cleanly, tree compacts to [Split, A, C] and focus stays on C!
+    auto sid_a = c.call<TerminalCreated>(
+                      TerminalCreate{80, 24, "/tmp", {"/bin/cat"}})
+                     .session_id;
+    auto sid_b = c.call<TerminalCreated>(
+                      TerminalCreate{80, 24, "/tmp", {"/bin/sh", "-c", "true"}})
+                     .session_id;
+    auto sid_c = c.call<TerminalCreated>(
+                      TerminalCreate{80, 24, "/tmp", {"/bin/cat"}})
+                     .session_id;
+    SplitNode sp_root;
+    sp_root.is_split = true;
+    sp_root.vertical = true;
+    sp_root.ratio_milli = 500;
+    sp_root.first = 1;
+    sp_root.second = 2;
+    SplitNode leaf_a;
+    leaf_a.kind = PaneKind::Terminal;
+    leaf_a.session_id = sid_a;
+    SplitNode sp_right;
+    sp_right.is_split = true;
+    sp_right.vertical = false;
+    sp_right.ratio_milli = 500;
+    sp_right.first = 3;
+    sp_right.second = 4;
+    SplitNode leaf_b;
+    leaf_b.kind = PaneKind::Terminal;
+    leaf_b.session_id = sid_b;
+    SplitNode leaf_c;
+    leaf_c.kind = PaneKind::Terminal;
+    leaf_c.session_id = sid_c;
+    auto tab_split = c.call<TabState>(TabCreate{
+        sp.space_id,
+        "SplitTab",
+        false,
+        {sp_root, leaf_a, sp_right, leaf_b, leaf_c},
+        {},
+        ""});
+    tab_split = c.call<TabState>(
+        TabUpdate{tab_split.tab_id, tab_split.title, false, 4, tab_split.nodes,
+                  tab_split.labels, tab_split.meta_json});
+
+    wait_exited(c, sid_ok);
+    wait_exited(c, sid_hup);
+    wait_exited(c, sid_crash);
+    wait_exited(c, sid_b);
+
+    wait_reaped(c, sid_ok);
+    wait_reaped(c, sid_hup);
+    wait_reaped(c, sid_b);
+
+    auto ws = c.call<WorkspaceState>(WorkspaceGet{});
+    auto find_tab = [&](TabId tid) -> const TabState * {
+      for (const auto &t : ws.tabs)
+        if (t.tab_id == tid)
+          return &t;
+      return nullptr;
+    };
+    check(!find_tab(tab_ok.tab_id),
+          "clean exit 0 single-leaf tab should auto-close");
+    check(!find_tab(tab_hup.tab_id),
+          "SIGHUP single-leaf tab should auto-close");
+    check(find_tab(tab_crash.tab_id) != nullptr,
+          "non-zero exit 1 tab should remain open under clean mode");
+    auto crash_sum = find_term(c, sid_crash);
+    check(crash_sum && !crash_sum->alive && crash_sum->exit_status == 1,
+          "non-zero exit 1 terminal should remain inspectable under clean mode");
+
+    const TabState *st = find_tab(tab_split.tab_id);
+    check(st != nullptr && st->nodes.size() == 3,
+          "3-pane split tab should compact to 3 nodes (1 split + 2 leaves)");
+    check(!st->nodes[st->active_leaf].is_split &&
+              st->nodes[st->active_leaf].session_id == sid_c,
+          "active_leaf focus should stay on surviving pane C after compaction");
+  }
+
+  // 5. --auto-close-exited=all closes non-zero crashes after grace too, and
+  //    closing the last tab in a space clears active_tab_id cleanly.
+  {
+    Fixture f(daemon_exe, false, false,
+              {"--auto-close-exited=all", "--auto-close-grace-s=1",
+               "--dead-orphan-ttl=3600", "--dead-kept-ttl=3600"});
+    Client c(f.socket);
+    auto sp = c.call<SpaceState>(SpaceCreate{"AllSpace", "/tmp", {}, ""});
+    auto sid_err =
+        c.call<TerminalCreated>(
+             TerminalCreate{80, 24, "/tmp", {"/bin/sh", "-c", "exit 2"}})
+            .session_id;
+    SplitNode leaf;
+    leaf.kind = PaneKind::Terminal;
+    leaf.session_id = sid_err;
+    auto tab = c.call<TabState>(
+        TabCreate{sp.space_id, "ErrTab", false, {leaf}, {}, ""});
+    wait_exited(c, sid_err);
+    wait_reaped(c, sid_err);
+    auto ws = c.call<WorkspaceState>(WorkspaceGet{});
+    check(ws.tabs.empty(), "all mode should auto-close non-zero crash tab");
+    check(ws.spaces.size() == 1 && ws.spaces[0].tab_order.empty() &&
+              !ws.spaces[0].active_tab_id.value,
+          "closing last tab leaves space intact with empty tab_order & active_tab_id");
+  }
+
+  // 6. keep.enabled reboot/crash recovery is preserved under default clean mode
+  //    (interrupted sessions have no dead terminal in daemon after restart).
+  {
+    Fixture f(daemon_exe, false, false,
+              {"--auto-close-exited=clean", "--auto-close-grace-s=1"});
+    TabId keep_tab_id;
+    {
+      Client c(f.socket);
+      auto sp = c.call<SpaceState>(SpaceCreate{"RebootSpace", "/tmp", {}, ""});
+      auto sid_live = c.call<TerminalCreated>(
+                           TerminalCreate{80, 24, "/tmp", {"/bin/cat"}})
+                          .session_id;
+      SplitNode leaf;
+      leaf.kind = PaneKind::Terminal;
+      leaf.session_id = sid_live;
+      leaf.keep.enabled = true;
+      leaf.keep.harness = "codex";
+      leaf.keep.external_session_id = "sess-reboot-preserve";
+      leaf.keep.cwd = "/tmp";
+      keep_tab_id =
+          c.call<TabState>(
+               TabCreate{sp.space_id, "RebootTab", false, {leaf}, {}, ""})
+              .tab_id;
+    }
+    f.stop(SIGKILL);
+    f.start();
+    std::this_thread::sleep_for(1300ms);
+    {
+      Client c(f.socket);
+      auto ws = c.call<WorkspaceState>(WorkspaceGet{});
+      bool found = false;
+      for (const auto &t : ws.tabs) {
+        if (t.tab_id == keep_tab_id) {
+          found = true;
+          check(t.nodes.size() == 1 && t.nodes[0].keep.enabled &&
+                    t.nodes[0].keep.external_session_id ==
+                        "sess-reboot-preserve",
+                "keep spec survived crash/reboot under clean auto-close mode");
+        }
+      }
+      check(found, "keep tab preserved after reboot/SIGKILL under clean mode");
     }
   }
 }

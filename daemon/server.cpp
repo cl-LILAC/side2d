@@ -832,9 +832,13 @@ ImageData fetch_image(const ImageFetch &m) {
                    file_mtime_ms(st)};
 }
 
+enum class AutoCloseExited : uint8_t { Clean, All, Off };
+
 struct ReapConfig {
   uint64_t dead_orphan_ttl_s{60};
   uint64_t dead_kept_ttl_s{48 * 3600};
+  AutoCloseExited auto_close_exited{AutoCloseExited::Clean};
+  uint64_t auto_close_grace_s{5};
 };
 
 uint64_t parse_ttl_seconds(std::string_view raw, const char *name) {
@@ -849,6 +853,25 @@ uint64_t parse_ttl_seconds(std::string_view raw, const char *name) {
   } catch (const std::exception &) {
     throw std::runtime_error(std::string("invalid seconds for ") + name);
   }
+}
+
+AutoCloseExited parse_auto_close_mode(std::string_view raw, const char *name) {
+  std::string lower;
+  lower.reserve(raw.size());
+  for (char ch : raw)
+    lower.push_back(ch >= 'A' && ch <= 'Z' ? char(ch - 'A' + 'a') : ch);
+  if (lower == "clean")
+    return AutoCloseExited::Clean;
+  if (lower == "all")
+    return AutoCloseExited::All;
+  if (lower == "off" || lower == "none" || lower == "false" || lower == "0")
+    return AutoCloseExited::Off;
+  throw std::runtime_error(std::string("expected clean|all|off for ") + name);
+}
+
+bool is_clean_exit_status(int32_t exit_status) {
+  return exit_status == 0 || exit_status == 128 + SIGHUP ||
+         exit_status == 128 + SIGTERM;
 }
 
 struct Client {
@@ -1163,7 +1186,9 @@ class Server {
       save_dead_since();
     return inserted;
   }
-  bool destroy_terminal(SessionId sid, bool detach_keep_panes = false,
+  enum class ReapPaneAction : uint8_t { None, DetachKeep, ClosePane };
+  bool destroy_terminal(SessionId sid,
+                        ReapPaneAction pane_action = ReapPaneAction::None,
                         bool persist_dead = true) {
     auto it = terminals.find(sid);
     if (it == terminals.end())
@@ -1186,14 +1211,20 @@ class Server {
     bool removed_dead = dead_since_ms.erase(sid) > 0;
     if (removed_dead && persist_dead)
       save_dead_since();
-    if (detach_keep_panes && store.detach_reaped_terminal(sid))
+    bool ws_changed = false;
+    if (pane_action == ReapPaneAction::ClosePane)
+      ws_changed = store.close_terminal_pane(sid);
+    else if (pane_action == ReapPaneAction::DetachKeep)
+      ws_changed = store.detach_reaped_terminal(sid);
+    if (ws_changed)
       emit(WorkspaceStateUpdated{store.workspace()});
     return true;
   }
   void reap_dead_terminals() {
     if (terminals.empty())
       return;
-    if (reap_cfg.dead_orphan_ttl_s == 0 && reap_cfg.dead_kept_ttl_s == 0)
+    if (reap_cfg.dead_orphan_ttl_s == 0 && reap_cfg.dead_kept_ttl_s == 0 &&
+        reap_cfg.auto_close_exited == AutoCloseExited::Off)
       return;
     std::set<SessionId> referenced;
     for (const auto &tab : store.workspace().tabs)
@@ -1203,7 +1234,10 @@ class Server {
           referenced.insert(node.session_id);
     uint64_t now = wall_now_ms();
     bool dead_dirty = false;
-    std::vector<std::pair<SessionId, bool>> to_reap;
+    std::vector<std::pair<SessionId, ReapPaneAction>> to_reap;
+    auto secs_to_ms = [](uint64_t s) -> uint64_t {
+      return s > (UINT64_MAX / 1000) ? UINT64_MAX : s * 1000;
+    };
     for (const auto &[sid, t] : terminals) {
       if (t->summary.alive)
         continue;
@@ -1214,20 +1248,29 @@ class Server {
         dit->second = now;
         dead_dirty = true;
       }
-      bool is_ref = referenced.contains(sid);
-      uint64_t ttl_s =
-          is_ref ? reap_cfg.dead_kept_ttl_s : reap_cfg.dead_orphan_ttl_s;
-      if (ttl_s == 0)
-        continue;
-      uint64_t ttl_ms =
-          ttl_s > (UINT64_MAX / 1000) ? UINT64_MAX : ttl_s * 1000;
       uint64_t age_ms = now > dit->second ? now - dit->second : 0;
-      if (age_ms >= ttl_ms)
-        to_reap.emplace_back(sid, is_ref);
+      bool is_ref = referenced.contains(sid);
+      if (!is_ref) {
+        if (reap_cfg.dead_orphan_ttl_s > 0 &&
+            age_ms >= secs_to_ms(reap_cfg.dead_orphan_ttl_s))
+          to_reap.emplace_back(sid, ReapPaneAction::None);
+        continue;
+      }
+      bool auto_close =
+          reap_cfg.auto_close_exited == AutoCloseExited::All ||
+          (reap_cfg.auto_close_exited == AutoCloseExited::Clean &&
+           is_clean_exit_status(t->summary.exit_status));
+      if (auto_close) {
+        if (age_ms >= secs_to_ms(reap_cfg.auto_close_grace_s))
+          to_reap.emplace_back(sid, ReapPaneAction::ClosePane);
+        continue;
+      }
+      if (reap_cfg.dead_kept_ttl_s > 0 &&
+          age_ms >= secs_to_ms(reap_cfg.dead_kept_ttl_s))
+        to_reap.emplace_back(sid, ReapPaneAction::DetachKeep);
     }
-    for (const auto &[sid, is_ref] : to_reap) {
-      if (destroy_terminal(sid, /*detach_keep_panes=*/is_ref,
-                           /*persist_dead=*/false))
+    for (const auto &[sid, action] : to_reap) {
+      if (destroy_terminal(sid, action, /*persist_dead=*/false))
         dead_dirty = true;
     }
     if (dead_dirty)
@@ -1874,7 +1917,7 @@ class Server {
               }
             } else {
             remove_dead_terminal:
-              destroy_terminal(m.session_id, false);
+              destroy_terminal(m.session_id, ReapPaneAction::None);
             }
             return Ack{};
           } else if constexpr (std::is_same_v<T, BufferOpen>) {
@@ -2748,6 +2791,12 @@ int main(int argc, char **argv) {
     if (auto env = getenv("SIDE2_DEAD_KEPT_TTL"))
       reap.dead_kept_ttl_s =
           side2::parse_ttl_seconds(env, "SIDE2_DEAD_KEPT_TTL");
+    if (auto env = getenv("SIDE2_AUTO_CLOSE_EXITED"))
+      reap.auto_close_exited =
+          side2::parse_auto_close_mode(env, "SIDE2_AUTO_CLOSE_EXITED");
+    if (auto env = getenv("SIDE2_AUTO_CLOSE_GRACE_S"))
+      reap.auto_close_grace_s =
+          side2::parse_ttl_seconds(env, "SIDE2_AUTO_CLOSE_GRACE_S");
     std::string script = "lua/daemon/init.lua";
     if (auto env = getenv("SIDE2_DAEMON_LUA"))
       script = env;
@@ -2788,8 +2837,28 @@ int main(int argc, char **argv) {
         holders = true;
         continue;
       }
+      if (opt.starts_with("--auto-close-exited=")) {
+        reap.auto_close_exited = side2::parse_auto_close_mode(
+            std::string_view(opt).substr(20), "--auto-close-exited");
+        continue;
+      }
+      if (opt.starts_with("--auto-close-grace-s=")) {
+        reap.auto_close_grace_s = side2::parse_ttl_seconds(
+            std::string_view(opt).substr(21), "--auto-close-grace-s");
+        continue;
+      }
+      if (opt.starts_with("--dead-orphan-ttl=")) {
+        reap.dead_orphan_ttl_s = side2::parse_ttl_seconds(
+            std::string_view(opt).substr(18), "--dead-orphan-ttl");
+        continue;
+      }
+      if (opt.starts_with("--dead-kept-ttl=")) {
+        reap.dead_kept_ttl_s = side2::parse_ttl_seconds(
+            std::string_view(opt).substr(16), "--dead-kept-ttl");
+        continue;
+      }
       if (i + 1 >= argc)
-        throw std::runtime_error("expected path");
+        throw std::runtime_error("expected value for " + opt);
       if (opt == "--socket")
         path = argv[++i];
       else if (opt == "--daemon-lua")
@@ -2804,6 +2873,12 @@ int main(int argc, char **argv) {
       else if (opt == "--dead-kept-ttl")
         reap.dead_kept_ttl_s =
             side2::parse_ttl_seconds(argv[++i], "--dead-kept-ttl");
+      else if (opt == "--auto-close-exited")
+        reap.auto_close_exited =
+            side2::parse_auto_close_mode(argv[++i], "--auto-close-exited");
+      else if (opt == "--auto-close-grace-s")
+        reap.auto_close_grace_s =
+            side2::parse_ttl_seconds(argv[++i], "--auto-close-grace-s");
       else
         throw std::runtime_error("unknown option " + opt);
     }

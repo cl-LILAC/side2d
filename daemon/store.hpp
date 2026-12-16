@@ -118,5 +118,6 @@ public:
   bool register_terminal_session(const TerminalSessionRegister &);
   bool terminal_rename(const TerminalRename &);
   bool detach_reaped_terminal(SessionId);
+  bool close_terminal_pane(SessionId);
 };
 } // namespace side2
