@@ -223,6 +223,94 @@ def run(daemon):
             # Unknown fleet host returns clean MCP tool error
             bad_host=m.tool("side2_list_spaces",host="no-such-host")
             assert bad_host["isError"] and "unknown fleet host" in bad_host["structuredContent"]["message"],bad_host
-    print("MCP registry, resources, tools, workspace/tab/pane lifecycle, fleet routing, and terminal policy verified")
+
+    # Reconnect & reinitialization across side2d restart:
+    # 1) in-flight request fails explicitly with JSON-RPC error (no silent hang / no write replay)
+    # 2) write attempted while disconnected fails explicitly and is NOT queued/replayed
+    # 3) bridge stays open, reconnects + reinitializes, and subsequent calls succeed
+    import tempfile, time
+    daemon_path=Path(daemon).resolve()
+    ctl_path=daemon_path.with_name("side2ctl")
+    with tempfile.TemporaryDirectory(dir=".",prefix=".s2-mcp-restart-") as tmp:
+        rroot=Path(tmp).resolve()
+        rscript=rroot/"init.lua"
+        rscript.write_text((Path(__file__).resolve().parents[1]/"lua/daemon/init.lua").read_text())
+        rsock=rroot/"run/s"
+        def spawn_daemon():
+            p=subprocess.Popen([daemon_path,"--socket",rsock,"--state-dir",rroot/"state","--daemon-lua",rscript,"--allow-mcp-terminal-read"],cwd=rroot)
+            for _ in range(200):
+                if rsock.exists(): return p
+                time.sleep(.01)
+            raise AssertionError("daemon did not bind socket")
+        dproc=spawn_daemon()
+        bridge=Bridge(ctl_path,rsock)
+        try:
+            bridge.initialize()
+            sp0=bridge.tool("side2_create_space",name="before-restart",cwd=str(rroot),template="none")["structuredContent"]
+            assert sp0["name"]=="before-restart",sp0
+
+            # Start an in-flight blocking ask_user, then kill side2d mid-call!
+            in_flight_seq=bridge.ask()
+            # Ensure daemon has received the prompt before killing it
+            native=Native(rsock)
+            native.prompt()
+            native.sock.close()
+            dproc.terminate()
+            dproc.wait(timeout=5)
+            dproc=None
+
+            # In-flight call MUST fail explicitly on the live stdio transport
+            err_pkt=None
+            while True:
+                pkt=bridge.packet()
+                if "method" in pkt:
+                    bridge.notifications.append(pkt)
+                    continue
+                err_pkt=pkt
+                break
+            assert err_pkt["id"]==in_flight_seq and "error" in err_pkt and err_pkt["error"]["code"]==-32001,err_pkt
+            assert bridge.p.poll() is None,"MCP bridge exited on side2d disconnect"
+
+            # A write attempted while side2d is down MUST fail explicitly and MUST NOT be replayed after restart
+            write_seq=bridge.send("tools/call",{"name":"side2_create_space","arguments":{"name":"must-not-replay","cwd":str(rroot),"template":"none"}})
+            while True:
+                pkt=bridge.packet()
+                if "method" in pkt:
+                    bridge.notifications.append(pkt)
+                    continue
+                assert pkt["id"]==write_seq and "error" in pkt and pkt["error"]["code"]==-32001,pkt
+                break
+
+            # Restart side2d on the same socket & state dir; bridge reconnects & reinitializes automatically
+            dproc=spawn_daemon()
+            recovered=None
+            for _ in range(60):
+                probe_seq=bridge.send("tools/call",{"name":"side2_list_spaces","arguments":{}})
+                while True:
+                    pkt=bridge.packet()
+                    if "method" in pkt:
+                        bridge.notifications.append(pkt)
+                        continue
+                    assert pkt["id"]==probe_seq,pkt
+                    if "result" in pkt:
+                        recovered=pkt["result"]["structuredContent"]
+                    break
+                if recovered is not None:
+                    break
+                time.sleep(.05)
+            assert recovered is not None,"MCP bridge did not recover after side2d restart"
+            space_names=[s["name"] for s in recovered["spaces"]]
+            assert "before-restart" in space_names,space_names
+            assert "must-not-replay" not in space_names,space_names
+            # Verify post-reconnect writes also work cleanly
+            sp1=bridge.tool("side2_create_space",name="after-restart",cwd=str(rroot),template="none")["structuredContent"]
+            assert sp1["name"]=="after-restart",sp1
+        finally:
+            bridge.close()
+            if dproc is not None:
+                dproc.terminate()
+                dproc.wait(timeout=5)
+
+    print("MCP registry, resources, tools, workspace/tab/pane lifecycle, fleet routing, restart reconnect, and terminal policy verified")
 
 if __name__=="__main__": run(sys.argv[1])

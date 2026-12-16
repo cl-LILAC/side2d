@@ -18,7 +18,8 @@
 #include <unistd.h>
 
 using namespace side2;
-int mcp_bridge(int fd);
+int mcp_bridge(side2::Fd sock, std::string socket_path, uint16_t hello_version,
+               std::string client_name);
 
 namespace {
 void set_nonblock(int fd) {
@@ -493,7 +494,7 @@ int main(int argc, char **argv) {
         (cmd == "fleet") ? wire_v5_server_revision : protocol_version;
     auto w = std::get<Welcome>(call(Hello{hello_ver, client_name}));
     if (cmd == "mcp")
-      return mcp_bridge(sock.fd);
+      return mcp_bridge(std::move(sock), path, hello_ver, client_name);
 
     if (cmd == "status") {
       auto ws = std::get<WorkspaceState>(call(WorkspaceGet{}));
