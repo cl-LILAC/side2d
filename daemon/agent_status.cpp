@@ -1010,7 +1010,9 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
       !harness.empty() || !visible_agent_harness(recent).empty();
   for (const auto &line : recent) {
     if (contains_ci(line, "claude code") || contains_ci(line, "codex") ||
-        contains_ci(line, "antigravity") || contains_ci(line, "esc to interrupt"))
+        contains_ci(line, "antigravity") ||
+        contains_ci(line, "esc to interrupt") ||
+        contains_ci(line, "esc to cancel"))
       known_harness = true;
   }
 
@@ -1063,6 +1065,38 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
           break;
         }
       }
+    }
+
+    // Antigravity (`agy`) keeps its framed `>` input box visible while working,
+    // printing `esc to cancel` in the bottom footer (below upper_rule_idx) and
+    // the live spinner above the upper rule.
+    bool has_cancel_footer = false;
+    for (size_t i = 0; i < std::min<size_t>(recent.size(), 3); ++i) {
+      if (upper_rule_idx && i >= *upper_rule_idx)
+        break;
+      if (contains_ci(recent[i], "esc to cancel")) {
+        has_cancel_footer = true;
+        break;
+      }
+    }
+    if (has_cancel_footer) {
+      std::string detail = "Working";
+      for (size_t i = 0; i < std::min<size_t>(recent.size(), 8); ++i) {
+        const auto &line = recent[i];
+        if (starts_with_braille_spinner(line) ||
+            starts_with_ci(line, "thinking…") ||
+            starts_with_ci(line, "thinking...") ||
+            starts_with_ci(line, "working…") ||
+            starts_with_ci(line, "working...")) {
+          detail = truncate_utf8(line, 96);
+          break;
+        }
+      }
+      screen_state = AgentState::Working;
+      screen_source = "screen:working";
+      screen_detail = std::move(detail);
+      recompute();
+      return;
     }
 
     for (size_t i = 0; i < chrome_n; ++i) {

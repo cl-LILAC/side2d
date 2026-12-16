@@ -2256,9 +2256,26 @@ void agent_status(Fixture &f) {
                 agy.status().source == "screen:working",
             "real leading Braille spinner + esc to interrupt sets Working");
 
-      // Prose above the upper rule starting with Braille must not pin Working when idle
+      // Live working agy screen: keeps framed `>` prompt visible with `esc to cancel`
+      // in the bottom footer and the live Braille spinner above the upper rule.
       agy.observe_screen({
-          "⠋ example spinner line in docs",
+          "⠋  Reading file daemon/agent_status.cpp...",
+          "└ Tip: Use /compact to summarize older context",
+          "────────────────────────────────────────────────────────",
+          ">",
+          "────────────────────────────────────────────────────────",
+          "esc to cancel                               auto · Gemini 4 Neon · high",
+      });
+      check(agy.status().state == AgentState::Working &&
+                agy.status().source == "screen:working" &&
+                agy.status().detail ==
+                    "⠋  Reading file daemon/agent_status.cpp...",
+            "working agy screen with esc to cancel footer + spinner above rule sets Working");
+
+      // Prose above the upper rule starting with Braille or mentioning `esc to cancel`
+      // must NOT pin Working when idle (`? for shortcuts` footer).
+      agy.observe_screen({
+          "⠋ example spinner line in docs (esc to cancel)",
           "────────────────────────────────────────────────────────",
           ">",
           "────────────────────────────────────────────────────────",
