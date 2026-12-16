@@ -1227,9 +1227,15 @@ class Server {
           }
         }
   }
-  void flush_transcript_updates() {
-    auto updates = transcript_watcher.drain();
+  void flush_transcript_updates(bool pending_only = false) {
+    auto updates = pending_only ? transcript_watcher.drain_pending()
+                                : transcript_watcher.drain();
     for (auto &[cookie, upd] : updates) {
+      if (cookie == kWsV2TranscriptCookie) {
+        if (ws_v2)
+          ws_v2->on_transcript_update(upd);
+        continue;
+      }
       auto blob = std::make_shared<const Bytes>(encode({{}, std::move(upd)}));
       for (auto &[fd, c] : clients) {
         if (c.cookie == cookie && c.ready && !c.drop && !c.closing &&
@@ -2261,6 +2267,38 @@ public:
         }
         return res;
       };
+      ws_host.find_transcript = [this](SessionId sid,
+                                       const std::string &harness) {
+        TranscriptFind req{};
+        req.session_id = sid;
+        req.harness = harness;
+        auto it = terminals.find(sid);
+        if (it != terminals.end()) {
+          auto &t = *it->second;
+          auto ag = resolved_status(t);
+          auto pit = probes.find(sid);
+          if (req.harness.empty())
+            req.harness = ag.harness;
+          if (req.external_session_id.empty() && req.harness == ag.harness)
+            req.external_session_id = ag.external_session_id;
+          if (req.cwd.empty() && req.external_session_id.empty() &&
+              pit != probes.end()) {
+            req.cwd = pit->second.process.cwd.empty()
+                          ? pit->second.launch_cwd
+                          : pit->second.process.cwd;
+          }
+        }
+        return find_transcript(req);
+      };
+      ws_host.watch_transcript = [this](uint64_t cookie,
+                                        const std::string &path,
+                                        uint64_t offset, uint32_t max_bytes) {
+        return transcript_watcher.watch(cookie, path, offset, max_bytes);
+      };
+      ws_host.unwatch_transcript = [this](uint64_t cookie,
+                                          const std::string &path) {
+        transcript_watcher.unwatch(cookie, path);
+      };
       ws_host.now_ms = []() { return Server::now_ms(); };
       ws_v2 = std::make_unique<WsV2Server>(loop.fd, ws_unix_path,
                                            std::move(ws_host));
@@ -2320,6 +2358,8 @@ public:
       }
       if (ws_v2)
         ws_v2->tick(loop_now);
+      if (transcript_watcher.has_pending_work())
+        flush_transcript_updates(/*pending_only=*/true);
       for (auto &[fd, c] : clients) {
         if (!c.pending_frames.empty() && !c.drop && !c.closing) {
           flush_client_frames(c);
@@ -2398,6 +2438,8 @@ public:
         if (wt >= 0)
           timeout = timeout < 0 ? wt : std::min(timeout, wt);
       }
+      if (transcript_watcher.has_pending_work())
+        timeout = 0;
       if (!submit_queues.empty()) {
         uint64_t now = now_ms();
         uint64_t soonest = UINT64_MAX;

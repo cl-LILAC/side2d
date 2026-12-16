@@ -448,7 +448,7 @@ def test_full_lifecycle_and_s2f2(c: UnixWsClient, tmpdir: str):
     fs = c.call("fleet.status")
     assert fs["ok"] is True and isinstance(fs["payload"]["hosts"], list), fs
     ts = c.call("transcript.subscribe", {"session_id": sid})
-    assert ts["ok"] is False and ts["error"]["code"] == "unsupported", ts
+    assert ts["ok"] is False and ts["error"]["code"] == "not_found", ts
     assert c.call("terminal.detach", {"session_id": sid})["ok"] is True
 
     # Closing the tab while terminal is retained emits terminal.detached (NOT removed!)
@@ -747,6 +747,68 @@ def test_default_and_disabled_ws_unix(exe: str, root: Path):
         stop_daemon(p_off)
 
 
+def test_transcript_stream_live(c: UnixWsClient, home_dir: Path):
+    tdir = home_dir / ".claude" / "projects" / "demo"
+    tdir.mkdir(parents=True, exist_ok=True)
+    tfile = tdir / "live_session.jsonl"
+    line1 = json.dumps({
+        "type": "assistant",
+        "uuid": "u1",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "call_1", "name": "Bash", "input": {"command": "echo hi"}}
+            ],
+        },
+    }) + "\n"
+    tfile.write_text(line1, encoding="utf-8")
+
+    sub = c.call("transcript.subscribe", {
+        "session_id": "999",
+        "harness": "claude",
+        "path": str(tfile),
+    })
+    assert sub["ok"] is True, sub
+    p = sub["payload"]
+    sub_id = p["subscription_id"]
+    assert isinstance(sub_id, str) and sub_id.isdigit(), p
+    assert isinstance(p["epoch"], str) and p["epoch"] == "1", p
+    assert len(p["entries"]) == 1, p
+    e0 = p["entries"][0]
+    assert e0["role"] == "tool" and e0["status"] == "running" and e0["rev"] == 1, e0
+    uid = e0["uid"]
+
+    # Append matching tool_result live and assert in-place rev=2 running->complete push!
+    c.events.clear()
+    line2 = json.dumps({
+        "type": "user",
+        "uuid": "u2",
+        "message": {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "call_1", "content": "hi\n", "is_error": False}
+            ],
+        },
+    }) + "\n"
+    with tfile.open("a", encoding="utf-8") as f:
+        f.write(line2)
+        f.flush()
+
+    ev = c.wait_event(
+        lambda e: e["event"] == "transcript.entries"
+        and e["payload"].get("subscription_id") == sub_id
+    )
+    ep = ev["payload"]
+    assert ep["session_id"] == "999" and ep["harness"] == "claude", ep
+    assert len(ep["entries"]) == 1, ep
+    e1 = ep["entries"][0]
+    assert e1["uid"] == uid and e1["rev"] == 2 and e1["status"] == "complete", e1
+    assert "hi" in e1["tool_result"], e1
+
+    unsub = c.call("transcript.unsubscribe", {"subscription_id": sub_id})
+    assert unsub["ok"] is True and unsub["payload"]["removed"] == 1, unsub
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: ws_v2_test.py <path/to/side2d>", file=sys.stderr)
@@ -758,6 +820,7 @@ def main():
         try:
             c, _ = test_handshake_and_framing(ws_sock)
             test_full_lifecycle_and_s2f2(c, str(root))
+            test_transcript_stream_live(c, root / "main" / "home")
             test_resume_contract(ws_sock, c, str(root))
             c.close()
         finally:

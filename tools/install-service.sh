@@ -164,7 +164,7 @@ mkdir -p "$UNIT_DIR"
 cat > "$UNIT_PATH" <<'EOF'
 [Unit]
 Description=SIDE2 Workspace Daemon
-After=default.target
+After=network.target
 
 [Service]
 Type=simple

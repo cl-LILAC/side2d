@@ -26,6 +26,8 @@ struct WsV2ResumeResult {
   std::vector<std::pair<uint64_t, Message>> events;
 };
 
+constexpr uint64_t kWsV2TranscriptCookie = (1ULL << 62);
+
 struct WsV2Host {
   std::function<std::string()> peer_id;
   std::function<DaemonId()> daemon_id;
@@ -47,6 +49,13 @@ struct WsV2Host {
   std::function<void(SessionId, int sig)> signal_terminal;
   std::function<WsV2ResumeResult(uint64_t req_epoch, uint64_t req_cursor)>
       resume_ring;
+  std::function<TranscriptPath(SessionId, const std::string &harness)>
+      find_transcript;
+  std::function<TranscriptUpdate(uint64_t cookie, const std::string &path,
+                                 uint64_t offset, uint32_t max_bytes)>
+      watch_transcript;
+  std::function<void(uint64_t cookie, const std::string &path)>
+      unwatch_transcript;
   std::function<uint64_t()> now_ms;
 };
 
@@ -71,6 +80,7 @@ public:
   void on_fleet_update(const FleetPeerInfo &peer);
   void on_terminal_frame(SessionId sid);
   void on_terminal_removed(SessionId sid);
+  void on_transcript_update(const TranscriptUpdate &upd);
 };
 
 // Encode a TerminalFrame into the side2.v2 "S2F2" binary frame payload.

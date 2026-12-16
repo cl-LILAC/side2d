@@ -62,6 +62,10 @@ struct Fixture {
     sys_check(pid >= 0, "fork daemon");
     if (pid == 0) {
       prctl(PR_SET_PDEATHSIG, SIGTERM);
+      unsetenv("SIDE2_ACTIVITY");
+      unsetenv("SIDE2_ACTIVITY_URL");
+      unsetenv("SIDE2_ACTIVITY_CA_FILE");
+      unsetenv("SIDE2_ACTIVITY_TOKEN_FILE");
       if (isolate_home) {
         setenv("HOME", root.c_str(), 1);
         unsetenv("XDG_CONFIG_HOME");

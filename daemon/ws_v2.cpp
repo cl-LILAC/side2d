@@ -1,5 +1,7 @@
 #include "daemon/ws_v2.hpp"
 #include "daemon/log.hpp"
+#include "daemon/transcript_parser.hpp"
+#include "daemon/transcript_watch.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -820,6 +822,18 @@ struct WsV2Server::Impl {
   bool bound{};
   uint64_t next_cookie{1};
   std::map<int, Client> clients;
+
+  struct TranscriptSubInfo {
+    uint64_t sub_id{};
+    uint64_t client_cookie{};
+    uint64_t session_id{};
+    std::string harness;
+    std::string canonical_path;
+  };
+  TranscriptStreamManager transcript_mgr;
+  uint64_t next_transcript_sub_id{1};
+  std::map<uint64_t, TranscriptSubInfo> transcript_subs;
+  std::map<std::string, size_t> transcript_path_refs;
 
   Impl(int epoll_fd, std::string path, WsV2Host h)
       : ep(epoll_fd), sock_path(std::move(path)), host(std::move(h)) {
@@ -1736,11 +1750,122 @@ struct WsV2Server::Impl {
         return;
       }
 
-      if (method == "transcript.subscribe" ||
-          method == "transcript.unsubscribe") {
-        send_json(c, make_err_response(
-                         req_id, "unsupported",
-                         "transcript stream subscription not wired yet"));
+      if (method == "transcript.subscribe") {
+        uint64_t sid = req_u64(req, "session_id", 0);
+        std::string req_path = req_str(req, "path", "");
+        std::string harness = req_str(req, "harness", "");
+        uint64_t from_epoch = req_u64(req, "epoch", 0);
+        uint64_t from_cursor = req_u64(req, "cursor", 0);
+        size_t limit = size_t(req_u64(req, "limit", 0));
+
+        if (req_path.empty()) {
+          if (!sid || !host.find_transcript) {
+            send_json(c, make_err_response(
+                             req_id, "invalid",
+                             "transcript.subscribe requires path or session_id"));
+            return;
+          }
+          auto found = host.find_transcript(SessionId{sid}, harness);
+          if (found.path.empty()) {
+            send_json(c, make_err_response(req_id, "not_found",
+                                           "no transcript found for session"));
+            return;
+          }
+          req_path = found.path;
+          if (harness.empty() && !found.harness.empty())
+            harness = found.harness;
+        }
+        if (harness.empty())
+          harness = "claude";
+
+        if (!host.watch_transcript) {
+          send_json(c, make_err_response(req_id, "unsupported",
+                                         "transcript watcher unavailable"));
+          return;
+        }
+        std::error_code ec;
+        std::string canon =
+            std::filesystem::weakly_canonical(req_path, ec).string();
+        if (ec || canon.empty())
+          canon = req_path;
+
+        uint64_t sub_id = next_transcript_sub_id++;
+        bool first_for_path = (transcript_path_refs[canon] == 0);
+        if (first_for_path) {
+          auto initial = host.watch_transcript(
+              kWsV2TranscriptCookie, req_path, 0,
+              TranscriptWatcher::max_chunk_bytes);
+          // Register subscription first so stream exists with the right harness,
+          // then ingest initial snapshot bytes into the stream!
+          (void)transcript_mgr.subscribe(sub_id, harness, canon, 0, 0, 0,
+                                         c.cookie);
+          if (!initial.data.empty() || initial.truncated) {
+            (void)transcript_mgr.ingest_bytes(canon, initial.data,
+                                              initial.truncated);
+          }
+          transcript_path_refs[canon] = 1;
+          auto snap = transcript_mgr.resume(sub_id, from_epoch, from_cursor,
+                                            limit);
+          transcript_subs[sub_id] =
+              TranscriptSubInfo{sub_id, c.cookie, sid, harness, canon};
+          Json sj = to_json(snap);
+          send_json(c, make_ok_response(
+                           req_id,
+                           {{"subscription_id", u64_str(sub_id)},
+                            {"session_id", u64_str(sid)},
+                            {"harness", snap.harness},
+                            {"path", snap.path},
+                            {"epoch", u64_str(snap.epoch)},
+                            {"cursor", u64_str(snap.watermark_cursor)},
+                            {"watermark_cursor",
+                             u64_str(snap.watermark_cursor)},
+                            {"resync_required", snap.resync_required},
+                            {"meta", sj["meta"]},
+                            {"entries", sj["entries"]}}));
+        } else {
+          auto snap = transcript_mgr.subscribe(sub_id, harness, canon,
+                                               from_epoch, from_cursor, limit,
+                                               c.cookie);
+          transcript_path_refs[canon]++;
+          transcript_subs[sub_id] =
+              TranscriptSubInfo{sub_id, c.cookie, sid, harness, canon};
+          Json sj = to_json(snap);
+          send_json(c, make_ok_response(
+                           req_id,
+                           {{"subscription_id", u64_str(sub_id)},
+                            {"session_id", u64_str(sid)},
+                            {"harness", snap.harness},
+                            {"path", snap.path},
+                            {"epoch", u64_str(snap.epoch)},
+                            {"cursor", u64_str(snap.watermark_cursor)},
+                            {"watermark_cursor",
+                             u64_str(snap.watermark_cursor)},
+                            {"resync_required", snap.resync_required},
+                            {"meta", sj["meta"]},
+                            {"entries", sj["entries"]}}));
+        }
+        return;
+      }
+
+      if (method == "transcript.unsubscribe") {
+        uint64_t sub_id = req_u64(req, "subscription_id", 0);
+        uint64_t sid = req_u64(req, "session_id", 0);
+        std::string req_path = req_str(req, "path", "");
+        std::vector<uint64_t> to_remove;
+        for (const auto &[id, info] : transcript_subs) {
+          if (info.client_cookie != c.cookie)
+            continue;
+          if ((sub_id && id == sub_id) ||
+              (!sub_id && sid && info.session_id == sid) ||
+              (!sub_id && !sid && !req_path.empty() &&
+               info.canonical_path == req_path)) {
+            to_remove.push_back(id);
+          }
+        }
+        for (uint64_t id : to_remove)
+          remove_transcript_sub(id);
+        send_json(c, make_ok_response(
+                         req_id, {{"removed", to_remove.size()}}));
         return;
       }
 
@@ -1999,9 +2124,84 @@ struct WsV2Server::Impl {
     arm(c);
   }
 
+  void remove_transcript_sub(uint64_t sub_id) {
+    auto it = transcript_subs.find(sub_id);
+    if (it == transcript_subs.end())
+      return;
+    std::string canon = it->second.canonical_path;
+    transcript_subs.erase(it);
+    transcript_mgr.unsubscribe(sub_id);
+    auto pit = transcript_path_refs.find(canon);
+    if (pit != transcript_path_refs.end()) {
+      if (pit->second <= 1) {
+        transcript_path_refs.erase(pit);
+        if (host.unwatch_transcript)
+          host.unwatch_transcript(kWsV2TranscriptCookie, canon);
+      } else {
+        pit->second--;
+      }
+    }
+  }
+
+  void cleanup_client_transcripts(uint64_t client_cookie) {
+    std::vector<uint64_t> ids;
+    for (const auto &[id, info] : transcript_subs) {
+      if (info.client_cookie == client_cookie)
+        ids.push_back(id);
+    }
+    for (uint64_t id : ids)
+      remove_transcript_sub(id);
+    transcript_mgr.remove_client(client_cookie);
+  }
+
+  void on_transcript_update(const TranscriptUpdate &upd) {
+    if (transcript_subs.empty())
+      return;
+    std::error_code ec;
+    std::string canon =
+        std::filesystem::weakly_canonical(upd.path, ec).string();
+    if (ec || canon.empty())
+      canon = upd.path;
+    auto deltas = transcript_mgr.ingest_bytes(canon, upd.data, upd.truncated);
+    if (deltas.empty())
+      return;
+    std::string local_host = host.peer_id ? host.peer_id() : "local";
+    for (const auto &sd : deltas) {
+      auto sit = transcript_subs.find(sd.sub_id);
+      if (sit == transcript_subs.end())
+        continue;
+      const auto &info = sit->second;
+      for (auto &[fd, c] : clients) {
+        if (c.cookie != info.client_cookie)
+          continue;
+        if (!c.upgraded || c.drop || c.closing)
+          break;
+        if (!has_scopes(c.caller, Scope::TranscriptRead))
+          break;
+        Json dj = to_json(sd.delta);
+        Json payload{
+            {"subscription_id", u64_str(info.sub_id)},
+            {"session_id", u64_str(info.session_id)},
+            {"harness", info.harness},
+            {"path", info.canonical_path},
+            {"epoch", u64_str(sd.delta.epoch)},
+            {"change_cursor", u64_str(sd.delta.change_cursor)},
+            {"reset", sd.delta.reset},
+            {"meta", dj["meta"]},
+            {"entries", dj["entries"]},
+        };
+        send_json(c, make_event_envelope("transcript.entries",
+                                         sd.delta.change_cursor, local_host,
+                                         std::move(payload)));
+        break;
+      }
+    }
+  }
+
   void cleanup_dropped() {
     for (auto it = clients.begin(); it != clients.end();) {
       if (it->second.drop) {
+        cleanup_client_transcripts(it->second.cookie);
         if (ep >= 0 && it->first >= 0)
           epoll_ctl(ep, EPOLL_CTL_DEL, it->first, nullptr);
         it = clients.erase(it);
@@ -2157,6 +2357,10 @@ void WsV2Server::on_terminal_frame(SessionId sid) {
 
 void WsV2Server::on_terminal_removed(SessionId sid) {
   impl->on_terminal_removed(sid);
+}
+
+void WsV2Server::on_transcript_update(const TranscriptUpdate &upd) {
+  impl->on_transcript_update(upd);
 }
 
 } // namespace side2
