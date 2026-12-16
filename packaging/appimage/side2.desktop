@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=SIDE2
-Comment=Simon's Integrated Develop Environment 2
-Exec=side2
-Icon=side2
-Terminal=false
-Categories=Development;IDE;
-StartupNotify=true
