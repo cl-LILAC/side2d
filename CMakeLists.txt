@@ -54,7 +54,7 @@ add_executable(side2d
   daemon/config_store.cpp daemon/image_fetch.cpp daemon/reaper.cpp
   daemon/terminal.cpp daemon/agent_status.cpp
   daemon/holder.cpp daemon/syntax.cpp daemon/search.cpp daemon/watcher.cpp
-  daemon/transcript_watch.cpp daemon/fleet.cpp daemon/activity.cpp
+  daemon/transcript_watch.cpp daemon/transcript_parser.cpp daemon/fleet.cpp daemon/activity.cpp
   daemon/lsp.cpp daemon/mcp.cpp daemon/lua_daemon.cpp
   daemon/ops.cpp daemon/ws_v2.cpp
   tools/side2ctl.cpp tools/mcp_bridge.cpp tools/ws_bridge.cpp tools/tui.cpp)
@@ -89,6 +89,10 @@ if(BUILD_TESTING)
   target_link_libraries(wire_golden PRIVATE side2_shared)
   add_test(NAME wire_golden COMMAND wire_golden)
   set_tests_properties(wire_golden PROPERTIES TIMEOUT 15)
+  add_executable(transcript_stream_tests tests/transcript_stream_tests.cpp daemon/transcript_parser.cpp daemon/transcript_watch.cpp)
+  target_link_libraries(transcript_stream_tests PRIVATE side2_shared side2_json)
+  add_test(NAME transcript_stream_tests COMMAND transcript_stream_tests "${PROJECT_SOURCE_DIR}/tests/fixtures/transcripts")
+  set_tests_properties(transcript_stream_tests PROPERTIES TIMEOUT 20)
   add_executable(side2_daemon_tests tests/daemon_tests.cpp daemon/agent_status.cpp)
   target_link_libraries(side2_daemon_tests PRIVATE side2_shared)
   add_dependencies(side2_daemon_tests side2d)

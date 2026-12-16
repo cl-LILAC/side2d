@@ -17,8 +17,9 @@ const fs::path claude_root = ".claude/projects";
 const fs::path codex_root = ".codex/sessions";
 const fs::path agy_root = ".gemini/antigravity-cli/brain";
 
-constexpr uint32_t watch_mask =
-    IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE;
+constexpr uint32_t watch_mask = IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO |
+                                IN_CREATE | IN_DELETE | IN_MOVED_FROM |
+                                IN_DELETE_SELF | IN_MOVE_SELF;
 
 fs::path daemon_home() {
   const char *env = getenv("HOME");
@@ -76,7 +77,7 @@ Fd open_dir_pinned(const fs::path &home, const fs::path &dir) {
 
 struct OpenedTranscript {
   Fd fd;
-  struct stat info{};
+  struct stat info {};
 };
 
 OpenedTranscript open_transcript_pinned(const fs::path &home,
@@ -105,11 +106,12 @@ OpenedTranscript open_transcript_pinned(const fs::path &home,
 
 TranscriptUpdate read_incremental(int fd, uint64_t file_size, uint64_t offset,
                                   uint32_t max_bytes,
-                                  const std::string &client_path) {
+                                  const std::string &client_path,
+                                  bool force_reset) {
   TranscriptUpdate out;
   out.path = client_path;
   out.file_size = file_size;
-  out.truncated = file_size < offset;
+  out.truncated = force_reset || (file_size < offset);
   uint64_t read_off = out.truncated ? 0 : offset;
   uint64_t avail = file_size > read_off ? (file_size - read_off) : 0;
   uint64_t want = std::min<uint64_t>(max_bytes, avail);
@@ -182,6 +184,36 @@ void TranscriptWatcher::release_dir_watch(const std::string &dir) {
   }
 }
 
+void TranscriptWatcher::mark_dir_paths_dirty(const std::string &dir,
+                                             bool mark_replaced) {
+  for (auto &[canonical, subs] : path_subs) {
+    if (fs::path(canonical).parent_path().string() == dir) {
+      pending_dirty.insert(canonical);
+      if (mark_replaced) {
+        for (auto &[_, sub] : subs) {
+          if (sub.has_identity)
+            sub.saw_missing = true;
+        }
+      }
+    }
+  }
+}
+
+void TranscriptWatcher::try_reacquire_dir_watches() {
+  if (inotify_fd.fd < 0)
+    return;
+  for (auto &[dir, dw] : dir_watches) {
+    if (dw.wd >= 0)
+      continue;
+    int wd = inotify_add_watch(inotify_fd.fd, dir.c_str(), watch_mask);
+    if (wd >= 0) {
+      dw.wd = wd;
+      wd_to_dirs[wd].insert(dir);
+      mark_dir_paths_dirty(dir);
+    }
+  }
+}
+
 void TranscriptWatcher::remove_subscription(uint64_t client_cookie,
                                             const std::string &canonical_path) {
   if (auto cit = client_paths.find(client_cookie); cit != client_paths.end()) {
@@ -195,6 +227,7 @@ void TranscriptWatcher::remove_subscription(uint64_t client_cookie,
   pit->second.erase(client_cookie);
   if (pit->second.empty()) {
     std::string dir = fs::path(canonical_path).parent_path().string();
+    pending_dirty.erase(canonical_path);
     path_subs.erase(pit);
     release_dir_watch(dir);
   }
@@ -210,54 +243,91 @@ TranscriptUpdate TranscriptWatcher::watch(uint64_t client_cookie,
   std::string canonical = real.string();
   uint32_t limit = std::clamp(max_bytes, min_chunk_bytes, max_chunk_bytes);
 
-  auto &cset = client_paths[client_cookie];
-  bool already_watching_this = cset.contains(canonical);
-  if (!already_watching_this && cset.size() >= max_watches_per_client) {
-    if (cset.empty())
-      client_paths.erase(client_cookie);
-    throw Problem(ErrorCode::Limit, "too many watched transcripts");
+  bool already_watching_this = false;
+  if (auto cit = client_paths.find(client_cookie); cit != client_paths.end()) {
+    already_watching_this = cit->second.contains(canonical);
+    if (!already_watching_this && cit->second.size() >= max_watches_per_client)
+      throw Problem(ErrorCode::Limit, "too many watched transcripts");
+  }
+
+  // Verify the parent directory exists and is safe before installing the
+  // directory watch.
+  (void)open_dir_pinned(home, real.parent_path());
+
+  // Watch-before-snapshot: install (or re-acquire) the directory watch BEFORE
+  // reading the initial chunk so any bytes appended or files replaced during
+  // setup queue an inotify event and are never stranded.
+  std::string dir = real.parent_path().string();
+  bool path_is_new = !path_subs.contains(canonical);
+  if (path_is_new) {
+    acquire_dir_watch(dir);
+  } else {
+    try_reacquire_dir_watches();
   }
 
   TranscriptUpdate initial;
+  Subscription sub;
+  sub.client_path = path;
+  sub.max_bytes = limit;
+
   try {
     auto file = open_transcript_pinned(home, real);
-    initial = read_incremental(file.fd.fd, uint64_t(file.info.st_size), offset,
-                               limit, path);
+    uint64_t file_size = uint64_t(file.info.st_size);
+    initial = read_incremental(file.fd.fd, file_size, offset, limit, path,
+                               /*force_reset=*/false);
+    sub.offset = initial.next_offset;
+    sub.has_identity = true;
+    sub.dev = file.info.st_dev;
+    sub.ino = file.info.st_ino;
+    sub.last_size = file_size;
+    sub.saw_missing = false;
   } catch (const Problem &e) {
     if (e.code != ErrorCode::Missing) {
-      if (cset.empty())
-        client_paths.erase(client_cookie);
+      if (path_is_new)
+        release_dir_watch(dir);
       throw;
     }
-    // File does not exist yet: verify its parent directory exists and is safe,
-    // then watch for IN_CREATE / IN_MOVED_TO.
-    try {
-      (void)open_dir_pinned(home, real.parent_path());
-    } catch (...) {
-      if (cset.empty())
-        client_paths.erase(client_cookie);
-      throw;
-    }
+    // File does not exist yet: directory is already watched for IN_CREATE /
+    // IN_MOVED_TO.
     initial.path = path;
     initial.file_size = 0;
     initial.next_offset = 0;
     initial.truncated = offset > 0;
+    sub.offset = 0;
+    sub.has_identity = false;
+    sub.dev = 0;
+    sub.ino = 0;
+    sub.last_size = 0;
+    sub.saw_missing = false;
+  } catch (...) {
+    if (path_is_new)
+      release_dir_watch(dir);
+    throw;
   }
 
-  bool path_is_new = !path_subs.contains(canonical);
-  if (path_is_new) {
+  client_paths[client_cookie].insert(canonical);
+  path_subs[canonical][client_cookie] = std::move(sub);
+
+  // Reconcile once: if the initial snapshot was capped by max_bytes or the file
+  // already grew past next_offset during setup, mark the path pending so the
+  // tail is guaranteed to drain without waiting for another notification.
+  bool needs_reconcile = initial.next_offset < initial.file_size;
+  if (!needs_reconcile) {
     try {
-      acquire_dir_watch(real.parent_path().string());
-    } catch (...) {
-      if (cset.empty())
-        client_paths.erase(client_cookie);
-      throw;
+      auto check = open_transcript_pinned(home, real);
+      const auto &stored = path_subs[canonical][client_cookie];
+      uint64_t now_size = uint64_t(check.info.st_size);
+      if (!stored.has_identity || check.info.st_dev != stored.dev ||
+          check.info.st_ino != stored.ino || now_size != stored.last_size ||
+          now_size > stored.offset) {
+        needs_reconcile = true;
+      }
+    } catch (const Problem &) {
     }
   }
+  if (needs_reconcile)
+    pending_dirty.insert(canonical);
 
-  cset.insert(canonical);
-  path_subs[canonical][client_cookie] =
-      Subscription{path, initial.next_offset, limit};
   return initial;
 }
 
@@ -301,13 +371,12 @@ void TranscriptWatcher::remove_client(uint64_t client_cookie) {
     remove_subscription(client_cookie, canonical);
 }
 
-std::vector<std::pair<uint64_t, TranscriptUpdate>> TranscriptWatcher::drain() {
-  std::vector<std::pair<uint64_t, TranscriptUpdate>> out;
+void TranscriptWatcher::poll_inotify_events() {
   if (inotify_fd.fd < 0)
-    return out;
+    return;
 
-  std::set<std::string> dirty;
   bool overflow = false;
+  bool need_reacquire = false;
   alignas(inotify_event) char buf[16384];
   for (int batch = 0; batch < 64; ++batch) {
     auto n = read(inotify_fd.fd, buf, sizeof buf);
@@ -328,14 +397,24 @@ std::vector<std::pair<uint64_t, TranscriptUpdate>> TranscriptWatcher::drain() {
         overflow = true;
         continue;
       }
-      if (ev.mask & IN_IGNORED) {
+      if (ev.mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) {
         if (auto wit = wd_to_dirs.find(ev.wd); wit != wd_to_dirs.end()) {
-          for (const auto &dir : wit->second) {
+          std::vector<std::string> dirs(wit->second.begin(), wit->second.end());
+          for (const auto &dir : dirs) {
             if (auto dit = dir_watches.find(dir);
-                dit != dir_watches.end() && dit->second.wd == ev.wd)
+                dit != dir_watches.end() && dit->second.wd == ev.wd) {
               dit->second.wd = -1;
+              need_reacquire = true;
+            }
+            mark_dir_paths_dirty(dir, /*mark_replaced=*/true);
           }
-          wd_to_dirs.erase(wit);
+          if (ev.mask & IN_IGNORED) {
+            wd_to_dirs.erase(wit);
+          } else {
+            if (inotify_fd.fd >= 0 && ev.wd >= 0)
+              inotify_rm_watch(inotify_fd.fd, ev.wd);
+            wd_to_dirs.erase(wit);
+          }
         }
         continue;
       }
@@ -348,19 +427,54 @@ std::vector<std::pair<uint64_t, TranscriptUpdate>> TranscriptWatcher::drain() {
       if (!namelen)
         continue;
       std::string name(ev.name, namelen);
+      bool unlinked = (ev.mask & (IN_DELETE | IN_MOVED_FROM)) != 0;
       for (const auto &dir : wit->second) {
         std::string candidate = (fs::path(dir) / name).string();
-        if (path_subs.contains(candidate))
-          dirty.insert(std::move(candidate));
+        if (auto pit = path_subs.find(candidate); pit != path_subs.end()) {
+          if (unlinked) {
+            for (auto &[_, sub] : pit->second) {
+              if (sub.has_identity)
+                sub.saw_missing = true;
+            }
+          }
+          pending_dirty.insert(std::move(candidate));
+        }
       }
     }
   }
 
   if (overflow) {
     for (const auto &[canonical, _] : path_subs)
-      dirty.insert(canonical);
+      pending_dirty.insert(canonical);
   }
-  if (dirty.empty())
+  if (need_reacquire) {
+    try_reacquire_dir_watches();
+  } else {
+    // Retry any previously invalidated directory watches whose directories may
+    // have been recreated.
+    for (const auto &[_, dw] : dir_watches) {
+      if (dw.wd < 0) {
+        try_reacquire_dir_watches();
+        break;
+      }
+    }
+  }
+}
+
+std::vector<std::pair<uint64_t, TranscriptUpdate>> TranscriptWatcher::drain() {
+  return drain_budgeted(default_tick_budget_bytes);
+}
+
+std::vector<std::pair<uint64_t, TranscriptUpdate>>
+TranscriptWatcher::drain_budgeted(uint64_t tick_budget_bytes) {
+  poll_inotify_events();
+  return drain_pending(tick_budget_bytes);
+}
+
+std::vector<std::pair<uint64_t, TranscriptUpdate>>
+TranscriptWatcher::drain_pending(uint64_t tick_budget_bytes) {
+  std::vector<std::pair<uint64_t, TranscriptUpdate>> out;
+  if (pending_dirty.empty())
     return out;
 
   fs::path home;
@@ -370,29 +484,146 @@ std::vector<std::pair<uint64_t, TranscriptUpdate>> TranscriptWatcher::drain() {
     return out;
   }
 
-  for (const auto &canonical : dirty) {
-    auto pit = path_subs.find(canonical);
-    if (pit == path_subs.end() || pit->second.empty())
-      continue;
+  // Build a fair round-robin order starting strictly after round_robin_cursor.
+  std::vector<std::string> ordered;
+  ordered.reserve(pending_dirty.size());
+  auto split = round_robin_cursor.empty()
+                   ? pending_dirty.begin()
+                   : pending_dirty.upper_bound(round_robin_cursor);
+  for (auto it = split; it != pending_dirty.end(); ++it)
+    ordered.push_back(*it);
+  for (auto it = pending_dirty.begin(); it != split; ++it)
+    ordered.push_back(*it);
+
+  // Capture each dirty path's file descriptor, identity, and frontier size once
+  // so bounded multi-chunk draining converges cleanly to the captured frontier.
+  struct Frontier {
+    std::string canonical;
     OpenedTranscript file;
-    try {
-      file = open_transcript_pinned(home, fs::path(canonical));
-    } catch (const Problem &) {
-      // File vanished or transiently unreadable: skip safely without crashing.
+    uint64_t size{};
+    bool active{true};
+  };
+  std::vector<Frontier> frontiers;
+  frontiers.reserve(ordered.size());
+
+  for (const auto &canonical : ordered) {
+    auto pit = path_subs.find(canonical);
+    if (pit == path_subs.end() || pit->second.empty()) {
+      pending_dirty.erase(canonical);
       continue;
     }
-    uint64_t file_size = uint64_t(file.info.st_size);
-    for (auto &[cookie, sub] : pit->second) {
-      try {
-        auto upd = read_incremental(file.fd.fd, file_size, sub.offset,
-                                    sub.max_bytes, sub.client_path);
-        sub.offset = upd.next_offset;
-        if (!upd.data.empty() || upd.truncated)
-          out.emplace_back(cookie, std::move(upd));
-      } catch (const Problem &) {
+    try {
+      auto file = open_transcript_pinned(home, fs::path(canonical));
+      uint64_t sz = uint64_t(file.info.st_size);
+      frontiers.push_back(Frontier{canonical, std::move(file), sz, true});
+    } catch (const Problem &e) {
+      if (e.code == ErrorCode::Missing) {
+        for (auto &[_, sub] : pit->second) {
+          if (sub.has_identity)
+            sub.saw_missing = true;
+        }
       }
+      // File vanished or transiently unreadable: clear from pending until the
+      // next event without crashing.
+      pending_dirty.erase(canonical);
     }
   }
+
+  uint64_t budget_used = 0;
+  bool budget_exhausted = false;
+  constexpr size_t max_passes = 4096;
+
+  for (size_t pass = 0; pass < max_passes && !budget_exhausted; ++pass) {
+    bool any_active = false;
+    bool made_progress = false;
+
+    for (auto &f : frontiers) {
+      if (!f.active)
+        continue;
+      auto pit = path_subs.find(f.canonical);
+      if (pit == path_subs.end() || pit->second.empty()) {
+        f.active = false;
+        pending_dirty.erase(f.canonical);
+        continue;
+      }
+
+      bool path_needs_more = false;
+      for (auto &[cookie, sub] : pit->second) {
+        bool replaced =
+            sub.has_identity &&
+            (sub.saw_missing || sub.dev != f.file.info.st_dev ||
+             sub.ino != f.file.info.st_ino);
+        bool shrank = f.size < sub.offset;
+        bool force_reset = replaced || shrank;
+        bool needs_read = force_reset || (sub.offset < f.size);
+        if (!needs_read) {
+          // Record identity on first successful stat even if empty.
+          sub.has_identity = true;
+          sub.dev = f.file.info.st_dev;
+          sub.ino = f.file.info.st_ino;
+          sub.last_size = f.size;
+          sub.saw_missing = false;
+          continue;
+        }
+
+        if (tick_budget_bytes > 0 && budget_used >= tick_budget_bytes) {
+          path_needs_more = true;
+          budget_exhausted = true;
+          break;
+        }
+
+        uint32_t step_limit = sub.max_bytes;
+        if (tick_budget_bytes > 0) {
+          uint64_t rem = tick_budget_bytes - budget_used;
+          if (budget_used > 0 && rem < min_chunk_bytes && !force_reset) {
+            path_needs_more = true;
+            budget_exhausted = true;
+            break;
+          }
+          if (rem < step_limit)
+            step_limit = std::max<uint32_t>(min_chunk_bytes, uint32_t(rem));
+        }
+
+        try {
+          auto upd = read_incremental(f.file.fd.fd, f.size, sub.offset,
+                                      step_limit, sub.client_path, force_reset);
+          uint64_t bytes_read = upd.data.size();
+          sub.has_identity = true;
+          sub.dev = f.file.info.st_dev;
+          sub.ino = f.file.info.st_ino;
+          sub.last_size = f.size;
+          sub.saw_missing = false;
+          sub.offset = upd.next_offset;
+          budget_used += bytes_read;
+          if (!upd.data.empty() || upd.truncated) {
+            out.emplace_back(cookie, std::move(upd));
+            made_progress = true;
+          }
+          // Continue draining on subsequent passes only if bytes remain up to
+          // the captured frontier AND this read actually made progress (avoids
+          // spinning if the file shrank concurrently before pread).
+          if (sub.offset < f.size && bytes_read > 0)
+            path_needs_more = true;
+        } catch (const Problem &) {
+        }
+      }
+
+      if (!path_needs_more) {
+        f.active = false;
+        pending_dirty.erase(f.canonical);
+      } else {
+        any_active = true;
+      }
+
+      if (budget_exhausted)
+        break;
+      round_robin_cursor = f.canonical;
+    }
+
+    if (!any_active || !made_progress)
+      break;
+  }
+
   return out;
 }
 
