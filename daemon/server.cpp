@@ -907,7 +907,12 @@ class Server {
     AgentState previous_state{AgentState::Unknown};
     std::optional<Generation> screen_generation;
     std::string screen_harness;
+    AgentStatusUpdate screen_status;
     std::pair<std::string, std::string> published;
+    bool has_published_status{};
+    AgentState published_state{AgentState::Unknown};
+    std::string published_source;
+    std::string published_detail;
   };
   std::map<SessionId, IdentityProbe> probes;
   uint64_t identity_tick_ms{};
@@ -1243,12 +1248,42 @@ class Server {
       probe.next_probe_ms = now + 1000;
     }
     if (probe.screen_generation != t.summary.generation) {
-      probe.screen_harness =
-          visible_agent_harness(frame_plain_lines(t.current_screen()));
+      auto lines = frame_plain_lines(t.current_screen());
+      probe.screen_harness = visible_agent_harness(lines);
+      if (t.is_held() && t.summary.alive) {
+        AgentStatusTracker local_screen(t.summary.session_id);
+        std::string h = !t.current_agent_status().harness.empty()
+                            ? t.current_agent_status().harness
+                            : (!probe.process.harness.empty()
+                                   ? probe.process.harness
+                                   : probe.screen_harness);
+        if (!h.empty())
+          local_screen.set_identity(h, "");
+        local_screen.observe_screen(lines);
+        probe.screen_status = local_screen.status();
+      } else {
+        probe.screen_status = {};
+      }
       probe.screen_generation = t.summary.generation;
     }
     auto ag = with_detected_identity(t.current_agent_status(), probe.process,
                                      probe.screen_harness);
+    if (t.is_held() && t.summary.alive &&
+        probe.screen_status.state != AgentState::Unknown) {
+      bool holder_is_explicit =
+          !ag.source.empty() && ag.source != "unknown" &&
+          ag.source != "hook" && !ag.source.starts_with("screen:");
+      bool daemon_high_priority =
+          probe.screen_status.source == "screen:approval" ||
+          probe.screen_status.source == "screen:question";
+      if (!holder_is_explicit &&
+          (daemon_high_priority || ag.source.empty() ||
+           ag.source == "unknown" || ag.source.starts_with("screen:"))) {
+        ag.state = probe.screen_status.state;
+        ag.source = probe.screen_status.source;
+        ag.detail = probe.screen_status.detail;
+      }
+    }
     if (ag.harness.empty())
       ag.harness = probe.discovered.harness;
     if (ag.external_session_id.empty() &&
@@ -1343,8 +1378,16 @@ class Server {
     if (unread != t.unread || newly_blocked)
       emit(TerminalStatusUpdate{sid, t.attention, t.unread, t.summary.alive,
                                 t.summary.exit_status});
-    if (!only_if_changed || identity != published) {
+    bool status_changed = !probe.has_published_status ||
+                          ag.state != probe.published_state ||
+                          ag.source != probe.published_source ||
+                          ag.detail != probe.published_detail;
+    if (!only_if_changed || identity != published || status_changed) {
       published = std::move(identity);
+      probe.has_published_status = true;
+      probe.published_state = ag.state;
+      probe.published_source = ag.source;
+      probe.published_detail = ag.detail;
       emit(ag);
     }
     return ag;
@@ -1449,6 +1492,8 @@ class Server {
     }
     if (res.agent_updated)
       publish_agent(t);
+    else if (res.frame_updated && t.is_held())
+      publish_agent(t, true);
     if (res.exited) {
       record_terminal_dead(sid);
       emit(*res.exited, sid);

@@ -115,6 +115,102 @@ bool starts_with_ci(std::string_view s, std::string_view prefix) {
   return to_lower(s.substr(0, prefix.size())) == to_lower(prefix);
 }
 
+std::string truncate_utf8(std::string_view s, size_t max_bytes = 96) {
+  if (s.size() <= max_bytes)
+    return std::string(s);
+  size_t n = max_bytes;
+  while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80)
+    --n;
+  return std::string(s.substr(0, n));
+}
+
+bool is_numbered_option_line(std::string_view line) {
+  size_t i = 0;
+  auto skip_ws = [&] {
+    while (i < line.size() &&
+           std::isspace(static_cast<unsigned char>(line[i])))
+      ++i;
+  };
+  skip_ws();
+  // Optional selection cursor / bullet prefix (`>`, `❯`, `›`, `●`, `○`, `☐`, `☑`, `*`, `•`)
+  static constexpr std::string_view prefixes[] = {
+      ">", "*", "❯", "›", "●", "○", "☐", "☑", "•", "▸", "▶"};
+  for (auto p : prefixes) {
+    if (line.substr(i).starts_with(p)) {
+      i += p.size();
+      skip_ws();
+      break;
+    }
+  }
+  size_t digit_start = i;
+  while (i < line.size() &&
+         std::isdigit(static_cast<unsigned char>(line[i])))
+    ++i;
+  if (i == digit_start || i >= line.size())
+    return false;
+  if (line[i] != '.' && line[i] != ')')
+    return false;
+  ++i;
+  return i == line.size() ||
+         std::isspace(static_cast<unsigned char>(line[i]));
+}
+
+bool is_question_counter_line(std::string_view line) {
+  if (!starts_with_ci(line, "question "))
+    return false;
+  size_t i = 9;
+  while (i < line.size() &&
+         std::isspace(static_cast<unsigned char>(line[i])))
+    ++i;
+  size_t d1 = i;
+  while (i < line.size() &&
+         std::isdigit(static_cast<unsigned char>(line[i])))
+    ++i;
+  if (i == d1 || i >= line.size() || line[i] != '/')
+    return false;
+  ++i;
+  size_t d2 = i;
+  while (i < line.size() &&
+         std::isdigit(static_cast<unsigned char>(line[i])))
+    ++i;
+  if (i == d2)
+    return false;
+  return i == line.size() || line[i] == ':' ||
+         std::isspace(static_cast<unsigned char>(line[i]));
+}
+
+bool is_question_footer_line(std::string_view line, size_t numbered_options) {
+  bool has_nav_arrows = contains_ci(line, "↑/↓ navigate") ||
+                        contains_ci(line, "↑/↓ to navigate");
+  bool has_nav_word =
+      has_nav_arrows || contains_ci(line, "navigate") ||
+      contains_ci(line, "↑/↓");
+  bool has_select = contains_ci(line, "enter select") ||
+                    contains_ci(line, "enter to select");
+  bool has_toggle = contains_ci(line, "space toggle") ||
+                    contains_ci(line, "space to toggle");
+  bool has_submit = contains_ci(line, "enter submit") ||
+                    contains_ci(line, "enter to submit") ||
+                    contains_ci(line, "enter confirm");
+  bool has_skip_or_cancel = contains_ci(line, "esc skip") ||
+                            contains_ci(line, "esc to cancel") ||
+                            contains_ci(line, "esc to interrupt");
+
+  if (has_nav_arrows &&
+      (has_select || has_toggle || has_submit || contains_ci(line, "esc skip") ||
+       contains_ci(line, "→ next")))
+    return true;
+  if (has_select && (has_nav_word || has_skip_or_cancel))
+    return true;
+  if (has_toggle && (has_nav_word || has_submit || has_skip_or_cancel))
+    return true;
+  if (has_submit && numbered_options >= 2 &&
+      (has_nav_word || has_skip_or_cancel ||
+       contains_ci(line, "tab to add notes")))
+    return true;
+  return false;
+}
+
 bool starts_with_braille_spinner(std::string_view s) {
   // Real terminal spinner lines start with a single Braille glyph (U+2800..U+28FF:
   // UTF-8 E2 A0 80 .. E2 A3 BF) followed by whitespace or end-of-line.
@@ -783,11 +879,128 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
       if (contains_ci(line, pat)) {
         screen_state = AgentState::Blocked;
         screen_source = "screen:approval";
-        screen_detail = line.size() > 96 ? line.substr(0, 96) : line;
+        screen_detail = truncate_utf8(line, 96);
         screen_is_approval = true;
         recompute();
         return;
       }
+    }
+  }
+
+  // 1b. Interactive multi-choice question TUI detection (agy ask_question,
+  //     Claude Code AskUserQuestion, Codex request_user_input).
+  {
+    const size_t footer_n = std::min<size_t>(recent.size(), 4);
+    bool has_idle_shortcuts_footer = false;
+    for (size_t i = 0; i < std::min<size_t>(recent.size(), 3); ++i) {
+      if (contains_ci(recent[i], "? for shortcuts") ||
+          contains_ci(recent[i], "shift+tab") ||
+          contains_ci(recent[i], "ctrl+c to exit")) {
+        has_idle_shortcuts_footer = true;
+        break;
+      }
+    }
+
+    size_t numbered_options = 0;
+    for (const auto &line : recent) {
+      if (is_numbered_option_line(line))
+        ++numbered_options;
+    }
+
+    bool is_question_tui = false;
+    if (!has_idle_shortcuts_footer) {
+      for (size_t i = 0; i < footer_n; ++i) {
+        if (is_question_footer_line(recent[i], numbered_options)) {
+          is_question_tui = true;
+          break;
+        }
+      }
+      // Structural fallback for agy `Question` + horizontal rule + `Question N/M:`
+      // (e.g. if the footer wrapped/clipped on a narrow terminal).
+      if (!is_question_tui && recent.size() >= 3) {
+        std::vector<std::string_view> chrono(recent.rbegin(), recent.rend());
+        bool saw_header_rule = false;
+        bool saw_counter = false;
+        for (size_t k = 0; k < chrono.size(); ++k) {
+          auto low = to_lower(chrono[k]);
+          if ((low == "question" || low == "questions") &&
+              k + 1 < chrono.size() && is_horizontal_rule(chrono[k + 1])) {
+            saw_header_rule = true;
+          } else if (saw_header_rule && is_question_counter_line(chrono[k])) {
+            saw_counter = true;
+          }
+        }
+        bool has_cancel_footer = false;
+        for (size_t i = 0; i < std::min<size_t>(recent.size(), 2); ++i) {
+          if (contains_ci(recent[i], "esc to cancel") ||
+              contains_ci(recent[i], "esc skip"))
+            has_cancel_footer = true;
+        }
+        if (saw_counter && (numbered_options >= 2 || has_cancel_footer))
+          is_question_tui = true;
+      }
+    }
+
+    if (is_question_tui) {
+      std::vector<std::string_view> chrono(recent.rbegin(), recent.rend());
+      std::string detail;
+      // Priority 1: `Question N/M: <text>` (or `Question N/M` + next line)
+      for (size_t k = 0; k < chrono.size(); ++k) {
+        if (!is_question_counter_line(chrono[k]))
+          continue;
+        auto colon = chrono[k].find(':');
+        if (colon != std::string_view::npos &&
+            !trim(chrono[k].substr(colon + 1)).empty()) {
+          detail = truncate_utf8(chrono[k], 96);
+        } else if (k + 1 < chrono.size() && !is_horizontal_rule(chrono[k + 1]) &&
+                   !is_numbered_option_line(chrono[k + 1]) &&
+                   !is_question_footer_line(chrono[k + 1], numbered_options)) {
+          detail = truncate_utf8(
+              std::string(chrono[k]) + ": " + std::string(chrono[k + 1]), 96);
+        } else {
+          detail = truncate_utf8(chrono[k], 96);
+        }
+        break;
+      }
+      // Priority 2: question prompt line directly above the first numbered option
+      if (detail.empty()) {
+        std::optional<size_t> first_opt;
+        for (size_t k = 0; k < chrono.size(); ++k) {
+          if (is_numbered_option_line(chrono[k])) {
+            first_opt = k;
+            break;
+          }
+        }
+        if (first_opt && *first_opt > 0) {
+          std::string fallback_line;
+          for (size_t k = *first_opt; k-- > 0;) {
+            auto line = chrono[k];
+            if (is_horizontal_rule(line))
+              break;
+            auto low = to_lower(line);
+            if (low == "question" || low == "questions")
+              break;
+            if (line.ends_with('?')) {
+              detail = truncate_utf8(line, 96);
+              break;
+            }
+            if (fallback_line.empty() && !line.starts_with("☐") &&
+                !line.starts_with("☑"))
+              fallback_line = truncate_utf8(line, 96);
+          }
+          if (detail.empty() && !fallback_line.empty())
+            detail = std::move(fallback_line);
+        }
+      }
+      if (detail.empty())
+        detail = "Waiting for answer";
+
+      screen_state = AgentState::Blocked;
+      screen_source = "screen:question";
+      screen_detail = std::move(detail);
+      screen_is_approval = true;
+      recompute();
+      return;
     }
   }
 
@@ -866,7 +1079,7 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
           starts_with_ci(line, "working...")) {
         screen_state = AgentState::Working;
         screen_source = "screen:working";
-        screen_detail = line.size() > 96 ? line.substr(0, 96) : line;
+        screen_detail = truncate_utf8(line, 96);
         recompute();
         return;
       }

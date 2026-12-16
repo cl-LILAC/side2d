@@ -2267,6 +2267,84 @@ void agent_status(Fixture &f) {
       check(agy.status().state == AgentState::Idle &&
                 agy.status().source == "screen:prompt",
             "Braille line above upper input rule ignored when idle");
+
+      // Interactive question TUIs: agy ask_question (beats prior hook Working!)
+      agy.apply_report({SessionId{101}, AgentState::Working, "hook", "Running",
+                        "agy", "ext-agy", 1});
+      agy.observe_screen({
+          "Question",
+          "────────────────────────────────────────────────────────────────────────────",
+          "",
+          "Question 1/5: How would you like to handle 3D models for his Fakemon?",
+          "",
+          "> 1. (Recommended) External image-to-3D API (JIT + cached .glb) with 2.5D cutout fallback",
+          "  2. External image-to-3D API only (hologram loading screen on first battle)",
+          "  3. Local GPU image-to-3D on this host (if you have a beefy GPU you want to use)",
+          "  4. 2.5D art cutouts in a full 3D stadium (no external 3D API needed)",
+          "  5. Write-in...",
+          "",
+          "  ↑/↓ Navigate · → Next · enter Select · esc Skip",
+          "esc to cancel                                              auto · Gemini 4 Neon · high",
+      });
+      check(agy.status().state == AgentState::Blocked &&
+                agy.status().source == "screen:question" &&
+                agy.status().detail ==
+                    "Question 1/5: How would you like to handle 3D models for his Fakemon?",
+            "agy ask_question TUI detected as Blocked with extracted question");
+
+      // Claude Code AskUserQuestion TUI
+      AgentStatusTracker claude_q(SessionId{102});
+      claude_q.set_identity("claude", "ext-cl");
+      claude_q.observe_screen({
+          "☐ Storage",
+          "How should we persist sessions?",
+          "",
+          "❯ 1. SQLite database",
+          "  2. JSON files on disk",
+          "  3. Type something.",
+          "",
+          "Enter to select · ↑/↓ to navigate · Esc to cancel",
+      });
+      check(claude_q.status().state == AgentState::Blocked &&
+                claude_q.status().source == "screen:question" &&
+                claude_q.status().detail == "How should we persist sessions?",
+            "Claude AskUserQuestion TUI detected as Blocked with prompt text");
+
+      // Codex interactive request_user_input TUI
+      AgentStatusTracker codex_q(SessionId{103});
+      codex_q.set_identity("codex", "ext-cx");
+      codex_q.observe_screen({
+          "Question 1/2",
+          "Which backend should we target?",
+          "› 1. PostgreSQL (Recommended)",
+          "  2. SQLite",
+          "  3. Type your own answer",
+          "tab to add notes | enter to submit answer | esc to interrupt",
+      });
+      check(codex_q.status().state == AgentState::Blocked &&
+                codex_q.status().source == "screen:question" &&
+                codex_q.status().detail ==
+                    "Question 1/2: Which backend should we target?",
+            "Codex request_user_input TUI detected as Blocked with prompt text");
+
+      // Non-matching prose quoting question chrome above an idle prompt must stay Idle
+      AgentStatusTracker agy_prose(SessionId{104});
+      agy_prose.set_identity("agy", "ext-prose");
+      agy_prose.observe_screen({
+          "Question",
+          "────────────────────────────────────────────────────────",
+          "Question 1/5: Example quoted in reply prose",
+          "> 1. Option A",
+          "  2. Option B",
+          "  ↑/↓ Navigate · enter Select · esc Skip",
+          "────────────────────────────────────────────────────────",
+          "> ",
+          "────────────────────────────────────────────────────────",
+          "? for shortcuts   auto · Gemini 4 Neon",
+      });
+      check(agy_prose.status().state == AgentState::Idle &&
+                agy_prose.status().source == "screen:prompt",
+            "quoted question TUI prose above idle prompt must not false-trigger Blocked");
     }
   }
 
