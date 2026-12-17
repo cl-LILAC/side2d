@@ -1,0 +1,1249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SIDE2 Architecture &amp; Modernization Visual Guide (Phases 1–4)</title>
+<style>
+  :root {
+    --bg: #0d0f13;
+    --bg-elev: #151922;
+    --bg-card: #1a202c;
+    --bg-chip: #222a38;
+    --border: #2a3345;
+    --border-hi: #42506b;
+    --text: #e6ebf5;
+    --muted: #9aa7bd;
+    --dim: #6c7a93;
+    --amber: #f0b35a;
+    --amber-dim: rgba(240, 179, 90, 0.16);
+    --mint: #63d297;
+    --mint-dim: rgba(99, 210, 151, 0.15);
+    --sky: #6cb8ff;
+    --sky-dim: rgba(108, 184, 255, 0.15);
+    --violet: #b694ff;
+    --violet-dim: rgba(182, 148, 255, 0.15);
+    --rose: #ff7b89;
+    --rose-dim: rgba(255, 123, 137, 0.15);
+    --mono: ui-monospace, "JetBrains Mono", "Fira Code", SFMono-Regular, Menlo, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: radial-gradient(1200px 600px at 15% -10%, rgba(240,179,90,0.08), transparent 60%),
+                radial-gradient(900px 500px at 88% 0%, rgba(108,184,255,0.07), transparent 55%),
+                var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .shell {
+    max-width: 1260px;
+    margin: 0 auto;
+    padding: 24px 20px 64px;
+  }
+  header.hero {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 16px;
+    padding: 22px 24px;
+    background: linear-gradient(145deg, rgba(26,32,44,0.95), rgba(18,22,30,0.96));
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    box-shadow: 0 18px 48px rgba(0,0,0,0.35);
+    margin-bottom: 18px;
+  }
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--amber);
+    margin-bottom: 6px;
+  }
+  h1 {
+    margin: 0 0 6px;
+    font-size: clamp(22px, 3vw, 30px);
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .subtitle {
+    margin: 0;
+    color: var(--muted);
+    font-size: 14px;
+    max-width: 720px;
+  }
+  .hero-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    border: 1px solid var(--border);
+    background: var(--bg-chip);
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .pill.amber { border-color: rgba(240,179,90,0.45); background: var(--amber-dim); color: var(--amber); }
+  .pill.mint { border-color: rgba(99,210,151,0.45); background: var(--mint-dim); color: var(--mint); }
+  .pill.sky { border-color: rgba(108,184,255,0.45); background: var(--sky-dim); color: var(--sky); }
+  .pill.violet { border-color: rgba(182,148,255,0.45); background: var(--violet-dim); color: var(--violet); }
+  .pill.rose { border-color: rgba(255,123,137,0.45); background: var(--rose-dim); color: var(--rose); }
+
+  nav.tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 20px;
+    padding: 6px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    position: sticky;
+    top: 10px;
+    z-index: 20;
+    backdrop-filter: blur(8px);
+  }
+  nav.tabs button {
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--sans);
+    font-size: 13px;
+    font-weight: 600;
+    padding: 8px 14px;
+    border-radius: 9px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  nav.tabs button:hover {
+    color: var(--text);
+    background: rgba(255,255,255,0.04);
+  }
+  nav.tabs button.active {
+    color: #11151d;
+    background: var(--amber);
+    border-color: var(--amber);
+    box-shadow: 0 4px 16px rgba(240,179,90,0.28);
+  }
+
+  section.panel { display: none; animation: fadeIn 0.18s ease; }
+  section.panel.active { display: block; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+
+  .grid { display: grid; gap: 16px; }
+  .grid-4 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+  .grid-3 { grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); }
+  .grid-2 { grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); }
+
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+  }
+  .card h2, .card h3 {
+    margin: 0 0 10px;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .card h3 { font-size: 14.5px; }
+  .stat-val {
+    font-family: var(--mono);
+    font-size: 28px;
+    font-weight: 700;
+    line-height: 1.1;
+    margin: 4px 0 6px;
+  }
+  .stat-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; font-family: var(--mono); }
+  .stat-sub { font-size: 12.5px; color: var(--muted); }
+
+  .phase-card {
+    position: relative;
+    border-left: 3px solid var(--amber);
+    padding-left: 18px;
+  }
+  .phase-card.p2 { border-left-color: var(--sky); }
+  .phase-card.p3 { border-left-color: var(--violet); }
+  .phase-card.p4 { border-left-color: var(--mint); }
+  .phase-card ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 13.5px; }
+  .phase-card li { margin: 4px 0; }
+  .phase-card strong { color: var(--text); }
+
+  code, pre {
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  code {
+    background: rgba(255,255,255,0.06);
+    padding: 1.5px 5px;
+    border-radius: 5px;
+    color: var(--amber);
+  }
+  pre {
+    background: #0b0e14;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    overflow-x: auto;
+    color: #d6e1f4;
+    margin: 8px 0 0;
+    line-height: 1.5;
+  }
+
+  /* Topology Interactive Layout */
+  .topo-wrap {
+    display: grid;
+    grid-template-columns: minmax(0, 1.75fr) minmax(290px, 1fr);
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 960px) { .topo-wrap { grid-template-columns: 1fr; } }
+
+  .svg-stage {
+    background: #0b0e14;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+    overflow-x: auto;
+  }
+  .overlay-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .chip-btn {
+    appearance: none;
+    background: var(--bg-chip);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 11px;
+    font-size: 12px;
+    font-family: var(--mono);
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .chip-btn:hover { color: var(--text); border-color: var(--border-hi); }
+  .chip-btn.active { background: var(--amber-dim); color: var(--amber); border-color: rgba(240,179,90,0.6); }
+
+  svg.diagram { width: 100%; height: auto; display: block; min-width: 680px; }
+  .node-g { cursor: pointer; transition: opacity 0.2s ease; }
+  .node-g rect { transition: stroke 0.15s, stroke-width 0.15s, filter 0.15s; }
+  .node-g:hover rect { stroke: #f0b35a; stroke-width: 2.2; }
+  .node-g.selected rect { stroke: #f0b35a; stroke-width: 2.6; filter: drop-shadow(0 0 10px rgba(240,179,90,0.35)); }
+  .edge-line { transition: opacity 0.2s, stroke-width 0.2s; }
+  .dimmed { opacity: 0.18; }
+
+  .detail-box {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px;
+  }
+  .detail-kv {
+    display: grid;
+    grid-template-columns: 105px 1fr;
+    gap: 6px 10px;
+    font-size: 12.5px;
+    margin: 12px 0;
+  }
+  .detail-kv .k { color: var(--dim); font-family: var(--mono); }
+  .detail-kv .v { color: var(--text); word-break: break-word; }
+
+  /* S2F2 Binary Frame Visualizer */
+  .byte-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 12px 0;
+  }
+  .byte-seg {
+    flex: 1 1 110px;
+    background: #10151f;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .byte-seg:hover, .byte-seg.active {
+    border-color: var(--sky);
+    background: var(--sky-dim);
+  }
+  .byte-seg .off { font-family: var(--mono); font-size: 10.5px; color: var(--dim); }
+  .byte-seg .name { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--text); margin-top: 2px; }
+  .byte-seg .sz { font-family: var(--mono); font-size: 11px; color: var(--sky); }
+
+  /* Tables */
+  table.clean {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  table.clean th, table.clean td {
+    text-align: left;
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  table.clean th {
+    font-family: var(--mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--dim);
+  }
+  .allow { color: var(--mint); font-family: var(--mono); font-weight: 700; }
+  .deny { color: var(--rose); font-family: var(--mono); font-weight: 700; }
+  .scoped { color: var(--amber); font-family: var(--mono); font-weight: 700; }
+
+  /* Stepper */
+  .stepper {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+    gap: 10px;
+    margin: 12px 0 16px;
+  }
+  .step-box {
+    background: #111620;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .step-box:hover { border-color: var(--border-hi); }
+  .step-box.active { border-color: var(--mint); background: var(--mint-dim); }
+  .step-box.fail { border-color: var(--rose); background: var(--rose-dim); }
+  .step-num { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+  .step-title { font-weight: 700; font-size: 13.5px; margin: 3px 0; }
+  .step-sub { font-size: 11.5px; color: var(--muted); }
+
+  .copy-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 4px;
+  }
+  .copy-btn {
+    appearance: none;
+    background: var(--bg-chip);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .copy-btn:hover { color: var(--amber); border-color: var(--amber); }
+
+  .muted { color: var(--muted); font-size: 13.5px; }
+  .mt-12 { margin-top: 12px; }
+  .mt-16 { margin-top: 16px; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="hero">
+    <div>
+      <div class="eyebrow">cl-LILAC / SIDE2 Modernization · Phases 1–4 Complete</div>
+      <h1>SIDE2 Daemon, Pure-CL Client &amp; Zero-Downtime Mesh</h1>
+      <p class="subtitle">Interactive architecture review covering the headless C++20 daemon rehome (<code>cl-LILAC/side2d</code>), shared pure-CL client (<code>cl-LILAC/cl-side2</code>), Generix built-in Workbench mode &amp; zero-alloc C ABI painter, scoped capability auth &amp; mTLS 1.3 mesh, and signed self-update with verified holder rollback.</p>
+    </div>
+    <div class="hero-badges">
+      <span class="pill mint">39/39 side2d CTests</span>
+      <span class="pill sky">557 Generix · 283 CADRLET · 476 Glish</span>
+      <span class="pill amber">Release 8e170c9478ab Live</span>
+      <span class="pill violet">0 Dropped Holders</span>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="active" data-tab="overview">1. Overview &amp; Impact</button>
+    <button data-tab="topology">2. Interactive Topology</button>
+    <button data-tab="protocol">3. Wire, S2F2 &amp; cl-side2</button>
+    <button data-tab="security">4. Auth, mTLS &amp; MCP Failover</button>
+    <button data-tab="updates">5. Self-Update &amp; Reboot Recovery</button>
+    <button data-tab="ops">6. Fleet &amp; CLI Cheat Sheet</button>
+  </nav>
+
+  <!-- TAB 1: OVERVIEW -->
+  <section id="tab-overview" class="panel active">
+    <div class="grid grid-4">
+      <div class="card">
+        <div class="stat-label">Legacy GUI Removed</div>
+        <div class="stat-val" style="color:var(--amber)">−36.7k LOC</div>
+        <div class="stat-sub">Deleted <code>client/</code>, <code>lua/ui/</code>, <code>shaders/</code>, AppImage, SDL3/Vulkan/FreeType/HarfBuzz; archived forever at tag <code>archive/legacy-gui</code>.</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">Static Binary Deps</div>
+        <div class="stat-val" style="color:var(--mint)">4 DT_NEEDED</div>
+        <div class="stat-sub"><code>libstdc++</code>, <code>libm</code>, <code>libgcc_s</code>, <code>libc</code> only. Bundles static OpenSSL 3.4.1, LuaJIT 2.1, Ghostty VT, Tree-sitter (18.6 MB).</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">Generix S2F2 Paint Path</div>
+        <div class="stat-val" style="color:var(--sky)">1.95 µs · 0 B</div>
+        <div class="stat-sub">55.8 KB standalone C ABI grid/painter (<code>libgenerix_side2_grid.so</code>) with per-view damage isolation and 0 B Lisp consing.</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">Automated Test Coverage</div>
+        <div class="stat-val" style="color:var(--violet)">1,365+ Checks</div>
+        <div class="stat-sub">39 CTests + 557 Generix + 283 CADRLET (x86_64 &amp; 32-bit Alpine) + 476 Glish + 10 <code>cl-side2</code> + live SBCL↔C++ E2E.</div>
+      </div>
+    </div>
+
+    <div class="grid grid-2 mt-16">
+      <div class="card phase-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <h2>Phase 1 · Safety Hardening, Headless Diet &amp; Rehome</h2>
+          <span class="pill amber">Done · 9dc892d</span>
+        </div>
+        <ul>
+          <li><strong>Non-destructive holder recovery:</strong> advisory <code>&lt;sock&gt;.lock</code> flock + bounded connect/handshake deadlines; never unlinks live sockets on transient errors.</li>
+          <li><strong>Zero silent holder-write replay:</strong> <code>with_holder_write</code> fails explicitly (<code>outcome unknown</code>) instead of double-sending PTY input after mid-write disconnect.</li>
+          <li><strong>Frozen wire &amp; transcript corpus:</strong> 131 frozen ordinals + 25 golden byte vectors (<code>wire_golden</code>) + archived Claude/Codex/Agy fixtures before deleting <code>lua/ui/</code>.</li>
+          <li><strong>Versioned release installs:</strong> <code>~/.local/share/side2/releases/&lt;id&gt;/side2d</code> + atomic <code>current</code> symlink + digest-verified <code>deploy-host.sh</code> (fish-shell safe).</li>
+          <li><strong>Generix built-in mode:</strong> <code>:side2</code> registered as built-in Super-Workbench mode (<code>Ctrl+Alt+S</code>, 0 B idle) with safe <code>personal-generix-config</code> plugin coexistence.</li>
+        </ul>
+      </div>
+
+      <div class="card phase-card p2">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <h2>Phase 2 · Unified Dispatcher, TranscriptStream &amp; cl-side2</h2>
+          <span class="pill sky">Done · ab12056</span>
+        </div>
+        <ul>
+          <li><strong><code>CallerContext</code> &amp; operation table:</strong> declarative scope/OpKind classification across all 133 binary IPC variants and 35 <code>side2.v2</code> methods (default-deny).</li>
+          <li><strong>Fleet continuity &amp; lifecycle fixes:</strong> honest <code>replay_gap</code> on routed reconnects, per-client push filtering, and append-only <code>TerminalLifecycleEvent</code> (<code>created/exited/detached/removed</code>).</li>
+          <li><strong>Local-only <code>side2.v2</code> WS-over-UDS:</strong> mode <code>0600</code> <code>ws.sock</code>, <code>SO_PEERCRED</code> before upgrade, lossless string <code>uint64</code> IDs, <code>"S2F2"</code> binary frames, cursor/epoch <code>resume</code>.</li>
+          <li><strong>Daemon <code>TranscriptStream</code>:</strong> watch-before-snapshot + inode continuity + unified Claude/Codex/Agy normalizer emitting monotonic <code>rev</code> upserts live over <code>ws.sock</code>.</li>
+          <li><strong>Pure-CL <code>cl-LILAC/cl-side2</code>:</strong> zero-FFI, zero-Quicklisp ASDF library powering <strong>Glish</strong>, <strong>CADRLET</strong> (12.3 MB 32-bit Alpine ELF32 in 128 MB heap), and opt-in <strong>Generix</strong> (<code>:cl-side2</code> + C ABI painter).</li>
+        </ul>
+      </div>
+
+      <div class="card phase-card p3">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <h2>Phase 3 · Scoped Capabilities, mTLS 1.3 Mesh &amp; MCP Failover</h2>
+          <span class="pill violet">Done · b18476e</span>
+        </div>
+        <ul>
+          <li><strong>Hash-only scoped tokens:</strong> <code>tokens.json</code> (<code>0600</code>), 256-bit <code>s2t_</code> secrets, constant-time verify, ANDed <code>hosts/spaces/sessions</code> constraints, live revocation dropping active WS/IPC clients.</li>
+          <li><strong>Legacy <code>phone_token</code> cap:</strong> durable one-time import limited to 12 frozen v1-only scopes (rejected on <code>side2.v2</code>/admin; stays permanently revoked across restarts &amp; v1 bridge).</li>
+          <li><strong>Ed25519 identity &amp; mTLS 1.3 mesh:</strong> persistent <code>host.key</code> + 10-year cert, atomic single-use invites (<code>mesh invite/join/list/revoke</code>), strict TLS 1.3 (<code>max_early_data=0</code>, no tickets), optional network <code>--ws-v2-listen</code> with mandatory Bearer.</li>
+          <li><strong>Cold-start resilient MCP:</strong> <code>side2ctl mcp</code> boots offline, supports <code>--profile</code> / <code>--token-file</code>, exposes <code>side2_fleet_status</code> &amp; <code>side2://fleet/mcp-directory</code>, and fails over strictly read-only targeted calls (zero write replay).</li>
+        </ul>
+      </div>
+
+      <div class="card phase-card p4">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <h2>Phase 4 · Signed Data Config &amp; Supervised Mesh Self-Update</h2>
+          <span class="pill mint">Done · 49268b0</span>
+        </div>
+        <ul>
+          <li><strong>Signed data-only config sync:</strong> strictly <code>ui_defaults</code>, <code>keybinds</code>, <code>harness_metadata</code>; hard-rejects <code>.lua</code>, hooks, secrets, trust stores, and reap overrides; detects divergent <code>parent_sha256</code> conflicts &amp; honors local overrides.</li>
+          <li><strong>Ed25519 release manifests:</strong> separate operator release keypair + multi-key rotation, monotonic <code>release_seq</code>, ABI/schema/holder-rev bounds, expiry, strict duplicate-key JSON rejection.</li>
+          <li><strong>Pure read-only <code>--self-check</code>:</strong> decodes live state dirs read-only without ever touching <code>state.lock</code>, sockets, holders, or Lua (verified live on <code>steam-machine1</code>).</li>
+          <li><strong>External supervised updater:</strong> <code>side2d updater</code> with <code>updater.lock</code>, durable <code>pending_tx.json</code>, atomic <code>current</code> swap, verified reattachment of every live holder, automatic rollback + durable <code>sha256</code> quarantine, defaulting safely to <code>SIDE2_AUTO_UPDATE=stage</code>.</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="card mt-16">
+      <h2>Repository Constellation</h2>
+      <table class="clean">
+        <thead>
+          <tr><th>Repository</th><th>Local Path</th><th>Commit / State</th><th>Role</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>cl-LILAC/side2d</code></td><td><code>~/Repos/lilac/side2d</code></td><td><code>49268b0</code> (tag <code>archive/legacy-gui</code> @ <code>20601ee</code>)</td><td>Headless C++20 daemon, holders, <code>ws.sock</code> v2, mTLS mesh, <code>TranscriptStream</code>, updater, CLI/TUI</td></tr>
+          <tr><td><code>cl-LILAC/cl-side2</code></td><td><code>~/Repos/lilac/cl-side2</code></td><td><code>38e891c</code> (10/10 tests in 128 MB heap)</td><td>Shared zero-FFI pure-CL client library (<code>side2.v2</code> + <code>side2.phone.v1</code>, S2F2, UDS/TCP/mock)</td></tr>
+          <tr><td><code>cl-LILAC/generix</code></td><td><code>~/Repos/lilac/generix</code></td><td><code>cc7a442</code> (557/557 + 9/9 wlroots)</td><td>Built-in Super-Workbench <code>:side2</code> mode + opt-in <code>:cl-side2</code> backend + 55.8 KB C ABI S2F2 painter</td></tr>
+          <tr><td><code>cl-LILAC/cadrlet</code></td><td><code>~/Repos/lilac/cadrlet</code></td><td><code>f358ee6</code> (283/283 x64 · 279/279 ELF32)</td><td>32-bit Alpine Eee PC client powered by <code>cl-side2/core</code> (v1 default + <code>--protocol v2</code>)</td></tr>
+          <tr><td><code>cl-LILAC/glish</code></td><td><code>~/Repos/lilac/glish</code></td><td><code>0997500</code> (476/476 checks)</td><td>Optional read-only <code>glish/side2</code> CLOS fleet inspection commands</td></tr>
+          <tr><td><code>esko997/personal-generix-config</code></td><td><code>~/Repos/personal-generix-config</code></td><td><code>e6006c8</code></td><td>Safe coexistence with built-in Generix <code>:side2</code> mode (non-overlapping chords, owned-only unload)</td></tr>
+          <tr><td><code>esko997/side2-remote</code></td><td><code>~/Repos/side2-remote</code></td><td><code>eebd0d3</code> (v0.4.1)</td><td>Android Z Fold8 companion (<code>side2.phone.v1</code> preserved; drafts, read sync, swipe-back)</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 2: INTERACTIVE TOPOLOGY -->
+  <section id="tab-topology" class="panel">
+    <div class="card">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px">
+        <h2 style="margin:0">Interactive System Topology — Click any node to inspect</h2>
+        <div class="overlay-bar" style="margin:0">
+          <button class="chip-btn active" data-overlay="all">All Layers</button>
+          <button class="chip-btn" data-overlay="data">Terminal &amp; Chat Data Path</button>
+          <button class="chip-btn" data-overlay="auth">Auth &amp; Trust Boundaries</button>
+          <button class="chip-btn" data-overlay="recovery">Zero-Downtime Restart &amp; Update</button>
+        </div>
+      </div>
+      <div class="topo-wrap">
+        <div class="svg-stage">
+          <svg class="diagram" viewBox="0 0 820 520" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="arr-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#f0b35a"/>
+              </marker>
+              <marker id="arr-sky" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#6cb8ff"/>
+              </marker>
+              <marker id="arr-mint" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#63d297"/>
+              </marker>
+              <marker id="arr-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#b694ff"/>
+              </marker>
+            </defs>
+
+            <!-- Host A Zone -->
+            <rect x="14" y="14" width="510" height="492" rx="14" fill="rgba(255,255,255,0.02)" stroke="#2a3345" stroke-dasharray="6 4"/>
+            <text x="28" y="36" fill="#9aa7bd" font-family="monospace" font-size="11" font-weight="bold">HOST A · steam-machine1 (KillMode=process · versioned ~/.local/share/side2/current)</text>
+
+            <!-- Remote / Peer Zone -->
+            <rect x="542" y="14" width="264" height="236" rx="14" fill="rgba(182,148,255,0.03)" stroke="#3e335c" stroke-dasharray="6 4"/>
+            <text x="556" y="36" fill="#b694ff" font-family="monospace" font-size="11" font-weight="bold">FLEET PEERS · chungus2 / pop-os</text>
+
+            <!-- Remote Clients Zone -->
+            <rect x="542" y="268" width="264" height="238" rx="14" fill="rgba(108,184,255,0.03)" stroke="#2a415d" stroke-dasharray="6 4"/>
+            <text x="556" y="290" fill="#6cb8ff" font-family="monospace" font-size="11" font-weight="bold">REMOTE &amp; COMPANION CLIENTS</text>
+
+            <!-- EDGES -->
+            <!-- holder <-> daemon -->
+            <line class="edge-line" data-layers="all data recovery" x1="176" y1="96" x2="226" y2="146" stroke="#63d297" stroke-width="2" marker-end="url(#arr-mint)" marker-start="url(#arr-mint)"/>
+            <!-- updater -> daemon -->
+            <line class="edge-line" data-layers="all recovery" x1="176" y1="218" x2="226" y2="196" stroke="#f0b35a" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arr-amber)"/>
+            <!-- daemon -> Generix -->
+            <line class="edge-line" data-layers="all data auth" x1="274" y1="240" x2="140" y2="310" stroke="#6cb8ff" stroke-width="2" marker-end="url(#arr-sky)" marker-start="url(#arr-sky)"/>
+            <!-- daemon -> Glish/TUI -->
+            <line class="edge-line" data-layers="all data" x1="330" y1="240" x2="275" y2="310" stroke="#6cb8ff" stroke-width="1.8" marker-end="url(#arr-sky)"/>
+            <!-- daemon -> MCP -->
+            <line class="edge-line" data-layers="all auth data" x1="388" y1="240" x2="424" y2="310" stroke="#b694ff" stroke-width="2" marker-end="url(#arr-violet)" marker-start="url(#arr-violet)"/>
+            <!-- daemon -> side2-ws -->
+            <line class="edge-line" data-layers="all data auth" x1="448" y1="204" x2="448" y2="416" stroke="#f0b35a" stroke-width="1.8" marker-end="url(#arr-amber)"/>
+            <!-- daemon -> Familiar -->
+            <line class="edge-line" data-layers="all auth" x1="250" y1="240" x2="140" y2="416" stroke="#63d297" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-mint)"/>
+            <!-- daemon <-> Peer Mesh mTLS -->
+            <line class="edge-line" data-layers="all auth recovery" x1="478" y1="140" x2="564" y2="112" stroke="#b694ff" stroke-width="2.4" marker-end="url(#arr-violet)" marker-start="url(#arr-violet)"/>
+            <!-- MCP failover -> Peer -->
+            <line class="edge-line" data-layers="all auth recovery" x1="504" y1="340" x2="600" y2="196" stroke="#b694ff" stroke-width="1.6" stroke-dasharray="4 4" marker-end="url(#arr-violet)"/>
+            <!-- side2-ws <-> CADRLET & Phone -->
+            <line class="edge-line" data-layers="all data auth" x1="504" y1="444" x2="564" y2="352" stroke="#6cb8ff" stroke-width="2" marker-end="url(#arr-sky)" marker-start="url(#arr-sky)"/>
+            <line class="edge-line" data-layers="all data auth" x1="504" y1="456" x2="564" y2="444" stroke="#f0b35a" stroke-width="2" marker-end="url(#arr-amber)" marker-start="url(#arr-amber)"/>
+
+            <!-- NODES -->
+            <g class="node-g" data-node="holder" data-layers="all data recovery">
+              <rect x="28" y="54" width="166" height="68" rx="10" fill="#16231d" stroke="#63d297" stroke-width="1.6"/>
+              <text x="42" y="77" fill="#63d297" font-family="monospace" font-size="12" font-weight="bold">side2d hold</text>
+              <text x="42" y="95" fill="#e6ebf5" font-family="sans-serif" font-size="11">Detached PTYs + Ghostty VT</text>
+              <text x="42" y="110" fill="#9aa7bd" font-family="monospace" font-size="10">advisory .lock · survives restart</text>
+            </g>
+
+            <g class="node-g" data-node="updater" data-layers="all recovery">
+              <rect x="28" y="182" width="166" height="68" rx="10" fill="#231d14" stroke="#f0b35a" stroke-width="1.6"/>
+              <text x="42" y="205" fill="#f0b35a" font-family="monospace" font-size="12" font-weight="bold">side2d updater</text>
+              <text x="42" y="223" fill="#e6ebf5" font-family="sans-serif" font-size="11">External Supervisor Helper</text>
+              <text x="42" y="238" fill="#9aa7bd" font-family="monospace" font-size="10">--self-check · atomic rollback</text>
+            </g>
+
+            <g class="node-g selected" data-node="daemon" data-layers="all data auth recovery">
+              <rect x="226" y="96" width="252" height="144" rx="12" fill="#1c2233" stroke="#f0b35a" stroke-width="2.2"/>
+              <text x="242" y="121" fill="#f0b35a" font-family="monospace" font-size="13" font-weight="bold">side2d daemon (C++20)</text>
+              <text x="242" y="140" fill="#e6ebf5" font-family="sans-serif" font-size="11.5">• CallerContext Ops &amp; AuditLog</text>
+              <text x="242" y="157" fill="#e6ebf5" font-family="sans-serif" font-size="11.5">• UDS IPC + Local ws.sock (side2.v2)</text>
+              <text x="242" y="174" fill="#e6ebf5" font-family="sans-serif" font-size="11.5">• TranscriptStream (Claude/Codex/Agy)</text>
+              <text x="242" y="191" fill="#e6ebf5" font-family="sans-serif" font-size="11.5">• AuthStore · HostIdentity · MeshServer</text>
+              <text x="242" y="208" fill="#e6ebf5" font-family="sans-serif" font-size="11.5">• ReleaseCache · Signed MeshConfig</text>
+              <text x="242" y="227" fill="#9aa7bd" font-family="monospace" font-size="10">4 DT_NEEDED · static OpenSSL 3.4 + LuaJIT</text>
+            </g>
+
+            <g class="node-g" data-node="generix" data-layers="all data auth">
+              <rect x="28" y="308" width="184" height="74" rx="10" fill="#16202e" stroke="#6cb8ff" stroke-width="1.6"/>
+              <text x="42" y="330" fill="#6cb8ff" font-family="monospace" font-size="12" font-weight="bold">Generix Workbench</text>
+              <text x="42" y="348" fill="#e6ebf5" font-family="sans-serif" font-size="11">Built-in :side2 (Ctrl+Alt+S)</text>
+              <text x="42" y="364" fill="#9aa7bd" font-family="monospace" font-size="10">cl-side2 + 55KB C ABI S2F2</text>
+            </g>
+
+            <g class="node-g" data-node="glish" data-layers="all data">
+              <rect x="224" y="308" width="126" height="74" rx="10" fill="#16202e" stroke="#6cb8ff" stroke-width="1.4"/>
+              <text x="236" y="330" fill="#6cb8ff" font-family="monospace" font-size="12" font-weight="bold">Glish / TUI</text>
+              <text x="236" y="348" fill="#e6ebf5" font-family="sans-serif" font-size="11">glish/side2 RO</text>
+              <text x="236" y="364" fill="#9aa7bd" font-family="monospace" font-size="10">side2 rescue TUI</text>
+            </g>
+
+            <g class="node-g" data-node="mcp" data-layers="all auth data recovery">
+              <rect x="362" y="308" width="144" height="74" rx="10" fill="#201a2e" stroke="#b694ff" stroke-width="1.6"/>
+              <text x="374" y="330" fill="#b694ff" font-family="monospace" font-size="12" font-weight="bold">side2ctl mcp</text>
+              <text x="374" y="348" fill="#e6ebf5" font-family="sans-serif" font-size="11">Cold-start stdio</text>
+              <text x="374" y="364" fill="#9aa7bd" font-family="monospace" font-size="10">RO peer failover</text>
+            </g>
+
+            <g class="node-g" data-node="familiar" data-layers="all auth">
+              <rect x="28" y="416" width="234" height="70" rx="10" fill="#15221c" stroke="#63d297" stroke-width="1.5"/>
+              <text x="42" y="438" fill="#63d297" font-family="monospace" font-size="12" font-weight="bold">Familiar (.activity)</text>
+              <text x="42" y="456" fill="#e6ebf5" font-family="sans-serif" font-size="11">Narrow read-only status projection</text>
+              <text x="42" y="472" fill="#9aa7bd" font-family="monospace" font-size="10">Zero screen / scrollback / control</text>
+            </g>
+
+            <g class="node-g" data-node="wsv1" data-layers="all data auth">
+              <rect x="280" y="416" width="226" height="70" rx="10" fill="#231d14" stroke="#f0b35a" stroke-width="1.6"/>
+              <text x="294" y="438" fill="#f0b35a" font-family="monospace" font-size="12" font-weight="bold">side2-ws (port 8782)</text>
+              <text x="294" y="456" fill="#e6ebf5" font-family="sans-serif" font-size="11">Independent Phone v1 Bridge</text>
+              <text x="294" y="472" fill="#9aa7bd" font-family="monospace" font-size="10">legacy-phone v1 allowlist + revoke</text>
+            </g>
+
+            <g class="node-g" data-node="peer" data-layers="all auth recovery">
+              <rect x="564" y="60" width="224" height="168" rx="12" fill="#1e192d" stroke="#b694ff" stroke-width="1.8"/>
+              <text x="578" y="84" fill="#b694ff" font-family="monospace" font-size="12.5" font-weight="bold">Remote side2d Peers</text>
+              <text x="578" y="104" fill="#e6ebf5" font-family="sans-serif" font-size="11.5">• chungus2 (4 holders · 2ms)</text>
+              <text x="578" y="122" fill="#e6ebf5" font-family="sans-serif" font-size="11.5">• pop-os (1 holder · 6ms)</text>
+              <text x="578" y="142" fill="#d3c2ff" font-family="monospace" font-size="10.5">mTLS 1.3 (Ed25519 pinned)</text>
+              <text x="578" y="160" fill="#9aa7bd" font-family="sans-serif" font-size="11">• release.latest / release.chunk</text>
+              <text x="578" y="177" fill="#9aa7bd" font-family="sans-serif" font-size="11">• config.sync / mesh.join</text>
+              <text x="578" y="194" fill="#9aa7bd" font-family="sans-serif" font-size="11">• SSH FleetMesh fallback</text>
+              <text x="578" y="213" fill="#63d297" font-family="monospace" font-size="10">SIDE2_AUTO_UPDATE=stage</text>
+            </g>
+
+            <g class="node-g" data-node="cadrlet" data-layers="all data auth">
+              <rect x="564" y="308" width="224" height="78" rx="10" fill="#16202e" stroke="#6cb8ff" stroke-width="1.6"/>
+              <text x="578" y="330" fill="#6cb8ff" font-family="monospace" font-size="12" font-weight="bold">CADRLET (Eee PC x86)</text>
+              <text x="578" y="348" fill="#e6ebf5" font-family="sans-serif" font-size="11">32-bit Alpine · 128 MB SBCL heap</text>
+              <text x="578" y="365" fill="#9aa7bd" font-family="monospace" font-size="10">cl-side2/core · v1 + --protocol v2</text>
+            </g>
+
+            <g class="node-g" data-node="phone" data-layers="all data auth">
+              <rect x="564" y="406" width="224" height="78" rx="10" fill="#231d14" stroke="#f0b35a" stroke-width="1.6"/>
+              <text x="578" y="428" fill="#f0b35a" font-family="monospace" font-size="12" font-weight="bold">SIDE2 Remote (Z Fold8)</text>
+              <text x="578" y="446" fill="#e6ebf5" font-family="sans-serif" font-size="11">Android Kotlin/Compose v0.4.1</text>
+              <text x="578" y="463" fill="#9aa7bd" font-family="monospace" font-size="10">side2.phone.v1 · drafts &amp; sync</text>
+            </g>
+          </svg>
+        </div>
+
+        <div class="detail-box" id="topo-detail">
+          <!-- populated by JS -->
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: WIRE, S2F2 & CL-SIDE2 -->
+  <section id="tab-protocol" class="panel">
+    <div class="grid grid-3">
+      <div class="card">
+        <span class="pill amber">Space 1 · Frozen Binary IPC</span>
+        <h3 class="mt-12">UDS Binary Protocol (0..132)</h3>
+        <p class="muted">Variant ordinals <code>0..130</code> are frozen with hex byte vectors in <code>tests/wire_golden.cpp</code>. Additive extensions append only:</p>
+        <pre>0..130  Frozen v1–v7 baseline
+131     TerminalLifecycleEvent (cap bit 7)
+132     AuthenticateToken (MCP/IPC scope)</pre>
+      </div>
+      <div class="card">
+        <span class="pill sky">Space 2 · Legacy Phone v1</span>
+        <h3 class="mt-12"><code>side2.phone.v1</code> (Preserved 100%)</h3>
+        <p class="muted">Runs on independent <code>side2-ws.service</code> (port 8782). Keeps Z Fold8 and default CADRLET working identically across all 4 phases, now honoring <code>tokens.json</code> revocations.</p>
+        <pre>Text JSON frames only
+legacy-phone token capped to 12 v1 scopes
+Zero admin/config/v2 privilege leak</pre>
+      </div>
+      <div class="card">
+        <span class="pill mint">Space 3 · Unified side2.v2</span>
+        <h3 class="mt-12"><code>ws.sock</code> UDS + Scoped Network</h3>
+        <p class="muted">Strict RFC 6455 (<code>Sec-WebSocket-Protocol: side2.v2</code>), decimal-string <code>uint64</code> IDs, cursor/epoch <code>resume</code>, live <code>TranscriptStream</code>, and binary <code>S2F2</code> frames.</p>
+        <pre>Local UDS:  SO_PEERCRED + optional Bearer
+Network:    --ws-v2-listen (mandatory Bearer)
+TLS:        --ws-v2-tls (TLS 1.3 Ed25519)</pre>
+      </div>
+    </div>
+
+    <div class="card mt-16">
+      <h2>Interactive <code>"S2F2"</code> Binary Terminal Frame Inspector (32-Byte LE Header + Compact Runs)</h2>
+      <p class="muted">Click any segment below to inspect its exact offset, encoding, and how <code>side2d</code> (C++), <code>cl-side2</code> (SBCL), and <code>libgenerix_side2_grid.so</code> (C ABI) decode it with zero steady-state allocations:</p>
+      <div class="byte-strip" id="s2f2-strip"></div>
+      <div id="s2f2-info" class="card" style="background:#10151f;margin-top:8px"></div>
+    </div>
+
+    <div class="grid grid-2 mt-16">
+      <div class="card">
+        <h2>Daemon-Side <code>TranscriptStream</code> Unification</h2>
+        <p class="muted">Replaces 4 duplicate JSONL parsers (Lua, Generix, CADRLET, Android) with one tested C++20 normalizer in <code>daemon/transcript_parser.cpp</code>:</p>
+        <pre>Watch-before-snapshot (inotify + inode/unlink tracking)
+  └─ Fair budgeted frontier drain (no stranded tails)
+       └─ Incremental line/UTF-8/depth-64 parser
+            ├─ Claude: tool_use/tool_result + thinkingDurationMs
+            ├─ Codex:  reasoning + function_call + apply_patch
+            └─ Agy:    step_index N+i + FIFO GENERIC + RUNNING→DONE
+                 └─ Stable (epoch, uid, display_pos, rev, change_cursor)
+                      └─ Live WS push: transcript.entries (rev 1 → rev 2)</pre>
+      </div>
+      <div class="card">
+        <h2><code>cl-LILAC/cl-side2</code> Shared Pure-CL Architecture</h2>
+        <p class="muted">Zero C++ FFI, zero Quicklisp deps, image-dump safe, passes all tests in a 128 MB SBCL heap (both x86_64 and 32-bit Alpine x86):</p>
+        <table class="clean">
+          <thead><tr><th>Consumer</th><th>Transport</th><th>Grid Path</th><th>Verified Budget</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Generix Workbench</strong></td><td><code>ws-unix-transport</code> (<code>ws.sock</code>)</td><td>55.8 KB C ABI <code>side2_grid_cabi</code> + <code>side2_term_painter</code></td><td><code>1.95 µs/frame</code> · <strong>0 B</strong> consed</td></tr>
+            <tr><td><strong>CADRLET (Eee PC)</strong></td><td><code>cadrlet_tty.c</code> + <code>cl-side2/core</code></td><td><code>side2-grid</code> → run-paint</td><td><code>0.06 ms/frame</code> · 12.3 MB ELF32</td></tr>
+            <tr><td><strong>Glish</strong></td><td><code>ws-unix-transport</code></td><td>Read-only CLOS objects</td><td>20/20 RO tests · 0 writes</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: SECURITY, AUTH & MCP FAILOVER -->
+  <section id="tab-security" class="panel">
+    <div class="card">
+      <h2>Interactive Capability &amp; Trust Boundary Simulator</h2>
+      <p class="muted">Select a caller identity below to inspect exactly what <code>side2d</code> permits, filters, or denies at the owning daemon:</p>
+      <div class="overlay-bar" id="principal-bar"></div>
+      <div class="grid grid-2 mt-12">
+        <div class="card" style="background:#10151f" id="principal-summary"></div>
+        <div class="card" style="background:#10151f">
+          <table class="clean" id="principal-matrix">
+            <thead><tr><th>Operation / Surface</th><th>Decision</th><th>Enforcement Rule</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid grid-2 mt-16">
+      <div class="card">
+        <h2>mTLS 1.3 Mesh Pairing &amp; Trust Chain</h2>
+        <pre>1. Host A: side2ctl mesh invite --label pop-os --ttl 10m
+   └─ Stores ONLY sha256(one_time_secret) in known_peers.json
+   └─ Prints URI + short code XXXX-XXXX + Host A Ed25519 fingerprint
+
+2. Host B: side2ctl mesh join &lt;uri&gt; (or stdin / --invite-file)
+   └─ Connects to Host A --mesh-listen over TLS 1.3
+   └─ TLS cert callback pins Host A SPKI fingerprint BEFORE sending secret
+   └─ Proves possession of Host B Ed25519 private key via mTLS client cert
+   └─ Host A atomically consumes invite (single-use) &amp; pins Host B
+   └─ Host B pins Host A; both disable 0-RTT early data &amp; session tickets
+
+3. Revocation: side2ctl mesh revoke &lt;peer_id&gt;
+   └─ Immediate rejection on next handshake (zero ticket bypass)</pre>
+      </div>
+      <div class="card">
+        <h2>Cold-Start Resilient MCP &amp; Read-Only Failover</h2>
+        <table class="clean">
+          <thead><tr><th>Scenario</th><th>Behavior</th><th>Write Replay?</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Cold start (local <code>side2d</code> down)</strong></td><td><code>side2ctl mcp</code> owns <code>initialize</code> locally; reconnects automatically when daemon returns</td><td><span class="allow">Never</span></td></tr>
+            <tr><td><strong>In-flight call at disconnect</strong></td><td>Immediately fails with JSON-RPC <code>-32001</code> (<code>outcome unknown</code>)</td><td><span class="allow">Never</span></td></tr>
+            <tr><td><strong>New <code>host=peer</code> read while local down</strong></td><td>Routes <code>list_terminals</code> / <code>terminal_read</code> / <code>list_spaces</code> / <code>fleet_status</code> via cached peer directory</td><td><span class="allow">Read-only</span></td></tr>
+            <tr><td><strong>New <code>host=peer</code> write while local down</strong></td><td>Explicitly denied (<code>-32001</code>); zero bytes reach peer PTY</td><td><span class="deny">Blocked</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: SELF-UPDATE & REBOOT RECOVERY -->
+  <section id="tab-updates" class="panel">
+    <div class="card">
+      <h2>Supervised Mesh Self-Update &amp; Rollback Simulator</h2>
+      <p class="muted">Click any stage or inject a failure scenario to see how <code>side2d updater</code> protects live <code>side2d hold</code> PTYs and prevents boot-loops:</p>
+      <div class="overlay-bar" id="scenario-bar"></div>
+      <div class="stepper" id="updater-stepper"></div>
+      <div class="card" style="background:#10151f" id="updater-detail"></div>
+    </div>
+
+    <div class="grid grid-2 mt-16">
+      <div class="card">
+        <h2>Signed Data-Only Config Sync Policy</h2>
+        <table class="clean">
+          <thead><tr><th>Namespace / Content</th><th>Policy</th></tr></thead>
+          <tbody>
+            <tr><td><code>ui_defaults</code>, <code>keybinds</code>, <code>harness_metadata</code></td><td><span class="allow">Allowed</span> (Ed25519 signed, monotonic rev, <code>parent_sha256</code> checked)</td></tr>
+            <tr><td><code>local_overrides.json</code></td><td><span class="scoped">Local Wins</span> (always overrides synced values; tracked in <code>origins</code>)</td></tr>
+            <tr><td>Divergent <code>parent_sha256</code> edit</td><td><span class="scoped">Conflict Held</span> (records <code>diff_keys</code>, never silently clobbers)</td></tr>
+            <tr><td><code>.lua</code>, hooks, shell cmds, secrets, trust stores, reap overrides</td><td><span class="deny">Hard Rejected</span> (recursive key &amp; value denylist + duplicate-key guard)</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h2>Backlog In Progress · Reboot Session Auto-Recovery</h2>
+        <p class="muted">When a host experiences a sudden power loss or reboot (all <code>side2d hold</code> processes gone), persisted panes carrying <code>keep.harness</code> + <code>keep.external_session_id</code> auto-recover into their <strong>exact original <code>session_id</code></strong>:</p>
+        <pre>Normal restart:  recover_holders() reattaches live holders → 0 respawns
+Sudden reboot:   holders gone → scan workspace keep.{harness,external_session_id}
+  ├─ SIDE2_REBOOT_RECOVERY=eager (default): staggered respawn (750ms, max 16)
+  ├─ SIDE2_REBOOT_RECOVERY=lazy:            respawn on first attach / TabSelect
+  └─ SIDE2_REBOOT_RECOVERY=off:             manual only (side2ctl recover-sessions)
+Safe argv only:  claude --resume &lt;id&gt; | codex resume &lt;id&gt; | agy --resume &lt;id&gt;</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 6: FLEET & CLI CHEAT SHEET -->
+  <section id="tab-ops" class="panel">
+    <div class="card">
+      <h2>Live Fleet Status (Release <code>8e170c9478ab</code>)</h2>
+      <table class="clean">
+        <thead><tr><th>Host</th><th>Release</th><th>Holders</th><th>Auto-Update Mode</th><th>Ed25519 Peer ID / Notes</th></tr></thead>
+        <tbody>
+          <tr><td><strong>steam-machine1</strong></td><td><code>8e170c9478ab</code></td><td>3 / 3 live</td><td><code>stage</code></td><td><code>peer-c33a34103b3b4274</code> · canary verified, live <code>--self-check</code> OK, Familiar <code>.activity</code> active</td></tr>
+          <tr><td><strong>chungus2</strong></td><td><code>8e170c9478ab</code></td><td>4 / 4 live</td><td><code>stage</code></td><td><code>peer-a2a8d7875a1b5a83</code> · LAN 2ms RTT, fish shell deploy verified</td></tr>
+          <tr><td><strong>pop-os</strong></td><td><code>8e170c9478ab</code></td><td>1 / 1 live</td><td><code>stage</code></td><td><code>peer-ff206f0ec3ea7631</code> · LAN 6ms RTT, static builder host</td></tr>
+          <tr><td><strong>bazzite</strong></td><td><em>deferred</em></td><td>—</td><td>—</td><td>Suspect Switchyard reservation <code>554e1252...</code> (awaiting operator attestation)</td></tr>
+          <tr><td><strong>z13-lilac</strong></td><td><em>offline</em></td><td>—</td><td>—</td><td><code>192.168.1.146</code> powered off / unreachable</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="grid grid-2 mt-16">
+      <div class="card">
+        <div class="copy-row"><h3 style="margin:0">Scoped Capability Tokens</h3><button class="copy-btn" data-copy="cmd-tokens">Copy</button></div>
+        <pre id="cmd-tokens"># Issue a read-only MCP token
+side2ctl token issue readonly-agent --scopes workspace:read,term:read,fleet:read
+
+# Issue a space-scoped worker token (resolves space name -> stable space_id)
+side2ctl token issue worker-side2 --scopes workspace:read,term:read,term:write --space side2-steam-machine --ttl 24h
+
+# List active tokens &amp; revoke immediately (drops live WS/IPC clients)
+side2ctl token list
+side2ctl token revoke &lt;token_id&gt;</pre>
+      </div>
+
+      <div class="card">
+        <div class="copy-row"><h3 style="margin:0">mTLS 1.3 Mesh Pairing</h3><button class="copy-btn" data-copy="cmd-mesh">Copy</button></div>
+        <pre id="cmd-mesh"># Inspect host Ed25519 identity &amp; fingerprint
+side2ctl mesh identity
+
+# On Host A (running with --mesh-listen 0.0.0.0:8784):
+side2ctl mesh invite --label chungus2 --addr 192.168.1.32:8784 --ttl 10m
+
+# On Host B (reads invite URI from stdin to avoid argv/ps leaks):
+echo 'side2://mesh-join?...' | side2ctl mesh join -
+side2ctl mesh list
+side2ctl mesh revoke &lt;peer_id&gt;</pre>
+      </div>
+
+      <div class="card">
+        <div class="copy-row"><h3 style="margin:0">Signed Releases &amp; Supervised Rollback</h3><button class="copy-btn" data-copy="cmd-release">Copy</button></div>
+        <pre id="cmd-release"># One-time operator release keygen (stored outside side2d state dir)
+side2ctl release keygen --out-key ~/.config/side2/release.key \
+  --out-pub ~/.config/side2/trusted_release_keys.pub --key-id op-2026
+
+# Sign a static release binary &amp; publish to local mesh cache
+side2ctl release sign ~/Repos/lilac/side2d/dist/side2d \
+  --key ~/.config/side2/release.key --key-id op-2026 \
+  --version 0.4.0 --seq 1 --out /tmp/side2d.manifest.json
+side2ctl mesh publish-release ~/Repos/lilac/side2d/dist/side2d /tmp/side2d.manifest.json
+
+# On peers: inert self-check, stage, or supervised apply
+side2d --self-check --checkpoint ~/.local/state/side2
+side2ctl mesh sync-release --peer 192.168.1.32:8784 --fp &lt;fp&gt;
+side2ctl mesh update-status</pre>
+      </div>
+
+      <div class="card">
+        <div class="copy-row"><h3 style="margin:0">Signed Data Config &amp; Reboot Recovery</h3><button class="copy-btn" data-copy="cmd-config">Copy</button></div>
+        <pre id="cmd-config"># Sign &amp; publish data-only UI defaults (no Lua/secrets allowed)
+side2ctl config sign ui_defaults ./ui_defaults.json \
+  --key ~/.config/side2/release.key --key-id op-2026 --rev 1 --out /tmp/ui.bundle.json
+side2ctl mesh config-publish /tmp/ui.bundle.json
+side2ctl mesh config-status
+side2ctl mesh config-rollback ui_defaults
+
+# Inspect or manually trigger reboot session recovery
+side2ctl recover-sessions --status
+side2ctl recover-sessions</pre>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+(function() {
+  // --- Tab switching (in-memory only; no localStorage in Switchyard sandbox) ---
+  var tabBtns = document.querySelectorAll('nav.tabs button');
+  var panels = document.querySelectorAll('section.panel');
+  tabBtns.forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      var id = btn.getAttribute('data-tab');
+      tabBtns.forEach(function(b) { b.classList.toggle('active', b === btn); });
+      panels.forEach(function(p) { p.classList.toggle('active', p.id === 'tab-' + id); });
+    });
+  });
+
+  // --- Interactive Topology Details ---
+  var nodeMeta = {
+    daemon: {
+      title: 'side2d daemon (C++20)',
+      badge: 'Core Authority',
+      color: 'amber',
+      repo: 'cl-LILAC/side2d (~/Repos/lilac/side2d)',
+      transport: 'UDS binary IPC (0..132), local ws.sock (side2.v2), optional --ws-v2-listen, --mesh-listen (mTLS 1.3), .activity',
+      auth: 'SO_PEERCRED (UDS) + AuthStore SHA-256 Bearer tokens + Ed25519 HostIdentity',
+      files: 'daemon/server.cpp, daemon/ops.cpp, daemon/ws_v2.cpp, daemon/transcript_parser.cpp, daemon/auth.cpp, daemon/mesh_server.cpp',
+      notes: 'Single owner for workspace state, buffers, TranscriptStream, CallerContext enforcement, audit logging, and release/config caches. Links only 4 core glibc/libstdc++ shared libraries.'
+    },
+    holder: {
+      title: 'side2d hold (Detached PTY Holders)',
+      badge: 'PTY Survival',
+      color: 'mint',
+      repo: 'cl-LILAC/side2d',
+      transport: 'Per-session AF_UNIX socket (~/.local/state/side2/holders/term-<id>.sock) + advisory .lock flock',
+      auth: 'Same-UID UDS; private shutdown opcode',
+      files: 'daemon/holder.hpp, daemon/holder.cpp, daemon/terminal.cpp',
+      notes: 'Owns the real PTY fd and Ghostty VT state outside side2d. Survives SIGTERM/SIGKILL daemon upgrades under KillMode=process. Non-destructive recovery never unlinks sockets guarded by an active .lock flock.'
+    },
+    updater: {
+      title: 'side2d updater (External Supervisor Helper)',
+      badge: 'Zero-Downtime Rollback',
+      color: 'amber',
+      repo: 'cl-LILAC/side2d',
+      transport: 'Exclusive updater.lock + durable pending_tx.json + atomic current symlink + systemd restart',
+      auth: 'Verifies streaming SHA-256 & Ed25519 signed manifests against trusted_release_keys.pub',
+      files: 'tools/updater.cpp, daemon/release.cpp, daemon/self_check.cpp',
+      notes: 'Runs outside the daemon lifecycle. Captures every expected live holder ID before restart, runs inert read-only --self-check, atomically switches current, verifies every holder reattaches via TerminalAttach, and rolls back + quarantines on any failure.'
+    },
+    generix: {
+      title: 'Generix Super-Workbench (:side2 Built-In)',
+      badge: 'Desktop UI',
+      color: 'sky',
+      repo: 'cl-LILAC/generix (~/Repos/lilac/generix)',
+      transport: 'Selectable :cl-side2 (ws.sock UDS + S2F2 binary frames) or :shim fallback',
+      auth: 'Local SO_PEERCRED via ws.sock',
+      files: 'apps/side2/side2-workbench.lisp, apps/side2/side2-cl-backend.lisp, c/side2_grid_cabi.cpp',
+      notes: 'Registered natively as Ctrl+Alt+S built-in mode (coexisting cleanly with personal-generix-config). Streams S2F2 frames into a 55.8 KB standalone C ABI painter with per-view damage tracking (1.95 µs/frame, 0 B Lisp consing).'
+    },
+    glish: {
+      title: 'Glish & Rescue TUI',
+      badge: 'Lisp Shell / TTY Rescue',
+      color: 'sky',
+      repo: 'cl-LILAC/glish & cl-LILAC/side2d',
+      transport: 'ws-unix-transport (Glish read-only) / binary UDS IPC (side2 rescue TUI)',
+      auth: 'Local SO_PEERCRED',
+      files: 'glish/lisp/side2.lisp, side2d/tools/tui.cpp',
+      notes: 'glish/side2 provides interactive read-only CLOS inspection (side2-spaces, side2-sessions, side2-read). The side2 basename alias launches the lean TTY rescue console even when graphical desktops are down.'
+    },
+    mcp: {
+      title: 'side2ctl mcp (Cold-Start Resilient Bridge)',
+      badge: 'Agent Tooling',
+      color: 'violet',
+      repo: 'cl-LILAC/side2d',
+      transport: 'Stdio JSON-RPC ↔ local UDS IPC (+ read-only peer failover via cached mcp_peers_<profile>.json)',
+      auth: 'Local UID or attenuated --profile / --token-file via AuthenticateToken (opcode 132)',
+      files: 'tools/mcp_bridge.cpp, daemon/mcp.cpp, tools/side2ctl.cpp',
+      notes: 'Boots stdio independently of local side2d availability, auto-reconnects & silently re-initializes across restarts, fails in-flight calls with -32001 (never replays writes), and only fails over explicit host-targeted read-only tools.'
+    },
+    familiar: {
+      title: 'Familiar (.activity Projection)',
+      badge: 'Minimal Data Boundary',
+      color: 'mint',
+      repo: 'cl-LILAC/side2d',
+      transport: 'Dedicated side2d.sock.activity UDS + authenticated HTTPS push (10s interval)',
+      auth: 'Dedicated publisher token + server CA pin',
+      files: 'daemon/activity.cpp',
+      notes: 'Deliberately kept on its minimal allowlisted status envelope (project/task/state/needs_input). Never granted general term:read, scrollback, prompt bodies, or control socket access.'
+    },
+    wsv1: {
+      title: 'side2-ws (Phone Protocol v1 Bridge)',
+      badge: 'Legacy Compatibility',
+      color: 'amber',
+      repo: 'cl-LILAC/side2d',
+      transport: 'TCP WebSocket port 8782 (side2.phone.v1 text JSON) → local/fleet IPC',
+      auth: 'legacy-phone token (frozen 12-scope v1 allowlist) + tokens.json revocation checks',
+      files: 'tools/ws_bridge.cpp, tools/install-service.sh',
+      notes: 'Remains an independently restartable systemd user unit (boot ordering cycle fixed via After=network.target) so Z Fold8 and default CADRLET continue working seamlessly during transition.'
+    },
+    peer: {
+      title: 'Remote side2d Peers (chungus2 / pop-os)',
+      badge: 'Encrypted Mesh',
+      color: 'violet',
+      repo: 'cl-LILAC/side2d',
+      transport: 'Mutual TLS 1.3 (--mesh-listen, Ed25519 SPKI pinned) + SSH FleetMesh fallback',
+      auth: 'KnownPeersStore pinned fingerprints + separate operator Ed25519 release/config keys',
+      files: 'daemon/crypto.cpp, daemon/mesh_server.cpp, daemon/fleet.cpp',
+      notes: 'Peers exchange release.latest / release.chunk and config.sync over mTLS 1.3. A compromised peer cannot forge updates because manifests require a valid signature from an offline/external operator key.'
+    },
+    cadrlet: {
+      title: 'CADRLET (Eee PC 32-bit Alpine)',
+      badge: 'Constrained Client',
+      color: 'sky',
+      repo: 'cl-LILAC/cadrlet (~/Repos/lilac/cadrlet)',
+      transport: 'cadrlet_tty.c non-blocking socket/poll bridged to cl-side2/core',
+      auth: 'phone_token fallback (isolated from PAM --greeter mode)',
+      files: 'lisp/ws.lisp, lisp/side2.lisp, lisp/main.lisp',
+      notes: 'Compiles cleanly inside a 128 MB 32-bit Alpine x86 SBCL heap (12.3 MB ELF32 binary, 279/279 tests pass, 0.08 ms/frame). Supports side2.phone.v1 by default and --protocol v2 opt-in.'
+    },
+    phone: {
+      title: 'SIDE2 Remote (Samsung Z Fold8)',
+      badge: 'Mobile Companion',
+      color: 'amber',
+      repo: 'esko997/side2-remote (~/Repos/side2-remote)',
+      transport: 'WS side2.phone.v1 with LAN + Tailscale endpoint racing',
+      auth: 'Bearer token (legacy-phone v1 allowlist; scoped v2 tokens ready)',
+      files: 'protocol/Side2WsClient.kt, data/FleetManager.kt',
+      notes: 'Retains per-thread Chat/Term drafts, syncs global read/unread via terminal.clear_flags, and provides smooth swipe-back navigation.'
+    }
+  };
+
+  function renderNode(key) {
+    var m = nodeMeta[key];
+    if (!m) return;
+    document.querySelectorAll('.node-g').forEach(function(g) {
+      g.classList.toggle('selected', g.getAttribute('data-node') === key);
+    });
+    var box = document.getElementById('topo-detail');
+    box.innerHTML =
+      '<span class="pill ' + m.color + '">' + m.badge + '</span>' +
+      '<h2 style="margin:10px 0 6px">' + m.title + '</h2>' +
+      '<p class="muted" style="margin:0 0 10px">' + m.notes + '</p>' +
+      '<div class="detail-kv">' +
+        '<div class="k">Repo</div><div class="v"><code>' + m.repo + '</code></div>' +
+        '<div class="k">Transport</div><div class="v">' + m.transport + '</div>' +
+        '<div class="k">Auth</div><div class="v">' + m.auth + '</div>' +
+        '<div class="k">Key Files</div><div class="v"><code>' + m.files + '</code></div>' +
+      '</div>';
+  }
+  document.querySelectorAll('.node-g').forEach(function(g) {
+    g.addEventListener('click', function() { renderNode(g.getAttribute('data-node')); });
+  });
+  renderNode('daemon');
+
+  document.querySelectorAll('[data-overlay]').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      var mode = btn.getAttribute('data-overlay');
+      document.querySelectorAll('[data-overlay]').forEach(function(b) { b.classList.toggle('active', b === btn); });
+      document.querySelectorAll('.node-g, .edge-line').forEach(function(el) {
+        var layers = (el.getAttribute('data-layers') || 'all').split(' ');
+        el.classList.toggle('dimmed', mode !== 'all' && layers.indexOf(mode) === -1);
+      });
+    });
+  });
+
+  // --- S2F2 Binary Frame Inspector ---
+  var s2f2Fields = [
+    { off: '0..3', name: 'magic[4]', sz: '4 B', desc: 'ASCII "S2F2" (0x53 0x32 0x46 0x32). Immediately validated before any allocation.' },
+    { off: '4', name: 'flags', sz: '1 B', desc: 'Bit 0 = is_snapshot (full grid replace vs dirty-row diff), Bit 1 = alt_screen, Bit 2 = cursor_visible.' },
+    { off: '5', name: 'cursor_style', sz: '1 B', desc: 'Ghostty cursor shape enum (block, bar, underline, hollow).' },
+    { off: '6..9', name: 'cols / rows', sz: '4 B (2×u16 LE)', desc: 'Grid dimensions. Checked against max bounds before resizing preallocated cell buffers.' },
+    { off: '10..13', name: 'cursor_x / y', sz: '4 B (2×u16 LE)', desc: 'Current terminal cursor coordinates.' },
+    { off: '14..15', name: 'dirty_rows', sz: '2 B (u16 LE)', desc: 'Number of dirty row records that follow the 32-byte header.' },
+    { off: '16..23', name: 'session_id', sz: '8 B (u64 LE)', desc: 'Lossless 64-bit session ID routed directly to the matching side2-session grid.' },
+    { off: '24..31', name: 'generation', sz: '8 B (u64 LE)', desc: 'Monotonic frame generation counter for stale-frame & diff-base verification.' },
+    { off: '32..N', name: 'row[] → run[]', sz: 'variable', desc: 'Per dirty row: u16 row_y + u16 run_count, then compact runs (fg/bg RGBA+tag, attrs/underline/wide, u16 repeat_or_len, u16 text_bytes + UTF-8; text_bytes=0 encodes blank repeat runs). Decoded directly into C ABI cells in 1.95 µs with 0 B Lisp consing.' }
+  ];
+  var strip = document.getElementById('s2f2-strip');
+  var s2f2Info = document.getElementById('s2f2-info');
+  function selectS2F2(idx) {
+    var f = s2f2Fields[idx];
+    strip.querySelectorAll('.byte-seg').forEach(function(el, i) { el.classList.toggle('active', i === idx); });
+    s2f2Info.innerHTML = '<strong>Offset ' + f.off + ' · <code>' + f.name + '</code> (' + f.sz + ')</strong><p class="muted" style="margin:6px 0 0">' + f.desc + '</p>';
+  }
+  s2f2Fields.forEach(function(f, idx) {
+    var d = document.createElement('div');
+    d.className = 'byte-seg';
+    d.innerHTML = '<div class="off">offset ' + f.off + '</div><div class="name">' + f.name + '</div><div class="sz">' + f.sz + '</div>';
+    d.addEventListener('click', function() { selectS2F2(idx); });
+    strip.appendChild(d);
+  });
+  selectS2F2(0);
+
+  // --- Security Capability Simulator ---
+  var principals = [
+    {
+      id: 'uds',
+      label: 'Local UDS (SO_PEERCRED)',
+      badge: 'Zero-Friction Local',
+      color: 'mint',
+      summary: 'Same-UID processes connecting to side2d.sock or ws.sock without an explicit Bearer token receive Scope::All. Presenting an invalid/revoked explicit token fails closed (never falls back to UID).',
+      rows: [
+        ['workspace.get / terminal.list', 'allow', 'Scope::All via two-way SO_PEERCRED UID match'],
+        ['terminal.input / space.create', 'allow', 'Audited to audit.jsonl'],
+        ['token.issue / mesh.invite', 'allow', 'Local operator authority'],
+        ['side2.v2 over ws.sock', 'allow', 'Mode 0600 UDS socket']
+      ]
+    },
+    {
+      id: 'readonly',
+      label: 'MCP Readonly Token',
+      badge: 'workspace:read, term:read, fleet:read',
+      color: 'sky',
+      summary: 'Attached via side2ctl mcp --token-file (AuthenticateToken opcode 132) or ws.sock Bearer header. Can inspect spaces, terminals, and read screens, but every write/lifecycle/admin verb is deterministically denied.',
+      rows: [
+        ['side2_list_terminals / terminal_read', 'allow', 'Allowed (subject to --allow-mcp-terminal-read)'],
+        ['side2_terminal_send / create_tab', 'deny', 'PermissionDenied + logged to audit.jsonl'],
+        ['token.issue / mesh.publish_release', 'deny', 'Missing Scope::AdminTokens / AdminUpdate'],
+        ['Live token revoke', 'scoped', 'Drops active connection immediately (WS 1008)']
+      ]
+    },
+    {
+      id: 'space',
+      label: 'Space-Scoped Worker (--space side2)',
+      badge: 'ANDed Resource Constraint',
+      color: 'amber',
+      summary: 'Space name resolved to stable space_id at token issuance. Welcome, listings, and pushed events filter out foreign spaces/sessions; writes to foreign PTYs fail closed.',
+      rows: [
+        ['PTY write inside space side2', 'allow', 'Scope::TermWrite AND owning_space_id match'],
+        ['PTY write in space LILAC', 'deny', 'enforce_resource() denies foreign space_id'],
+        ['Orphan session (no owning space)', 'deny', 'Fail-closed when space constraint is active'],
+        ['Welcome / terminal.list', 'scoped', 'Filtered to space side2 objects only']
+      ]
+    },
+    {
+      id: 'legacy',
+      label: 'Legacy phone_token (v1-only)',
+      badge: 'Frozen 12-Scope v1 Allowlist',
+      color: 'rose',
+      summary: 'Auto-imported once from ~/.config/side2/phone_token with durable legacy_phone_imported marker. Keeps Z Fold8 & CADRLET working without granting any new v2, config, or admin rights.',
+      rows: [
+        ['side2.phone.v1 (port 8782)', 'allow', '12 v1 scopes only; honors tokens.json revocation'],
+        ['side2.v2 (ws.sock / --ws-v2-listen)', 'deny', 'HTTP 401: legacy v1 token rejected on side2.v2'],
+        ['token.* / mesh.* / config.*', 'deny', 'Excluded from Scope::V1LegacyAllowlist'],
+        ['Revoke + restart daemon', 'scoped', 'Permanently stays revoked (never re-imported)']
+      ]
+    },
+    {
+      id: 'familiar',
+      label: 'Familiar (.activity)',
+      badge: 'Minimal Status Projection',
+      color: 'mint',
+      summary: 'Connects only to side2d.sock.activity / authenticated HTTPS push. Receives project/task/state/needs_input metadata with zero screen contents, scrollback, or control surface.',
+      rows: [
+        ['Agent status & needs_input badge', 'allow', 'Allowlisted metadata projection only'],
+        ['Terminal screen / scrollback / prompts', 'deny', 'Not exposed on .activity interface'],
+        ['PTY write / workspace mutations', 'deny', 'Read-only observer socket'],
+        ['Oversized incomplete view', 'scoped', 'Refused cleanly with explicit error']
+      ]
+    },
+    {
+      id: 'mesh',
+      label: 'Pinned Mesh Peer (mTLS 1.3)',
+      badge: 'Ed25519 SPKI Pinned',
+      color: 'violet',
+      summary: 'Authenticates mutually via TLS 1.3 Ed25519 X.509 cert pinned in known_peers.json. Pairing identifies a machine only — releases still require separate operator Ed25519 signatures.',
+      rows: [
+        ['mesh.ping / release.chunk / config.sync', 'allow', 'Verified active pin in KnownPeersStore'],
+        ['Forge unsigned or peer-signed binary', 'deny', 'Rejected: requires pinned operator release key'],
+        ['Reuse consumed single-use invite', 'deny', 'Atomically consumed on first join'],
+        ['Revoked peer reconnect', 'deny', 'TLS 1.3 tickets disabled; instant rejection']
+      ]
+    }
+  ];
+
+  var pBar = document.getElementById('principal-bar');
+  var pSum = document.getElementById('principal-summary');
+  var pBody = document.querySelector('#principal-matrix tbody');
+
+  function selectPrincipal(id) {
+    var p = principals.find(function(x) { return x.id === id; });
+    pBar.querySelectorAll('button').forEach(function(b) { b.classList.toggle('active', b.getAttribute('data-pid') === id); });
+    pSum.innerHTML = '<span class="pill ' + p.color + '">' + p.badge + '</span><h3 style="margin:10px 0 6px">' + p.label + '</h3><p class="muted" style="margin:0">' + p.summary + '</p>';
+    pBody.innerHTML = p.rows.map(function(r) {
+      var cls = r[1] === 'allow' ? 'allow' : (r[1] === 'deny' ? 'deny' : 'scoped');
+      var txt = r[1] === 'allow' ? 'ALLOW' : (r[1] === 'deny' ? 'DENY' : 'SCOPED');
+      return '<tr><td><code>' + r[0] + '</code></td><td><span class="' + cls + '">' + txt + '</span></td><td class="muted">' + r[2] + '</td></tr>';
+    }).join('');
+  }
+  principals.forEach(function(p) {
+    var b = document.createElement('button');
+    b.className = 'chip-btn';
+    b.setAttribute('data-pid', p.id);
+    b.textContent = p.label;
+    b.addEventListener('click', function() { selectPrincipal(p.id); });
+    pBar.appendChild(b);
+  });
+  selectPrincipal('uds');
+
+  // --- Updater & Rollback Simulator ---
+  var steps = [
+    { id: 0, title: '1. Stage & Verify', sub: 'mTLS pull · Ed25519 · SHA-256' },
+    { id: 1, title: '2. Prepare & --self-check', sub: 'Capture holders · read-only decode' },
+    { id: 2, title: '3. Atomic Switch', sub: 'Temp symlink rename + fsync' },
+    { id: 3, title: '4. Restart & Probe', sub: 'KillMode=process · attach holders' },
+    { id: 4, title: '5. Commit / Rollback', sub: 'Update last_good or quarantine' }
+  ];
+  var scenarios = [
+    {
+      id: 'happy', label: 'Happy Upgrade', failAt: -1, activeAt: 4,
+      detail: '<strong>Result: COMMITTED (exit 0)</strong><p class="muted">1. Candidate pulled over mTLS 1.3, verified against pinned operator Ed25519 key + monotonic <code>release_seq</code> + streaming SHA-256.<br>2. Captures expected live holder IDs &amp; runs inert read-only <code>--self-check --checkpoint</code> (zero lock collisions).<br>3. Atomically flips <code>~/.local/share/side2/current</code>.<br>4. Restarts <code>side2d.service</code> (<code>KillMode=process</code> keeps every <code>side2d hold</code> PTY alive), verifies new <code>DaemonId</code> + <code>WorkspaceGet</code> + non-mutating <code>TerminalAttach</code> on every expected holder + post-stability <code>Ping</code>.<br>5. Commits and updates <code>last_good</code>.</p>'
+    },
+    {
+      id: 'selfcheck', label: 'Failed --self-check', failAt: 1, activeAt: 1,
+      detail: '<strong>Result: ABORTED IN PREPARE · ZERO RESTART</strong><p class="muted">Candidate binary failed read-only <code>--self-check</code> (e.g. incompatible state schema or ABI). The updater aborts before flipping <code>current</code>, quarantines the candidate <code>sha256</code> in <code>update_trust.json</code>, and leaves the live daemon &amp; holders completely untouched (same <code>DaemonId</code>).</p>'
+    },
+    {
+      id: 'crash', label: 'Candidate Boot Crash', failAt: 3, activeAt: 4,
+      detail: '<strong>Result: AUTO-ROLLED BACK &amp; QUARANTINED (exit 1)</strong><p class="muted">Candidate exits non-zero on startup. Fast crash detection catches it immediately, records candidate <code>sha256</code> in durable <code>update_trust.json</code> quarantine (survives reboot &amp; gossip), atomically restores <code>current → last_good</code>, restarts the known-good daemon, and verifies every live holder reattached.</p>'
+    },
+    {
+      id: 'missing_holder', label: 'Binds Socket, Drops Holder', failAt: 3, activeAt: 4,
+      detail: '<strong>Result: CAUGHT BY HOLDER PROBE → ROLLED BACK (exit 1)</strong><p class="muted">A subtle bug where the new binary binds its socket and answers <code>Hello</code>/<code>WorkspaceGet</code> cleanly yet fails to reattach an expected <code>side2d hold</code> session (like running <code>--no-holders</code>). Because discovery is non-destructive (<code>.lock</code> preserved) and the updater checks every expected <code>session_id</code> via <code>TerminalAttach</code>, it detects the missing holder, rolls back to <code>last_good</code>, and recovers the untouched live PTY!</p>'
+    },
+    {
+      id: 'tamper', label: 'Tampered / Downgraded Manifest', failAt: 0, activeAt: 0,
+      detail: '<strong>Result: REJECTED AT STAGE · AUDITED</strong><p class="muted">Rejected before staging: bad Ed25519 signature, unknown <code>key_id</code>, duplicate JSON keys, expired manifest, mismatched <code>target_arch</code>, or <code>release_seq &lt;= highest_accepted_seq</code>. Recorded in <code>audit.jsonl</code>; zero disk or service impact.</p>'
+    },
+    {
+      id: 'interrupted', label: 'Power Loss Mid-Swap (resume)', failAt: 2, activeAt: 4,
+      detail: '<strong>Result: RECOVERED BY <code>side2d updater resume</code></strong><p class="muted">Durable <code>pending_tx.json</code> (<code>state: "switching"</code>) survives crash/reboot. Running <code>updater resume</code> restores <code>last_good</code>, verifies recovery, and bounds total attempts (&le;2) so a double-failure halts cleanly (<code>halted_manual_repair</code>, exit 2) instead of boot-looping.</p>'
+    }
+  ];
+
+  var scBar = document.getElementById('scenario-bar');
+  var stepper = document.getElementById('updater-stepper');
+  var upDetail = document.getElementById('updater-detail');
+
+  function selectScenario(id) {
+    var sc = scenarios.find(function(x) { return x.id === id; });
+    scBar.querySelectorAll('button').forEach(function(b) { b.classList.toggle('active', b.getAttribute('data-sid') === id); });
+    stepper.innerHTML = steps.map(function(st) {
+      var cls = 'step-box';
+      if (st.id === sc.failAt) cls += ' fail';
+      else if (st.id <= sc.activeAt && (sc.failAt < 0 || st.id !== sc.failAt)) cls += ' active';
+      return '<div class="' + cls + '"><div class="step-num">STEP ' + (st.id + 1) + '</div><div class="step-title">' + st.title + '</div><div class="step-sub">' + st.sub + '</div></div>';
+    }).join('');
+    upDetail.innerHTML = sc.detail;
+  }
+  scenarios.forEach(function(sc) {
+    var b = document.createElement('button');
+    b.className = 'chip-btn';
+    b.setAttribute('data-sid', sc.id);
+    b.textContent = sc.label;
+    b.addEventListener('click', function() { selectScenario(sc.id); });
+    scBar.appendChild(b);
+  });
+  selectScenario('happy');
+
+  // --- Copy buttons ---
+  document.querySelectorAll('.copy-btn').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      var el = document.getElementById(btn.getAttribute('data-copy'));
+      if (!el) return;
+      var txt = el.textContent;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(function() {
+          btn.textContent = 'Copied!';
+          setTimeout(function() { btn.textContent = 'Copy'; }, 1200);
+        });
+      }
+    });
+  });
+})();
+</script>
+</body>
+</html>
