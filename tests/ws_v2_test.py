@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -907,6 +908,84 @@ def register_peer(exe, sock_hub, sock_peer):
         assert op == 31 and rid == 2, (op, rid)
 
 
+def test_owner_revision(exe: str, root: Path, legacy=False):
+    # Hold back WorkspaceStateUpdated pushes after the initial snapshot.
+    # The stale request then passes the hub check and reaches the real owner.
+    hub, ipc, ws_hub = start_daemon(exe, root / "hub")
+    peer, ipc_peer, ws_peer = start_daemon(exe, root / "peer")
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.settimeout(6)
+    relay_path = str(root / "relay")
+    listener.bind(relay_path)
+    listener.listen(1)
+    forwarded = []
+
+    def relay():
+        with listener.accept()[0] as front, socket.socket(socket.AF_UNIX) as back:
+            back.connect(ipc_peer)
+            try:
+                while True:
+                    readable, _, _ = select.select([front, back], [], [], 8)
+                    if not readable:
+                        return
+                    for src in readable:
+                        op, rid, body = ipc_recv(src)
+                        if src is front:
+                            forwarded.append(op)
+                            back.sendall(ipc_encode(op, rid, body))
+                        elif op != 76:  # Suppress only workspace pushes.
+                            if legacy and op == 113:  # ServerCapabilities
+                                caps, = struct.unpack_from(">Q", body)
+                                body = struct.pack(">Q", caps & ~(1 << 8)) + body[8:]
+                            front.sendall(ipc_encode(op, rid, body))
+            except (EOFError, ConnectionError):
+                return
+
+    thread = threading.Thread(target=relay, daemon=True)
+    try:
+        owner = UnixWsClient(ws_peer)
+        assert owner.recv_json()["type"] == "welcome"
+        space = owner.call("space.create", {"name": "own", "cwd": str(root)})["payload"]
+        tab = owner.call("tab.create", {"space_id": space["space_id"], "title": "base"})["payload"]
+        tid = tab["tab_id"]
+        thread.start()
+        register_peer(exe, ipc, relay_path)
+        c = UnixWsClient(ws_hub)
+        assert c.recv_json()["type"] == "welcome"
+        deadline = time.monotonic() + 6
+        while True:
+            hosts = c.call("fleet.status")["payload"]["hosts"]
+            if any(h["id"] == "peer2" and h["state"] == "connected" for h in hosts):
+                break
+            assert time.monotonic() < deadline, hosts
+            time.sleep(0.03)
+        remote = {"host": "peer2", "tab_id": tid}
+        rev = c.call("workspace.get", {"host": "peer2"})["payload"]["workspace_rev"]
+        assert owner.call("tab.rename", {"tab_id": tid, "title": "winner"})["ok"]
+        winner = owner.call("workspace.get")["payload"]
+        assert winner["workspace_rev"] != rev
+        reply = c.call("tab.update", dict(remote, workspace_rev=rev, active_leaf=0,
+                                         nodes=[{"origin": 0}], title="late"))
+        assert not reply["ok"], reply
+        if legacy:
+            assert "peer lacks" in reply["error"]["message"], reply
+            assert not c.call("tab.add_shell", remote)["ok"]
+            assert 133 not in forwarded and 2 not in forwarded, forwarded
+        else:
+            assert 133 in forwarded and reply["error"]["code"] == "revision_conflict", reply
+        assert 82 not in forwarded, "unexpected downgrade to unconditional TabUpdate"
+        assert owner.call("workspace.get")["payload"] == winner
+        assert c.call("workspace.get", {"host": "peer2"})["payload"] == dict(winner, host="peer2")
+        c.close()
+        owner.close()
+    finally:
+        stop_daemon(hub)
+        stop_daemon(peer)
+        listener.close()
+        if thread.ident is not None:
+            thread.join(timeout=2)
+
+
 def test_forked_peer_fd_reuse(exe: str, root: Path):
     # Race the peer child's exec against immediate reuse of its inherited IPC
     # descriptor. A stale EPOLLHUP must never close the new WebSocket.
@@ -1271,6 +1350,8 @@ def main():
         test_default_and_disabled_ws_unix(exe, root / "flags")
         test_scope_attenuation(exe, root / "scoped")
         test_fleet_replay_gap(exe, root / "fleet")
+        test_owner_revision(exe, root / "stale")
+        test_owner_revision(exe, root / "older", legacy=True)
         test_forked_peer_fd_reuse(exe, root / "reuse")
         test_fleet_remote_attach_and_streaming(exe, root / "fleet_remote")
         print("ws_v2_test: ALL CHECKS PASSED")

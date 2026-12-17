@@ -884,7 +884,7 @@ struct FleetMesh::Impl {
           p.phase = Phase::WaitNegotiate;
           uint64_t want_caps = WireCapCompactFrames | WireCapEventReplay |
                                WireCapTranscriptPush | WireCapHeartbeat |
-                               WireCapLifecycleEvents;
+                               WireCapLifecycleEvents | WireCapTabUpdateIfRevision;
           send_internal(p, ClientNegotiate{want_caps, 0, 0, 0},
                         InflightKind::Handshake);
         } else {
@@ -1783,6 +1783,9 @@ struct FleetMesh::Impl {
     if (p->phase != Phase::Connected ||
         p->info.state != FleetPeerState::Connected)
       throw Problem(ErrorCode::Io, "fleet host not connected: " + p->info.id);
+    if (std::holds_alternative<TabUpdateIfRevision>(msg) &&
+        !(p->info.capabilities & WireCapTabUpdateIfRevision))
+      throw Problem(ErrorCode::Version, "peer lacks revision-checked tab edits");
     RequestId up_id{++p->next_req_id};
     uint64_t deadline = timeout_ms ? steady_now_ms() + timeout_ms : 0;
     Inflight inf;
@@ -1814,6 +1817,15 @@ struct FleetMesh::Impl {
       return;
     }
     Peer &p = pit->second;
+
+    if (std::holds_alternative<TabUpdateIfRevision>(pkt.message) &&
+        !(p.info.capabilities & WireCapTabUpdateIfRevision)) {
+      if (pkt.request_id.value)
+        deliver_to_client(client_cookie, std::make_shared<const Bytes>(encode(
+            Packet{pkt.request_id, ErrorResponse{ErrorCode::Version,
+                "peer lacks revision-checked tab edits"}})));
+      return;
+    }
 
     // 1. Intercept Hello locally: synthesize Welcome from peer's cached Welcome.
     if (auto *h = std::get_if<Hello>(&pkt.message)) {

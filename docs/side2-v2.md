@@ -171,11 +171,17 @@ The first row contains é界A with A at zero-based column 3.
 
 Use error.code for policy. The message is diagnostic text. Permission errors
 use permission_denied. Missing entities can return not_found or missing.
-Invalid arguments and revision conflicts can both return invalid. Limits may
+Invalid arguments return invalid. Stale tab edits return revision_conflict. Limits may
 surface as limit or invalid. Unsupported operations may return unsupported.
 I/O failures use io or outcome_unknown. Disconnects can also leave the
 outcome of writes unknown. Reconcile with a read before deciding to retry.
 Never automatically replay input, creation, answers or deletion. After an
-acknowledged edit, a failed refresh requires only a new read. Desktop tab
-updates currently check the hub's cached workspace revision. A concurrent
-peer edit can still race the forwarded operation.
+acknowledged edit, a failed refresh requires only a new read. Read the workspace again after a revision conflict and ask the user to
+reapply the intended edit to the refreshed tab.
+
+For tab.update, tab.rename, tab.select_shell and tab.add_shell, the owning
+daemon checks the workspace revision immediately before replacing the tab.
+This guards against a stale hub mirror and concurrent edits. The requesting
+hub requires WireCapTabUpdateIfRevision (bit 8) from the peer. Without it,
+these operations fail before sending a replacement or creating a shell.
+Upgrade the owner or edit locally. Legacy IPC TabUpdate remains unchanged.

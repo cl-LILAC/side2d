@@ -1807,6 +1807,24 @@ void spaces(Fixture &f) {
               t2.tab_id.value != t1.tab_id.value,
           "legacy split tree auto-flattened on TabCreate");
 
+    // Two clients editing from the same snapshot. The owner must reject the
+    // late writer before modifying any panes or advancing the revision.
+    Client peer(f.socket);
+    auto rev = peer.call<WorkspaceState>(WorkspaceGet{}).workspace_rev;
+    TabUpdateIfRevision edit{
+        rev, TabUpdate{t1_id, "winner", true, 0, t1.nodes, t1.labels, t1.meta_json}};
+    check(c.call<TabState>(edit).title == "winner", "fresh tab edit applied");
+    auto winner = c.call<WorkspaceState>(WorkspaceGet{});
+    edit.update.title = "stale";
+    edit.update.nodes.pop_back();
+    auto stale = peer.request(edit);
+    auto unchanged = peer.call<WorkspaceState>(WorkspaceGet{});
+    check(std::holds_alternative<ErrorResponse>(stale) &&
+              std::get<ErrorResponse>(stale).code == ErrorCode::RevisionConflict &&
+              unchanged.workspace_rev == winner.workspace_rev &&
+              unchanged.tabs.at(0).title == "winner" && unchanged.tabs.at(0).nodes.size() == 2,
+          "late tab edit rejected by workspace owner");
+
     // Verify TabUpdate with legacy split tree auto-flattens and remaps active_leaf (2 -> 1).
     auto t1_upd = c.call<TabState>(TabUpdate{
         t1.tab_id, t1.title, t1.pinned, 2, {root_split, leaf1, leaf2}, t1.labels, t1.meta_json});

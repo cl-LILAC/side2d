@@ -1115,9 +1115,10 @@ std::string map_error_code(ErrorCode code, const std::string &msg) {
     if (msg.find("outcome unknown") != std::string::npos)
       return "outcome_unknown";
     return "io";
+  case ErrorCode::RevisionConflict:
+    return "revision_conflict";
   case ErrorCode::Invalid:
   case ErrorCode::Version:
-  case ErrorCode::RevisionConflict:
   case ErrorCode::Limit:
   default:
     return "invalid";
@@ -2796,7 +2797,8 @@ struct WsV2Server::Impl {
           TabUpdate update{tid, req_str(req, "title", tab.title),
                            req_bool(req, "pinned", tab.pinned), uint32_t(active),
                            std::move(next), tab.labels, tab.meta_json};
-          dispatch_msg(std::move(update), [](const Message &m) {
+          dispatch_msg(TabUpdateIfRevision{revision, std::move(update)},
+                       [](const Message &m) {
             return json_tab(std::get<TabState>(m));
           });
         } else if (method.starts_with("fleet.peer.")) {
@@ -2995,7 +2997,8 @@ struct WsV2Server::Impl {
         audit_target = "tab:" + u64_str(tid.value);
         TabUpdate tu{tid, title, existing->pinned, existing->active_leaf,
                      existing->nodes, existing->labels, existing->meta_json};
-        dispatch_msg(std::move(tu), [](const Message &reply) -> Json {
+        dispatch_msg(TabUpdateIfRevision{ws.workspace_rev, std::move(tu)},
+                     [](const Message &reply) -> Json {
           if (const auto *t = std::get_if<TabState>(&reply))
             return json_tab(*t);
           throw Problem(ErrorCode::Io, "unexpected reply for tab.rename");
@@ -3020,6 +3023,14 @@ struct WsV2Server::Impl {
       }
 
       if (method == "tab.add_shell") {
+        // Do not start a command on a peer that cannot safely attach it.
+        if (remote_host) {
+          edit_workspace();
+          for (const auto &peer : peer_snapshot.peers)
+            if (peer.id == eff_host &&
+                !(peer.capabilities & WireCapTabUpdateIfRevision))
+              throw Problem(ErrorCode::Version, "peer lacks revision-checked tab edits");
+        }
         TabId tid{req_u64(req, "tab_id")};
         if (!call_ctx.allowed_session_ids.empty()) {
           throw PermissionDenied(
@@ -3132,7 +3143,7 @@ struct WsV2Server::Impl {
               TerminalCreate{cols, rows, cwd, argv},
               [this, cfd, cookie, req_id, call_ctx, eff_host, method,
                scope_text, should_audit, audit_target, flat = std::move(flat),
-               pane_name, cwd, argv, send_step](Message reply) mutable {
+               pane_name, cwd, argv, send_step, revision = ws.workspace_rev](Message reply) mutable {
                 if (const auto *err = std::get_if<ErrorResponse>(&reply)) {
                   std::string ec = map_error_code(err->code, err->message);
                   if (should_audit)
@@ -3166,7 +3177,7 @@ struct WsV2Server::Impl {
                              std::move(flat.nodes), flat.labels,
                              flat.meta_json};
                 send_step(
-                    std::move(tu),
+                    TabUpdateIfRevision{revision, std::move(tu)},
                     [this, cfd, cookie, req_id, call_ctx, eff_host, method,
                      scope_text, should_audit, audit_target, sid, pane_name,
                      send_step](Message reply2) mutable {
@@ -3365,11 +3376,12 @@ struct WsV2Server::Impl {
                      {"session_id",
                       sel_sid ? Json(u64_str(*sel_sid)) : Json(nullptr)}}));
           };
+          TabUpdateIfRevision edit{ws.workspace_rev, std::move(tu)};
           if (remote_host)
-            host.dispatch_fleet(target_host, call_ctx, std::move(tu),
+            host.dispatch_fleet(target_host, call_ctx, std::move(edit),
                                 std::move(cb));
           else
-            host.dispatch_local(call_ctx, std::move(tu), std::move(cb));
+            host.dispatch_local(call_ctx, std::move(edit), std::move(cb));
         };
 
         if (remote_host) {

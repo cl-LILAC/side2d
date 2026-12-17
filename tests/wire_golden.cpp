@@ -1,5 +1,5 @@
 // Golden binary wire compatibility tests for shared/protocol.hpp.
-// Freezes all existing Message variant ordinals (0..132) and exact big-endian
+// Freezes all existing Message variant ordinals (0..133) and exact big-endian
 // serialized byte layouts for core wire messages. New message types must append
 // only (never reorder or renumber existing alternatives).
 #include "shared/protocol.hpp"
@@ -43,9 +43,11 @@ static_assert(WireCapFleetMesh == (1ULL << 3));
 static_assert(WireCapHeartbeat == (1ULL << 4));
 static_assert(WireCapImageFetch == (1ULL << 5));
 static_assert(WireCapTerminalRename == (1ULL << 6));
+static_assert(WireCapLifecycleEvents == (1ULL << 7));
+static_assert(WireCapTabUpdateIfRevision == (1ULL << 8));
 
-// --- Freeze every existing Message variant ordinal (0..132) ---
-static_assert(std::variant_size_v<Message> >= 133,
+// --- Freeze every existing Message variant ordinal (0..133) ---
+static_assert(std::variant_size_v<Message> >= 134,
               "existing Message alternatives must never be removed");
 static_assert(variant_index<Hello, Message>() == 0);
 static_assert(variant_index<Welcome, Message>() == 1);
@@ -180,6 +182,7 @@ static_assert(variant_index<ImageData, Message>() == 129);
 static_assert(variant_index<TerminalRename, Message>() == 130);
 static_assert(variant_index<TerminalLifecycleEvent, Message>() == 131);
 static_assert(variant_index<AuthenticateToken, Message>() == 132);
+static_assert(variant_index<TabUpdateIfRevision, Message>() == 133);
 
 int g_failures = 0;
 
@@ -748,6 +751,17 @@ int main() {
         return a.token == b.token;
       });
 
+  verify_golden(
+      "TabUpdateIfRevision", 133, 23,
+      TabUpdateIfRevision{0x100000002ULL, TabUpdate{TabId{10}, "A", true, 0, {}, {}, ""}},
+      "00000030 0085 0000000000000017 0000000100000002 000000000000000a "
+      "00000001 41 01 00000000 00000000 00000000 00000000",
+      [](const TabUpdateIfRevision &a, const TabUpdateIfRevision &b) {
+        return a.workspace_rev == b.workspace_rev &&
+               a.update.tab_id == b.update.tab_id && a.update.title == b.update.title &&
+               a.update.pinned == b.update.pinned;
+      });
+
   // Negative codec checks: trailing bytes, unknown opcode, invalid frame length.
   {
     bool threw = false;
@@ -784,7 +798,7 @@ int main() {
     std::cerr << "wire_golden: " << g_failures << " failure(s)\n";
     return 1;
   }
-  std::cout << "wire_golden: 133 frozen ordinals + 27 golden byte vectors + "
+  std::cout << "wire_golden: 134 frozen ordinals + 28 golden byte vectors + "
                "negative codec checks passed\n";
   return 0;
 }

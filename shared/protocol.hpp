@@ -33,6 +33,7 @@ enum WireCap : uint64_t {
   WireCapImageFetch = 1ULL << 5,
   WireCapTerminalRename = 1ULL << 6,
   WireCapLifecycleEvents = 1ULL << 7,
+  WireCapTabUpdateIfRevision = 1ULL << 8,
 };
 constexpr size_t max_frame = 16 * 1024 * 1024;
 using Bytes = std::vector<uint8_t>;
@@ -704,6 +705,12 @@ struct TabUpdate {
   std::string meta_json;
   FIELDS(tab_id, title, pinned, active_leaf, nodes, labels, meta_json)
 };
+// Append a separate opcode so legacy TabUpdate packets stay byte-compatible.
+struct TabUpdateIfRevision {
+  uint64_t workspace_rev{};
+  TabUpdate update;
+  FIELDS(workspace_rev, update)
+};
 struct TabReorder {
   SpaceId space_id;
   std::vector<TabId> tab_order;
@@ -1067,7 +1074,7 @@ using Message = std::variant<
     TranscriptUpdate, FleetPeersList, FleetPeersListing, FleetPeerUpsert,
     FleetPeerRemove, FleetPeerReconnect, FleetPeerUpdated, FleetBind,
     ImageFetch, ImageData, TerminalRename, TerminalLifecycleEvent,
-    AuthenticateToken>;
+    AuthenticateToken, TabUpdateIfRevision>;
 struct Packet {
   RequestId request_id;
   Message message;

@@ -457,7 +457,7 @@ class Server {
   static constexpr uint64_t supported_wire_caps =
       WireCapCompactFrames | WireCapEventReplay | WireCapTranscriptPush |
       WireCapFleetMesh | WireCapHeartbeat | WireCapImageFetch |
-      WireCapTerminalRename | WireCapLifecycleEvents;
+      WireCapTerminalRename | WireCapLifecycleEvents | WireCapTabUpdateIfRevision;
   Store store;
   AuthStore auth_store;
   AuditLog audit_log;
@@ -1668,11 +1668,23 @@ class Server {
             auto tab = store.tab_create(m);
             emit(WorkspaceStateUpdated{store.workspace()});
             return tab;
-          } else if constexpr (std::is_same_v<T, TabUpdate>) {
+          } else if constexpr (std::is_same_v<T, TabUpdate> ||
+                               std::is_same_v<T, TabUpdateIfRevision>) {
+            // This event loop owns the workspace. Check before any side effects
+            // and apply without yielding, even when the hub mirror was stale.
+            auto &update = [&]() -> TabUpdate & {
+              if constexpr (std::is_same_v<T, TabUpdateIfRevision>) {
+                if (m.workspace_rev != store.workspace().workspace_rev)
+                  throw Problem(ErrorCode::RevisionConflict, "workspace changed");
+                return m.update;
+              } else {
+                return m;
+              }
+            }();
             auto before = referenced_workspace_sessions();
-            flatten_split_nodes(m.nodes, m.active_leaf);
-            seed_pane_identities(m.nodes);
-            auto tab = store.tab_update(m);
+            flatten_split_nodes(update.nodes, update.active_leaf);
+            seed_pane_identities(update.nodes);
+            auto tab = store.tab_update(update);
             prune_unreferenced_pending();
             emit(WorkspaceStateUpdated{store.workspace()});
             emit_detached_terminals(before, "pane_detached");
@@ -2676,7 +2688,8 @@ public:
           authorize_message(caller, msg);
           if (!fleet)
             throw Problem(ErrorCode::Io, "fleet mesh unavailable");
-          fleet->call_peer(target_host, std::move(msg), std::move(reply));
+          // Keep the error continuation alive if queuing throws.
+          fleet->call_peer(target_host, std::move(msg), reply);
         } catch (const PermissionDenied &e) {
           reply(ErrorResponse{ErrorCode::Invalid, e.what()});
         } catch (const Problem &e) {

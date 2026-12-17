@@ -228,6 +228,8 @@ constexpr auto build_message_table() {
                                      Scope::WorkspaceWrite, true);
   set.template operator()<TabUpdate>("TabUpdate", OpKind::IdempotentWrite,
                                      Scope::WorkspaceWrite, true);
+  set.template operator()<TabUpdateIfRevision>(
+      "TabUpdateIfRevision", OpKind::IdempotentWrite, Scope::WorkspaceWrite, true);
   set.template operator()<TabReorder>("TabReorder", OpKind::IdempotentWrite,
                                       Scope::WorkspaceWrite, true);
   set.template operator()<TabClose>("TabClose", OpKind::Lifecycle,
@@ -319,7 +321,7 @@ constexpr auto build_message_table() {
 
 constexpr auto kMessageTable = build_message_table();
 
-static_assert(std::variant_size_v<Message> == 133,
+static_assert(std::variant_size_v<Message> == 134,
               "update daemon/ops.cpp message classification table when adding "
               "new Message alternatives");
 
