@@ -1696,6 +1696,10 @@ class Server {
           } else if constexpr (std::is_same_v<T, TerminalSessionRegister>) {
             if (store.register_terminal_session(m))
               emit(WorkspaceStateUpdated{store.workspace()});
+            // A probe may still carry the forked child's pre-chdir directory.
+            // Refresh it before publishing this explicit identity.
+            if (auto pit = probes.find(m.session_id); pit != probes.end())
+              pit->second.next_probe_ms = 0;
             if (auto it = terminals.find(m.session_id); it != terminals.end()) {
               if (it->second->summary.alive) {
                 try {
@@ -1965,6 +1969,9 @@ class Server {
           };
           c.caller.req_id = packet.request_id.value;
           if (auto *auth = std::get_if<AuthenticateToken>(&packet.message)) {
+            // Only the MCP bridge enforces resource grants on the IPC side.
+            if (!c.ready || !c.bridge || !c.caller.token_id.empty())
+              throw PermissionDenied("permission_denied: authentication requires a fresh MCP bridge");
             auto verified = auth_store.verify_token(
                 auth->token, wall_now_ms(), /*for_v2_or_mesh=*/true);
             if (verified && !verified->v1_only) {
@@ -1986,6 +1993,10 @@ class Server {
             }
             enqueue(c, std::make_shared<const Bytes>(encode(packet)));
             continue;
+          }
+          if (c.caller.expires_at_ms && wall_now_ms() >= c.caller.expires_at_ms) {
+            c.drop = true;
+            return;
           }
           if (c.caller.auth_kind == "denied")
             throw PermissionDenied(
@@ -2636,6 +2647,9 @@ public:
       ws_host.is_local_host = [this](const std::string &h) {
         return fleet ? fleet->is_local_host(h) : (h.empty() || h == "local");
       };
+      ws_host.prompt_session = [this](uint64_t id, uint64_t epoch) {
+        return mcp->prompt_session(id, epoch);
+      };
       ws_host.dispatch_local = [this](const CallerContext &caller, Message msg,
                                       std::function<void(Message)> reply) {
         try {
@@ -2868,6 +2882,7 @@ public:
       drain_submit_queues();
       bool any_pending = false;
       int pending_wait_ms = 50;
+      int expiry_wait_ms = -1;
       uint64_t loop_now = now_ms();
       if (fleet) {
         fleet->tick(loop_now);
@@ -2896,6 +2911,17 @@ public:
       if (transcript_watcher.has_pending_work())
         flush_transcript_updates(/*pending_only=*/true);
       for (auto &[fd, c] : clients) {
+        if (c.caller.expires_at_ms && !c.drop) {
+          uint64_t now = wall_now_ms();
+          if (now >= c.caller.expires_at_ms) {
+            c.drop = true;
+            shutdown(fd, SHUT_RDWR);
+            continue;
+          }
+          int wait = int(std::min<uint64_t>(c.caller.expires_at_ms - now, 60000));
+          if (expiry_wait_ms < 0 || wait < expiry_wait_ms)
+            expiry_wait_ms = wait;
+        }
         if (!c.pending_frames.empty() && !c.drop && !c.closing) {
           flush_client_frames(c);
           if (!c.pending_frames.empty()) {
@@ -2913,6 +2939,8 @@ public:
         }
       }
       int timeout = lsp->timeout();
+      if (expiry_wait_ms >= 0 && (timeout < 0 || expiry_wait_ms < timeout))
+        timeout = expiry_wait_ms;
       if (!terminals.empty()) {
         auto now = now_ms();
         uint64_t rpc_soonest = UINT64_MAX;

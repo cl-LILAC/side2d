@@ -1,0 +1,181 @@
+# side2.v2 client contract
+
+The server implements the protocol in [ws_v2.cpp](../daemon/ws_v2.cpp).
+[ops.cpp](../daemon/ops.cpp) defines the method scope and replay classification.
+See [desktop operations](desktop-v2.md) for the local desktop extensions.
+
+## Connection and envelopes
+
+Upgrade GET /v2 with the WebSocket subprotocol `side2.v2`. Mask client frames.
+The local Unix socket checks peer credentials. TCP requires an Authorization
+Bearer header. On the Unix socket a supplied Bearer header also selects token
+permissions. Query-string tokens are rejected. Invalid credentials return HTTP
+401. Open clients can be disconnected on expiry or revocation. Complete TLS
+and HTTP upgrade within five seconds. The server accepts up to 64 clients,
+reserving the last four slots for local connections. The HTTP header limit
+is 8 KiB and the incoming WebSocket message limit is 4 MiB.
+
+Use decimal strings for unsigned 64-bit IDs, generations, revisions, epochs
+and cursors to avoid precision loss. Requests also accept JSON unsigned
+integers. Dimensions, row indices, option indices and key codes are JSON
+integers. Booleans are JSON booleans. UTF-8 strings carry text. Extra fields
+may be added. Examples below show a request and the two possible reply shapes.
+
+```json
+{"type":"terminal.list","id":"7","host":"lab"}
+{"type":"response","id":"7","ok":true,"payload":{"host":"lab","terminals":[]}}
+{"type":"response","id":"7","ok":false,"error":{"code":"permission_denied","message":"..."}}
+```
+
+Use a unique request ID per connection. The server echoes its original type.
+Keep the requested method, connection generation and host until completion.
+Some payloads omit the host. An absent host targets the hub. Peer routes
+require fleet:route in addition to the operation scope. Bare numeric session
+grants apply locally. For a routed session grant use one explicit peer ID
+and a supported direct terminal operation. Space ownership, desktop-only
+operations and other grants can further restrict these calls.
+
+The first text message has type `welcome` and includes protocol, peer_id,
+daemon_id, boot_id, epoch, cursor, capabilities (string array), workspace,
+terminals and hosts filtered for the caller. Treat it as a new baseline.
+For each connected authorized host request workspace.get, terminal.list
+and prompt.list. Apply the three snapshots independently in any reply order.
+Key entities by peer and ID. Drop outstanding requests when a connection
+ends. Preserve drafts, reattach visible terminals and fetch fresh snapshots.
+
+## Requests
+
+The table lists primary fields at the top level. A question mark marks an
+optional field. Names ending in _id take decimal IDs except opaque strings
+such as peer_id, token_id, invite_id and request_id. Labels use arrays of
+objects with string key and value. Clients also accept the old string map.
+Arrays of arguments and options contain strings. The server uses zero-based
+indices. Desktop methods require local peer credentials at the hub.
+
+| Method | Request fields | Successful payload |
+|---|---|---|
+| ping | nonce? | echoed nonce, server_ms, epoch, cursor |
+| resume | epoch, cursor | resync_required, epoch, cursor, events[] |
+| workspace.get | — | workspace_rev, active_space_id, spaces[], tabs[] |
+| workspace.recover_sessions | session_id?, dry_run? | mode, pending, recovered, failed |
+| space.create | name, cwd?, labels?, meta_json? | space |
+| space.rename | space_id, name | space |
+| space.delete | space_id | deleted, space_id |
+| space.select | space_id | applied |
+| tab.create | space_id, title, pinned?, labels?, nodes[]? or session_id?, pane_name?, meta_json? | tab |
+| tab.rename | tab_id, title | tab |
+| tab.close | tab_id | closed, tab_id |
+| tab.select | space_id, tab_id | applied |
+| tab.update | tab_id, workspace_rev, nodes[], active_leaf, title?, pinned? | updated tab |
+| tab.add_shell | tab_id, name?, cwd?, argv[]? or command?, cols?, rows? | tab_id, session_id, active_shell_index |
+| tab.select_shell | tab_id, session_id or index | selected shell |
+| terminal.list | — | host, terminals[] |
+| terminal.create | argv[]?, cwd?, cols?, rows? | session_id |
+| terminal.attach | session_id, binary_frames?, stream_id?, sizing_policy?, cols?, rows?, cell_w_px?, cell_h_px? | host, session_id, attached, binary_frames, then snapshot |
+| terminal.detach | session_id | host, session_id, detached |
+| terminal.input | session_id, data or bytes or text | session_id |
+| terminal.key | session_id, key, action?, mods?, utf8? | session_id |
+| terminal.paste | session_id, text or utf8 | session_id |
+| terminal.resize | session_id, cols, rows, cell_w_px?, cell_h_px? | session_id |
+| terminal.signal | session_id, signal | session_id, signal |
+| terminal.rename | session_id, name | session_id, name |
+| terminal.close | session_id, signal? | session_id, closed |
+| terminal.clear_flags | session_id | session_id |
+| terminal.scrollback | session_id, start_row?, max_rows? | session_id, start_row, total, rows[] with y and text |
+| agent.list | — | agents[] |
+| prompt.list | — | prompts[] |
+| prompt.answer | prompt_id, prompt_epoch, option_index, request_id | prompt_id, prompt_epoch, status, option_index |
+| transcript.subscribe | session_id or path, harness?, epoch?, cursor?, limit? | subscription_id, session_id, epoch, cursor, resync_required, meta, entries[] |
+| transcript.unsubscribe | subscription_id, session_id or path | removed count |
+| image.fetch | path, cwd?, max_bytes? | path, mime_type, data_base64, mtime_ms |
+| buffer.list | — | buffers[] |
+| buffer.open | path | buffer snapshot |
+| buffer.get | buffer_id | buffer snapshot |
+| buffer.highlights | buffer_id | highlight spans |
+| buffer.proposals | buffer_id | proposal listing |
+| buffer.annotations | buffer_id | annotations |
+| buffer.diagnostics | buffer_id | diagnostics |
+| buffer.resolve | buffer_id, proposal_id, index, accept | applied |
+| fleet.status | — | local, hosts[] |
+| fleet.peer.upsert | peer_id, ssh, label?, auto_connect? | applied |
+| fleet.peer.remove | peer_id | applied |
+| fleet.peer.reconnect | peer_id | applied |
+| token.issue | label, scopes, spaces[]?, space_ids[]?, session_ids[]?, hosts[]?, ttl_ms?, v1_only? | token metadata and one-time secret |
+| token.list | — | token metadata |
+| token.revoke | token_id | revocation status |
+| mesh.identity | — | peer_id, fingerprint, public key and listener |
+| mesh.invite | label, addr?, ttl_ms?, scopes? | invite and one-time secret |
+| mesh.join | addr, fingerprint, invite_id, secret, label?, endpoints[]? | joined peer |
+| mesh.list | — | trusted peers and invitations |
+| mesh.revoke | peer_id | revocation status |
+| mesh.ping | peer_id or addr and fingerprint | peer response |
+| mesh.publish_release | binary_path, manifest or manifest_json or manifest_path | manifest, notified_peers |
+| mesh.sync_release | peer_id or peer_addr and peer_fingerprint, apply? | release sync result |
+| mesh.update_status | — | updater status |
+| mesh.config_publish | bundle or bundle_json, force_resolve? | publication result |
+| mesh.config_sync | peer_id or peer_addr and peer_fingerprint, namespace?, force_resolve? | per-namespace results |
+| mesh.config_status | — | configuration status |
+| mesh.config_rollback | namespace | restored bundle status |
+
+A session-scoped transcript subscription requires session_id and server-side
+resolution. To answer a prompt, verify the rendered host, session, prompt_id,
+prompt_epoch and option again. Use -1 to cancel. Keep the same request_id
+when explicitly retrying the same choice. A prompt can be resolved elsewhere.
+
+## Events and attachment lifetime
+
+Events have type `event`, event name, host, epoch, cursor and object payload.
+A resume response may require full resynchronization. Transcript cursors are
+per stream. Refresh peer snapshots after fleet changes.
+
+| Event | Meaning |
+|---|---|
+| workspace.updated | Replace this peer's workspace including layout and labels. |
+| fleet.updated | Refresh the affected peer's metadata and connection state. |
+| terminal.created | Start a new lifecycle for session_id. |
+| terminal.status | Merge status fields such as alive, attention, unread or agent_state, detail and harness. |
+| terminal.exited | Retain the terminal and its exit status. |
+| terminal.detached | The terminal may still be alive. |
+| terminal.removed | Invalidate attachments and suppress later updates until creation or an authoritative snapshot. |
+| terminal.frame | Apply the host-qualified JSON frame for a text attachment. |
+| prompt.created | Store prompt_id, prompt_epoch, session_id, question and options. |
+| prompt.resolved | Remove only the matching host, ID and epoch. |
+| transcript.entries | Use subscription_id, session_id, epoch, change_cursor, reset, meta and entries. |
+| buffer.changed | Refetch the affected buffer_id on the desktop. |
+
+When the server advertises `stream_id`, a multiplexing client may supply
+a unique nonzero u64 stream_id on each binary attach. Bind it to the requested
+peer and session before polling. Retire the binding on replacement, detach,
+failure, removal or disconnect. Ignore unmatched IDs. For older peers use
+separate connections per host or host-tagged JSON when session IDs overlap.
+A remote attach acknowledges forwarding. Wait for the snapshot before treating
+the stream as ready.
+
+Binary messages begin with a 32-byte little-endian S2F2 header. Offsets 0–3
+contain ASCII S2F2. Byte 4 holds snapshot, alternate screen, cursor visible
+and stream trailer in bits 0–3 respectively. Byte 5 is cursor style. Five
+u16 values at offset 6 give cols, rows, cursor x, cursor y and dirty row
+count. Session ID and generation are u64 at offsets 16 and 24. With bit 3
+set, the final eight bytes are the negotiated u64 stream ID.
+
+Each changed row begins with u16 y and run count. Each run contains four
+bytes each of foreground and background, one byte each of attributes,
+underline, wide and reserved, followed by u16 cell count, u16 UTF-8 byte
+count and that many text bytes. Empty text repeats blanks. A wide base
+(wide 1) followed by a continuation (wide 2) consumes exactly two cells.
+Do not print the continuation or count combining marks as columns.
+[Capture the shared fixture](../tests/capture_v2_fixture.py) with a private daemon.
+The first row contains é界A with A at zero-based column 3.
+
+## Errors and retries
+
+Use error.code for policy. The message is diagnostic text. Permission errors
+use permission_denied. Missing entities can return not_found or missing.
+Invalid arguments and revision conflicts can both return invalid. Limits may
+surface as limit or invalid. Unsupported operations may return unsupported.
+I/O failures use io or outcome_unknown. Disconnects can also leave the
+outcome of writes unknown. Reconcile with a read before deciding to retry.
+Never automatically replay input, creation, answers or deletion. After an
+acknowledged edit, a failed refresh requires only a new read. Desktop tab
+updates currently check the hub's cached workspace revision. A concurrent
+peer edit can still race the forwarded operation.

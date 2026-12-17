@@ -39,6 +39,8 @@ constexpr size_t kMaxHttpHeaderBytes = 8 * 1024;
 constexpr size_t kMaxWsFrameBytes = 4 * 1024 * 1024;
 constexpr size_t kMaxClientSendQueue = 8 * 1024 * 1024;
 constexpr size_t kMaxWsClients = 64;
+constexpr size_t kReservedLocalSlots = 4;
+constexpr uint64_t kHandshakeMs = 5000;
 constexpr uint16_t kDefaultFrameIntervalMs = 16;
 
 // --- Minimal RFC 6455 SHA-1 + Base64 for Sec-WebSocket-Accept & image.fetch ---
@@ -1552,14 +1554,27 @@ Bytes encode_s2f2_frame(const TerminalFrame &frame) {
   return out;
 }
 
+// Opt-in only. Keep the v2 header and the real session ID unchanged.
+static Bytes stream_frame(const TerminalFrame &frame, uint64_t stream_id) {
+  Bytes bytes = encode_s2f2_frame(frame);
+  if (stream_id) {
+    bytes[4] |= 8;
+    put_u64_le(bytes, stream_id);
+  }
+  return bytes;
+}
+
 struct WsV2Server::Impl {
   struct AttachedTerm {
     bool binary_frames{false};
     Generation last_sent{};
+    uint64_t stream_id{};
   };
 
   struct RemoteAttachedTerm {
     bool binary_frames{false};
+    uint64_t stream_id{};
+    uint64_t snapshot_request{};
   };
 
   struct PeerBinding {
@@ -1580,6 +1595,7 @@ struct WsV2Server::Impl {
     bool use_tls{};
     bool tls_ready{};
     TlsChannel tls;
+    uint64_t handshake_deadline{};
     bool upgraded{};
     bool closing{};
     bool drop{};
@@ -1848,6 +1864,18 @@ struct WsV2Server::Impl {
     return arr;
   }
 
+  bool may_see_prompt(const CallerContext &caller, SessionId sid) const {
+    if (!caller.resource_scoped())
+      return true;
+    return sid.value && allows_session(caller, sid.value,
+        host.workspace ? find_session_space_id(host.workspace(), sid) : std::nullopt);
+  }
+
+  bool may_see_result(const CallerContext &caller, uint64_t id, uint64_t epoch) const {
+    return !caller.resource_scoped() ||
+           (host.prompt_session && may_see_prompt(caller, host.prompt_session(id, epoch)));
+  }
+
   Json build_welcome(const CallerContext &caller) const {
     std::string local_id = local_host_id();
     bool local_ok = allows_host(caller, local_id);
@@ -1881,7 +1909,7 @@ struct WsV2Server::Impl {
         {"epoch", u64_str(host.epoch ? host.epoch() : 0)},
         {"cursor", u64_str(host.current_cursor ? host.current_cursor() : 0)},
         {"capabilities",
-         Json::array({"binary_frames", "lifecycle_events", "transcript_stream",
+         Json::array({"binary_frames", "stream_id", "lifecycle_events", "transcript_stream",
                       "scrollback", "rename"})},
         {"workspace", std::move(ws)},
         {"terminals", std::move(terms)},
@@ -2064,8 +2092,13 @@ struct WsV2Server::Impl {
     auto it = c.attached.find(sid);
     if (it == c.attached.end())
       return;
+    if (c.caller.resource_scoped() && !allows_session(c.caller, sid.value,
+            host.workspace ? find_session_space_id(host.workspace(), sid) : std::nullopt)) {
+      c.attached.erase(it);
+      return;
+    }
     if (it->second.binary_frames) {
-      Bytes payload = encode_s2f2_frame(frame);
+      Bytes payload = stream_frame(frame, it->second.stream_id);
       auto ws_blob = std::make_shared<const Bytes>(build_ws_frame(0x2, payload));
       queue_raw(c, std::move(ws_blob));
     } else {
@@ -2259,7 +2292,10 @@ struct WsV2Server::Impl {
       if (pkt.request_id.value != 0) {
         if (auto rit = pb.pending_attach_reqs.find(pkt.request_id.value);
             rit != pb.pending_attach_reqs.end()) {
-          pb.attached.erase(rit->second);
+          auto active = pb.attached.find(rit->second);
+          if (active != pb.attached.end() &&
+              active->second.snapshot_request == pkt.request_id.value)
+            pb.attached.erase(active);
           pb.pending_attach_reqs.erase(rit);
         }
       }
@@ -2286,10 +2322,12 @@ struct WsV2Server::Impl {
       if (!allows_session(c.caller, tf->session_id.value, std::nullopt))
         return;
       auto ait = pb.attached.find(tf->session_id);
-      if (ait == pb.attached.end())
+      if (ait == pb.attached.end() ||
+          ait->second.snapshot_request != pkt.request_id.value)
         return;
+      ait->second.snapshot_request = 0;
       if (ait->second.binary_frames) {
-        Bytes payload = encode_s2f2_frame(*tf);
+        Bytes payload = stream_frame(*tf, ait->second.stream_id);
         auto ws_blob =
             std::make_shared<const Bytes>(build_ws_frame(0x2, payload));
         queue_raw(c, std::move(ws_blob));
@@ -2329,6 +2367,12 @@ struct WsV2Server::Impl {
       return;
     }
 
+    if (auto *agent = std::get_if<AgentStatusUpdate>(&pkt.message)) {
+      if (!c.caller.resource_scoped() && has_scopes(c.caller, Scope::TermMeta))
+        send_json(c, make_event_envelope("terminal.status", cur, peer_id,
+                                         json_agent(*agent)));
+      return;
+    }
     auto translated = translate_message_to_event(pkt.message);
     if (!translated)
       return;
@@ -2367,10 +2411,30 @@ struct WsV2Server::Impl {
   }
 
   void handle_request(Client &c, const std::string &text) {
-    Json req = Json::parse(text, nullptr, false);
+    if (timed_out(c, host.now_ms())) {
+      c.drop = true;
+      return;
+    }
+    auto depth_limit = [](int depth, Json::parse_event_t, Json &) {
+      if (depth > 64)
+        throw Problem(ErrorCode::Invalid, "request nesting too deep");
+      return true;
+    };
+    Json req;
+    try {
+      req = Json::parse(text, depth_limit, false);
+    } catch (const Problem &) {
+      send_json(c, make_err_response(nullptr, "invalid", "request nesting too deep"));
+      return;
+    }
     if (!req.is_object()) {
       send_json(c, make_err_response(nullptr, "invalid",
                                      "expected JSON object request"));
+      return;
+    }
+    if (req.contains("id") && !req["id"].is_string() &&
+        !req["id"].is_number_unsigned() && !req["id"].is_null()) {
+      send_json(c, make_err_response(nullptr, "invalid", "invalid request id"));
       return;
     }
     Json req_id = req.contains("id") ? req["id"] : Json(nullptr);
@@ -2398,6 +2462,11 @@ struct WsV2Server::Impl {
     OpSpec op_spec{};
     try {
       op_spec = authorize_ws_v2_method(call_ctx, method, remote_host);
+      if (method.starts_with("token.") || method.starts_with("mesh.")) {
+        if (remote_host || call_ctx.resource_scoped() ||
+            !allows_host(call_ctx, local_host_id()))
+          throw PermissionDenied("permission_denied: administration requires local host grant");
+      }
     } catch (const PermissionDenied &e) {
       audit(call_ctx, eff_host, method, "scope", method, "deny",
             "permission_denied");
@@ -2517,16 +2586,10 @@ struct WsV2Server::Impl {
                 : std::nullopt;
         return allows_session(call_ctx, st->session_id.value, owning_sp);
       }
-      if (const auto *po = std::get_if<PromptOpened>(&ev)) {
-        if (po->session_id.value) {
-          std::optional<uint64_t> owning_sp =
-              host.workspace
-                  ? find_session_space_id(host.workspace(), po->session_id)
-                  : std::nullopt;
-          return allows_session(call_ctx, po->session_id.value, owning_sp);
-        }
-        return true;
-      }
+      if (const auto *po = std::get_if<PromptOpened>(&ev))
+        return may_see_prompt(call_ctx, po->session_id);
+      if (const auto *pr = std::get_if<PromptResult>(&ev))
+        return may_see_result(call_ctx, pr->prompt_id, pr->prompt_epoch);
       return true;
     };
 
@@ -2886,8 +2949,7 @@ struct WsV2Server::Impl {
             if (el.contains("pane_name") && el["pane_name"].is_string())
               n.pane_name = el["pane_name"].get<std::string>();
             if (!n.is_split && n.kind == PaneKind::Terminal && n.session_id.value)
-              enforce_resource(call_ctx, eff_host, tc.space_id.value,
-                               n.session_id.value);
+              check_session_access(n.session_id);
             tc.nodes.push_back(std::move(n));
           }
         }
@@ -2900,8 +2962,7 @@ struct WsV2Server::Impl {
               leaf.session_id = SessionId{*v};
           }
           if (leaf.session_id.value)
-            enforce_resource(call_ctx, eff_host, tc.space_id.value,
-                             leaf.session_id.value);
+            check_session_access(leaf.session_id);
           leaf.pane_name = req_str(req, "pane_name", "");
           tc.nodes.push_back(std::move(leaf));
         }
@@ -3363,8 +3424,16 @@ struct WsV2Server::Impl {
                            {{"host", eff_host}, {"terminals", std::move(arr)}}));
           return;
         }
+        std::map<SessionId, AgentStatusUpdate> agents;
+        if (remote_host && host.list_fleet_peers) {
+          auto peers = host.list_fleet_peers();
+          for (const auto &peer : peers.peers)
+            if (peer.id == eff_host && peer.state == FleetPeerState::Connected)
+              for (const auto &a : peer.agent_statuses)
+                agents[a.session_id] = a;
+        }
         dispatch_msg(TerminalList{},
-                     [call_ctx, eff_host](const Message &reply) -> Json {
+                     [call_ctx, eff_host, agents = std::move(agents)](const Message &reply) -> Json {
                        if (const auto *tl = std::get_if<TerminalListing>(&reply)) {
                          Json arr = Json::array();
                          for (const auto &s : tl->terminals) {
@@ -3372,6 +3441,8 @@ struct WsV2Server::Impl {
                                                std::nullopt))
                              continue;
                            Json entry = json_terminal_summary(s);
+                           if (auto a = agents.find(s.session_id); a != agents.end())
+                             entry.update(json_agent(a->second));
                            entry["host"] = eff_host;
                            arr.push_back(std::move(entry));
                          }
@@ -3422,6 +3493,7 @@ struct WsV2Server::Impl {
         SessionId sid{req_u64(req, "session_id")};
         check_session_access(sid);
         bool binary_frames = req_bool(req, "binary_frames", false);
+        uint64_t stream_id = binary_frames ? req_u64(req, "stream_id", 0) : 0;
         bool has_cols = lookup_param(req, "cols") != nullptr &&
                         !lookup_param(req, "cols")->is_null();
         bool has_rows = lookup_param(req, "rows") != nullptr &&
@@ -3451,7 +3523,7 @@ struct WsV2Server::Impl {
           auto pit = ensure_peer_binding(c, eff_host);
           uint64_t pcookie = pit->second.peer_cookie;
           uint64_t att_rid = pit->second.next_req_id++;
-          pit->second.attached[sid] = RemoteAttachedTerm{binary_frames};
+          pit->second.attached[sid] = RemoteAttachedTerm{binary_frames, stream_id, att_rid};
           pit->second.pending_attach_reqs[att_rid] = sid;
 
           if (want_resize) {
@@ -3493,7 +3565,7 @@ struct WsV2Server::Impl {
         if (!summary)
           throw Problem(ErrorCode::Missing, "unknown terminal");
         TerminalFrame frame = host.snapshot_terminal(sid, Generation{0});
-        c.attached[sid] = AttachedTerm{binary_frames, frame.generation};
+        c.attached[sid] = AttachedTerm{binary_frames, frame.generation, stream_id};
         c.pending_frames.erase(sid);
         audit(call_ctx, eff_host, method, scope_text, audit_target, "allow",
               "ok");
@@ -3701,19 +3773,12 @@ struct WsV2Server::Impl {
 
       if (method == "prompt.list") {
         enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
-        dispatch_msg(PromptsRead{}, [this, call_ctx, remote_host](const Message &reply) -> Json {
+        dispatch_msg(PromptsRead{}, [this, call_ctx](const Message &reply) -> Json {
           if (const auto *pl = std::get_if<PromptListing>(&reply)) {
-            const WorkspaceState *cur_ws =
-                (!remote_host && host.workspace) ? &host.workspace() : nullptr;
             Json arr = Json::array();
             for (const auto &p : pl->prompts) {
-              if (p.session_id.value) {
-                std::optional<uint64_t> owning_sp =
-                    cur_ws ? find_session_space_id(*cur_ws, p.session_id)
-                           : std::nullopt;
-                if (!allows_session(call_ctx, p.session_id.value, owning_sp))
-                  continue;
-              }
+              if (!may_see_prompt(call_ctx, p.session_id))
+                continue;
               arr.push_back(json_prompt(p));
             }
             return {{"prompts", std::move(arr)}};
@@ -3728,6 +3793,8 @@ struct WsV2Server::Impl {
         PromptAnswer pa;
         pa.prompt_id = req_u64(req, "prompt_id");
         pa.prompt_epoch = req_u64(req, "prompt_epoch", 0);
+        if (!may_see_result(call_ctx, pa.prompt_id, pa.prompt_epoch))
+          throw PermissionDenied("permission_denied: prompt outside grant");
         pa.request_id = req_str(req, "request_id", "");
         pa.option_index = int32_t(req_i64(req, "option_index"));
         audit_target = "prompt:" + u64_str(pa.prompt_id);
@@ -3740,6 +3807,8 @@ struct WsV2Server::Impl {
       }
 
       if (method == "image.fetch") {
+        if (call_ctx.resource_scoped())
+          throw PermissionDenied("permission_denied: path has no session ownership");
         enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
         ImageFetch im;
         im.path = req_str(req, "path");
@@ -3776,6 +3845,8 @@ struct WsV2Server::Impl {
         uint64_t from_epoch = req_u64(req, "epoch", 0);
         uint64_t from_cursor = req_u64(req, "cursor", 0);
         size_t limit = size_t(req_u64(req, "limit", 0));
+        if (call_ctx.resource_scoped() && (!req_path.empty() || !harness.empty()))
+          throw PermissionDenied("permission_denied: transcript must be resolved by session");
 
         if (sid != 0) {
           check_session_access(SessionId{sid});
@@ -4047,6 +4118,12 @@ struct WsV2Server::Impl {
         }
 
         uint64_t wall = get_wall_now_ms();
+        if (call_ctx.resource_scoped() || !call_ctx.allowed_hosts.empty() ||
+            !has_scopes(call_ctx, treq.scopes) ||
+            (call_ctx.expires_at_ms &&
+             (!treq.ttl_ms || wall >= call_ctx.expires_at_ms ||
+              treq.ttl_ms > call_ctx.expires_at_ms - wall)))
+          throw PermissionDenied("permission_denied: would expand token grant");
         auto issued = host.auth_store->issue_token(treq, wall);
         audit(call_ctx, eff_host, "token.issue", scope_text,
               "token:" + issued.record.token_id, "allow", "ok");
@@ -4972,6 +5049,7 @@ struct WsV2Server::Impl {
       Client cl;
       cl.sock = std::move(s);
       cl.cookie = next_cookie++;
+      cl.handshake_deadline = host.now_ms() + kHandshakeMs;
       cl.caller.principal = "uid:" + std::to_string(geteuid());
       cl.caller.auth_kind = "uds_peercred";
       cl.caller.scopes = default_scopes_from_env("SIDE2_WS_V2_DEFAULT_SCOPES");
@@ -4990,7 +5068,7 @@ struct WsV2Server::Impl {
           continue;
         return;
       }
-      if (clients.size() >= kMaxWsClients) {
+      if (clients.size() >= kMaxWsClients - kReservedLocalSlots) {
         SIDE2_LOG_WARN("ws_v2", "rejected TCP connection (client limit)");
         continue;
       }
@@ -5000,6 +5078,7 @@ struct WsV2Server::Impl {
       Client cl;
       cl.sock = std::move(s);
       cl.cookie = next_cookie++;
+      cl.handshake_deadline = host.now_ms() + kHandshakeMs;
       cl.is_network = true;
       cl.caller.principal = "network:unauthenticated";
       cl.caller.auth_kind = "network_pending";
@@ -5007,12 +5086,23 @@ struct WsV2Server::Impl {
       cl.caller.conn_generation = cl.cookie;
       if (host.tcp_tls && tls_ctx.valid()) {
         cl.use_tls = true;
-        cl.tls = tls_ctx.accept(fd);
+        try {
+          cl.tls = tls_ctx.accept(fd);
+        } catch (const std::exception &) {
+          SIDE2_LOG_WARN("ws_v2", "TLS setup failed");
+          continue;
+        }
       }
       epoll_ctl_fd(fd, EPOLLIN | EPOLLRDHUP, EPOLL_CTL_ADD);
       auto [it, _] = clients.emplace(fd, std::move(cl));
       if (it->second.use_tls) {
-        drive_tls_handshake(it->second);
+        try {
+          drive_tls_handshake(it->second);
+        } catch (const std::exception &) {
+          it->second.drop = true;
+        }
+        if (it->second.drop)
+          cleanup_dropped();
       }
     }
   }
@@ -5294,7 +5384,23 @@ struct WsV2Server::Impl {
     if (it == clients.end())
       return;
     auto &c = it->second;
+    if (timed_out(c, host.now_ms())) {
+      c.drop = true;
+      cleanup_dropped();
+      return;
+    }
     in_client_dispatch = true;
+    try {
+      dispatch_io(c, events);
+    } catch (const std::exception &) {
+      SIDE2_LOG_WARN("ws_v2", "closing failed client connection");
+      c.drop = true;
+    }
+    in_client_dispatch = false;
+    cleanup_dropped();
+  }
+
+  void dispatch_io(Client &c, uint32_t events) {
     if (c.use_tls && !c.tls_ready && !c.drop) {
       drive_tls_handshake(c);
       if (c.tls_ready && !c.drop && !c.closing)
@@ -5309,8 +5415,6 @@ struct WsV2Server::Impl {
     }
     if (events & (EPOLLHUP | EPOLLERR))
       c.drop = true;
-    in_client_dispatch = false;
-    cleanup_dropped();
   }
 
   void on_event(uint64_t seq, const Message &msg) {
@@ -5325,9 +5429,12 @@ struct WsV2Server::Impl {
     auto *agent = std::get_if<AgentStatusUpdate>(&msg);
     if (changed.value || agent) {
       for (auto &[fd, c] : clients) {
-        if (!c.upgraded || c.drop || c.closing || c.is_network ||
-            c.caller.auth_kind != "uds_peercred" ||
-            !c.caller.allowed_space_ids.empty() || !c.caller.allowed_session_ids.empty() ||
+        if (!c.upgraded || c.drop || c.closing ||
+            (!agent && (c.is_network || c.caller.auth_kind != "uds_peercred" ||
+                        c.caller.resource_scoped())) ||
+            (agent && !allows_session(c.caller, agent->session_id.value,
+                host.workspace ? find_session_space_id(host.workspace(), agent->session_id)
+                               : std::nullopt)) ||
             !allows_host(c.caller, local_host_id()) ||
             !has_scopes(c.caller, agent ? Scope::TermMeta : Scope::BufferRead))
           continue;
@@ -5379,13 +5486,11 @@ struct WsV2Server::Impl {
             continue;
         }
       } else if (const auto *po = std::get_if<PromptOpened>(&msg)) {
-        if (constrained && po->session_id.value) {
-          std::optional<uint64_t> owning_sp =
-              cur_ws ? find_session_space_id(*cur_ws, po->session_id)
-                     : std::nullopt;
-          if (!allows_session(c.caller, po->session_id.value, owning_sp))
-            continue;
-        }
+        if (!may_see_prompt(c.caller, po->session_id))
+          continue;
+      } else if (const auto *pr = std::get_if<PromptResult>(&msg)) {
+        if (!may_see_result(c.caller, pr->prompt_id, pr->prompt_epoch))
+          continue;
       }
       if (!shared_frame) {
         Json env = make_event_envelope(translated->name, cur, local_host,
@@ -5440,8 +5545,17 @@ struct WsV2Server::Impl {
     }
   }
 
-  void tick(uint64_t /*now_ms*/) {
+  bool timed_out(const Client &c, uint64_t now) const {
+    return (!c.upgraded && now >= c.handshake_deadline) ||
+           (c.caller.expires_at_ms && get_wall_now_ms() >= c.caller.expires_at_ms);
+  }
+
+  void tick(uint64_t now_ms) {
     for (auto &[fd, c] : clients) {
+      if (timed_out(c, now_ms)) {
+        c.drop = true;
+        continue;
+      }
       if (!c.pending_frames.empty() && !c.drop && !c.closing)
         flush_client_frames(c);
     }
@@ -5450,7 +5564,16 @@ struct WsV2Server::Impl {
 
   int next_timeout_ms(uint64_t now_ms) const {
     int best = -1;
+    auto schedule = [&](uint64_t end, uint64_t now) {
+      int wait = end <= now ? 0 : int(std::min<uint64_t>(end - now, 60000));
+      if (best < 0 || wait < best)
+        best = wait;
+    };
     for (const auto &[fd, c] : clients) {
+      if (!c.upgraded)
+        schedule(c.handshake_deadline, now_ms);
+      if (c.caller.expires_at_ms)
+        schedule(c.caller.expires_at_ms, get_wall_now_ms());
       if (!c.pending_frames.empty() && !c.drop && !c.closing &&
           c.tx_queued < kMaxClientSendQueue / 2) {
         uint64_t elapsed =

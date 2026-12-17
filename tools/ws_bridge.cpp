@@ -1,6 +1,7 @@
 // `side2ctl ws-serve` — Phone Protocol v1 bridge. See docs/PHONE_PROTOCOL.md.
 #include "tools/ws_bridge.hpp"
 #include "daemon/config_store.hpp"
+#include "daemon/ops.hpp"
 #include "shared/fleet_config.hpp"
 #include "shared/io.hpp"
 #include "shared/workspace_util.hpp"
@@ -158,9 +159,14 @@ std::string default_token_path() {
   return base + "/side2/phone_token";
 }
 
+uint64_t token_clock_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
 bool verify_v1_token(std::string_view presented, const std::string &legacy_token,
                      const std::string &state_dir_override,
-                     bool explicit_cli_token) {
+                     bool explicit_cli_token, uint64_t &expiry) {
   if (presented.empty())
     return false;
   std::string state_dir = state_dir_override;
@@ -180,10 +186,7 @@ bool verify_v1_token(std::string_view presented, const std::string &legacy_token
         auto doc = json::parse(in, nullptr, false);
         if (doc.is_object() && doc.contains("tokens") &&
             doc["tokens"].is_array()) {
-          uint64_t now_ms = uint64_t(
-              std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::system_clock::now().time_since_epoch())
-                  .count());
+          uint64_t now_ms = token_clock_ms();
           std::string presented_hash = side2::sha256_hex(presented);
           bool matched = false;
           bool matched_active = false;
@@ -204,8 +207,19 @@ bool verify_v1_token(std::string_view presented, const std::string &legacy_token
                     diff | static_cast<unsigned char>(h[i] ^ presented_hash[i]));
               if (diff == 0) {
                 matched = true;
+                // The v1 bridge cannot enforce per-operation or resource grants.
+                constexpr auto legacy = side2::Scope::V1LegacyAllowlist;
+                auto unrestricted = [&](const char *key) {
+                  return !item.contains(key) ||
+                         (item[key].is_array() && item[key].empty());
+                };
+                expiry = expires_at;
                 matched_active =
-                    (revoked_at == 0) &&
+                    item.value("v1_only", false) &&
+                    (item.value("scopes", uint64_t{}) & legacy) == legacy &&
+                    unrestricted("allowed_hosts") &&
+                    unrestricted("allowed_space_ids") &&
+                    unrestricted("allowed_session_ids") && !revoked_at &&
                     (expires_at == 0 || now_ms < expires_at);
               }
             }
@@ -214,11 +228,18 @@ bool verify_v1_token(std::string_view presented, const std::string &legacy_token
             return matched_active;
           if (!explicit_cli_token && legacy_phone_revoked)
             return false;
+        } else {
+          return false;
         }
+      } else {
+        return false;
       }
     } catch (...) {
+      return false;
     }
   }
+  if (presented.starts_with("s2t_"))
+    return false;
   if (legacy_token.size() != presented.size())
     return false;
   volatile unsigned char diff = 0;
@@ -1050,6 +1071,10 @@ struct Answer {
 };
 
 struct Conn {
+  uint64_t expires_at_ms{};
+  bool expired() const {
+    return expires_at_ms && token_clock_ms() >= expires_at_ms;
+  }
   uint64_t cid{};
   Fd tcp, daemon;
   std::string peer;
@@ -1348,7 +1373,7 @@ void Server::handle_http(Conn &c) {
   if (presented.empty())
     presented = query_param(target, "token");
   if (presented.empty() ||
-      !verify_v1_token(presented, token, opt.state_dir, !opt.token.empty())) {
+      !verify_v1_token(presented, token, opt.state_dir, !opt.token.empty(), c.expires_at_ms)) {
     std::cerr << "side2 phone bridge: rejected unauthenticated request\n";
     http_reply(c, "401 Unauthorized", "missing or invalid token\n",
                "WWW-Authenticate: Bearer realm=\"side2\"\r\n");
@@ -4145,6 +4170,8 @@ int Server::run() {
       if (it == conns.end())
         continue;
       auto &c = *it->second;
+      if (c.expired())
+        c.dead = true;
       if (c.dead)
         continue;
       try {
@@ -4193,6 +4220,8 @@ int Server::run() {
     // Flush what the handlers queued, then reap closed connections.
     for (auto it = conns.begin(); it != conns.end();) {
       auto &c = *it->second;
+      if (c.expired())
+        c.dead = true;
       if (!c.dead) {
         if (!is_aggregator())
           flush_daemon(c);

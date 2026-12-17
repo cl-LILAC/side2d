@@ -1,5 +1,5 @@
 // Golden binary wire compatibility tests for shared/protocol.hpp.
-// Freezes all existing Message variant ordinals (0..130) and exact big-endian
+// Freezes all existing Message variant ordinals (0..132) and exact big-endian
 // serialized byte layouts for core wire messages. New message types must append
 // only (never reorder or renumber existing alternatives).
 #include "shared/protocol.hpp"
@@ -44,8 +44,8 @@ static_assert(WireCapHeartbeat == (1ULL << 4));
 static_assert(WireCapImageFetch == (1ULL << 5));
 static_assert(WireCapTerminalRename == (1ULL << 6));
 
-// --- Freeze every existing Message variant ordinal (0..130) ---
-static_assert(std::variant_size_v<Message> >= 131,
+// --- Freeze every existing Message variant ordinal (0..132) ---
+static_assert(std::variant_size_v<Message> >= 133,
               "existing Message alternatives must never be removed");
 static_assert(variant_index<Hello, Message>() == 0);
 static_assert(variant_index<Welcome, Message>() == 1);
@@ -178,6 +178,8 @@ static_assert(variant_index<FleetBind, Message>() == 127);
 static_assert(variant_index<ImageFetch, Message>() == 128);
 static_assert(variant_index<ImageData, Message>() == 129);
 static_assert(variant_index<TerminalRename, Message>() == 130);
+static_assert(variant_index<TerminalLifecycleEvent, Message>() == 131);
+static_assert(variant_index<AuthenticateToken, Message>() == 132);
 
 int g_failures = 0;
 
@@ -728,6 +730,24 @@ int main() {
         return a.session_id == b.session_id && a.name == b.name;
       });
 
+  verify_golden(
+      "TerminalLifecycleEvent", 131, 21,
+      TerminalLifecycleEvent{SessionId{42}, TerminalLifecycleKind::Removed,
+                             -1, 6, "gone"},
+      "00000027 0083 0000000000000015 000000000000002a 03 ffffffff "
+      "0000000000000006 00000004 676f6e65",
+      [](const TerminalLifecycleEvent &a, const TerminalLifecycleEvent &b) {
+        return a.session_id == b.session_id && a.kind == b.kind &&
+               a.exit_status == b.exit_status && a.workspace_rev == b.workspace_rev &&
+               a.cause == b.cause;
+      });
+  verify_golden(
+      "AuthenticateToken", 132, 22, AuthenticateToken{"test"},
+      "00000012 0084 0000000000000016 00000004 74657374",
+      [](const AuthenticateToken &a, const AuthenticateToken &b) {
+        return a.token == b.token;
+      });
+
   // Negative codec checks: trailing bytes, unknown opcode, invalid frame length.
   {
     bool threw = false;
@@ -764,7 +784,7 @@ int main() {
     std::cerr << "wire_golden: " << g_failures << " failure(s)\n";
     return 1;
   }
-  std::cout << "wire_golden: 131 frozen ordinals + 25 golden byte vectors + "
+  std::cout << "wire_golden: 133 frozen ordinals + 27 golden byte vectors + "
                "negative codec checks passed\n";
   return 0;
 }

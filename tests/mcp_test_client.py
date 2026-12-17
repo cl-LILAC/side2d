@@ -120,14 +120,18 @@ class Bridge:
         self.p.stdout.close()
 
 @contextlib.contextmanager
-def instance(daemon,allow=False):
+def instance(daemon,allow=False,*,home=None):
     daemon=Path(daemon).resolve()
     with tempfile.TemporaryDirectory(dir=".",prefix=".s2-mcp-") as tmp:
         root=Path(tmp).resolve()
         sock=root/"run/s"
-        cmd=[daemon,"--socket",sock,"--state-dir",root/"state"]
+        # No holder can reconnect after this temporary state tree is removed.
+        cmd=[daemon,"--socket",sock,"--state-dir",root/"state","--no-holders"]
         if allow: cmd+=["--allow-mcp-terminal-read"]
-        proc=subprocess.Popen(cmd,cwd=root)
+        home=home or root
+        env=dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home/".config"),
+                 XDG_STATE_HOME=str(root/"xdg-state"), SIDE2_FLEET_FILE="/dev/null")
+        proc=subprocess.Popen(cmd,cwd=root,env=env)
         try:
             for _ in range(200):
                 if sock.exists(): break

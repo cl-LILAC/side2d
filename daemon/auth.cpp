@@ -396,6 +396,7 @@ std::optional<CallerContext> AuthStore::verify_token(std::string_view secret,
       matched->meta.v1_only ? "legacy-v1-token" : "bearer-token";
   ctx.scopes = matched->meta.scopes;
   ctx.token_id = matched->meta.token_id;
+  ctx.expires_at_ms = matched->meta.expires_at_ms;
   ctx.v1_only = matched->meta.v1_only;
   ctx.allowed_hosts = matched->meta.allowed_hosts;
   ctx.allowed_space_ids = matched->meta.allowed_space_ids;

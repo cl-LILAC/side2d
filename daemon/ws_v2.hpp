@@ -47,6 +47,7 @@ struct WsV2Host {
   std::function<const WorkspaceState &()> workspace;
   std::function<std::vector<WsV2TerminalInfo>()> list_terminals;
   std::function<FleetPeersListing()> list_fleet_peers;
+  std::function<SessionId(uint64_t, uint64_t)> prompt_session;
   std::function<bool(const std::string &)> is_local_host;
   std::function<void(const CallerContext &, Message,
                      std::function<void(Message)>)>

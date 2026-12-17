@@ -858,7 +858,8 @@ int mcp_bridge(side2::Fd sock, std::string socket_path, uint16_t hello_version,
               } else if (meta.has_id) {
                 // Safe Read-Only Failover: ONLY for new, explicitly
                 // host-targeted, side-effect-free read tools.
-                if (meta.method == "tools/call" && !meta.host.empty() &&
+                // A cached peer connection cannot enforce the local token.
+                if (token_file.empty() && meta.method == "tools/call" && !meta.host.empty() &&
                     is_safe_readonly_failover_tool(meta.tool_name)) {
                   auto disk_cache = load_peer_cache(peers_path);
                   auto target_peer = find_cached_peer(disk_cache, meta.host);

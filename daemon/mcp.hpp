@@ -37,6 +37,7 @@ class Mcp {
   struct Answered {
     PromptResult result;
     std::string request;
+    SessionId session_id;
   };
   DaemonId daemon;
   Call call;
@@ -71,6 +72,7 @@ public:
            const McpConstraints &constraints = {});
   PromptResult answer(const PromptAnswer &);
   PromptListing prompts() const;
+  SessionId prompt_session(uint64_t id, uint64_t epoch) const;
   AnnotationsUpdated annotations(BufferId) const;
   void set_context(EditorContext c) { context = std::move(c); }
   void event(const Message &);

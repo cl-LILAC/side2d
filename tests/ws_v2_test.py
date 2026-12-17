@@ -320,7 +320,7 @@ def test_handshake_and_framing(ws_sock: str):
     assert isinstance(welcome["boot_id"], str) and len(welcome["boot_id"]) == 32
     assert isinstance(welcome["epoch"], str) and welcome["epoch"].isdigit()
     assert isinstance(welcome["cursor"], str) and welcome["cursor"].isdigit()
-    for cap in ("binary_frames", "lifecycle_events", "transcript_stream", "scrollback", "rename"):
+    for cap in ("binary_frames", "stream_id", "lifecycle_events", "transcript_stream", "scrollback", "rename"):
         assert cap in welcome["capabilities"], welcome["capabilities"]
     assert isinstance(welcome["workspace"]["workspace_rev"], str)
     assert isinstance(welcome["terminals"], list)
@@ -1151,6 +1151,16 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         # Clean remote terminal.detach
         det = c.call("terminal.detach", {"host": "peer2", "session_id": sid_peer})
         assert det["ok"] is True and det["payload"]["detached"] is True and det["payload"]["host"] == "peer2", det
+
+        # A bare numeric grant cannot be carried to another daemon.
+        unbound = c.call("token.issue", {"label": "local-only",
+                          "scopes": "fleet:route,term:read", "session_ids": [sid_peer]})
+        denied = UnixWsClient(ws_hub, protocol="side2.v2",
+                              extra_headers={"Authorization": "Bearer " + unbound["payload"]["token"]})
+        denied.recv_json()
+        result = denied.call("terminal.attach", {"host": "peer2", "session_id": sid_peer})
+        assert not result["ok"] and result["error"]["code"] == "permission_denied"
+        denied.close()
 
         # Scope & resource enforcement on remote terminal.attach
         tok = c.call(

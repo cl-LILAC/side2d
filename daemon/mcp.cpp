@@ -258,8 +258,10 @@ uint64_t required_scope_for_routed_tool(std::string_view name) {
     return Scope::WorkspaceRead;
   if (name == "side2_fleet_status")
     return Scope::FleetRead;
-  if (name == "side2_create_space" || name == "side2_create_tab" ||
-      name == "side2_add_shell" || name == "side2_split_pane" ||
+  if (name == "side2_create_tab" || name == "side2_add_shell" ||
+      name == "side2_split_pane")
+    return Scope::WorkspaceWrite | Scope::TermLifecycle;
+  if (name == "side2_create_space" ||
       name == "side2_close_tab" || name == "side2_close_pane" ||
       name == "side2_rename_terminal" || name == "side2_register_session")
     return Scope::WorkspaceWrite;
@@ -1665,7 +1667,7 @@ void Mcp::finish(uint64_t id, std::string status, int choice,
   auto p = std::move(pending.at(id));
   pending.erase(id);
   PromptResult r{id, p.prompt.prompt_epoch, status, choice};
-  answered[id] = {r, request};
+  answered[id] = {r, request, p.prompt.session_id};
   if (answered.size() > 1024)
     answered.erase(answered.begin());
   emit(r);
@@ -1676,6 +1678,16 @@ void Mcp::finish(uint64_t id, std::string status, int choice,
     data["answer"] = p.prompt.options.at(choice);
   p.reply(response(p.rpc_id, result(data, status != "answered")));
 }
+SessionId Mcp::prompt_session(uint64_t id, uint64_t prompt_epoch) const {
+  if (auto it = pending.find(id); it != pending.end() &&
+      it->second.prompt.prompt_epoch == prompt_epoch)
+    return it->second.prompt.session_id;
+  if (auto it = answered.find(id); it != answered.end() &&
+      it->second.result.prompt_epoch == prompt_epoch)
+    return it->second.session_id;
+  return {};
+}
+
 PromptResult Mcp::answer(const PromptAnswer &a) {
   if (a.request_id.empty() || a.request_id.size() > 128)
     throw Problem(ErrorCode::Invalid, "invalid answer request_id");
@@ -1754,6 +1766,9 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const CallerContext &caller,
     else if (method == "resources/read") {
       auto uri = params.at("uri").get<std::string>();
       if (uri == "side2://workspace/buffers") {
+        const auto local = host_ops.local_host_label ? host_ops.local_host_label() : "local";
+        if (!is_host_allowed(caller, constraints, local) || caller.resource_scoped())
+          throw PermissionDenied("permission_denied: workspace buffers outside grant");
         require_scope(caller, Scope::BufferRead, uri);
         Json body = {{"buffers", access("buffers", nullptr)}};
         data = {{"contents",
@@ -1787,6 +1802,9 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const CallerContext &caller,
                                         lower_str(host) == "localhost");
           if (!is_local) {
             require_scope(caller, Scope::FleetRoute, name);
+            if (has_session_constraint(caller, constraints) ||
+                has_space_constraint(caller, constraints))
+              throw PermissionDenied("permission_denied: resource-scoped credentials are local only");
             require_scope(caller, required_scope_for_routed_tool(name), name);
             if (!is_host_allowed(caller, constraints, host))
               throw PermissionDenied("permission_denied: host '" + host +
@@ -1854,6 +1872,9 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const CallerContext &caller,
           }
         }
       }
+      const auto local = host_ops.local_host_label ? host_ops.local_host_label() : "local";
+      if (name != "side2_fleet_status" && !is_host_allowed(caller, constraints, local))
+        throw PermissionDenied("permission_denied: local host outside grant");
       if (name == "side2_ask_user") {
         if (!has_scopes(caller, Scope::PromptRead) &&
             !has_scopes(caller, Scope::PromptAnswer) &&
@@ -1872,6 +1893,9 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const CallerContext &caller,
         uint64_t default_sid =
             caller_sid.value ? caller_sid.value : context.session_id.value;
         SessionId sid{args.value("session_id", default_sid)};
+        if (!sid.value && (has_session_constraint(caller, constraints) ||
+                           has_space_constraint(caller, constraints)))
+          throw PermissionDenied("permission_denied: prompt requires an authorized session");
         if (sid.value) {
           if (!is_session_allowed(caller, constraints, sid.value))
             throw PermissionDenied(

@@ -626,6 +626,16 @@ OpSpec authorize_ws_v2_method(const CallerContext &ctx, std::string_view method,
   if (ctx.v1_only) {
     throw PermissionDenied("legacy v1 token is not permitted on side2.v2");
   }
+  // A numeric ID alone is ambiguous across peers. Only direct terminal
+  // operations can enforce a single explicitly named peer and session here.
+  if (remote_host && ctx.resource_scoped()) {
+    bool direct = method == "terminal.attach" || method == "terminal.detach" ||
+                  method == "terminal.input" || method == "terminal.key" ||
+                  method == "terminal.resize" || method == "terminal.scrollback" ||
+                  method == "terminal.list";
+    if (!direct || ctx.allowed_hosts.size() != 1 || !ctx.allowed_space_ids.empty())
+      throw PermissionDenied("permission_denied: cannot establish peer resource ownership");
+  }
   auto spec = classify_ws_v2_method(method);
   if (!spec || !spec->allowed_from_client) {
     throw PermissionDenied("permission_denied: unknown or disallowed method: " +

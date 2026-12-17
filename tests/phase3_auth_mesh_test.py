@@ -18,6 +18,7 @@ import select
 import shutil
 import socket
 import stat
+import ssl
 import struct
 import subprocess
 import sys
@@ -471,6 +472,61 @@ def main():
             c_net.close()
 
         # ------------------------------------------------------------------
+        # A scoped connection may neither observe nor answer a different
+        # session's question, even when its token includes both prompt scopes.
+        owner = WsClient(unix_path=ws_a)
+        owner.recv_json()
+        grant = owner.call("token.issue", {"label": "questions", "session_ids": [sid_alpha],
+                           "scopes": "prompt:read,prompt:answer,transcript:read"})
+        all_secrets.append(grant["payload"]["token"])
+        limited = WsClient(unix_path=ws_a, bearer=grant["payload"]["token"])
+        before = limited.recv_json()
+        asker = RawMcpBridge(ctl, sock_a, env=env_a)
+        try:
+            asker.initialize()
+            asker.send("tools/call", {"name": "side2_ask_user",
+                       "arguments": {"session_id": sid_beta, "question": "Fixture?", "options": ["Yes"]}})
+            for _ in range(100):
+                pending = owner.call("prompt.list")["payload"]["prompts"]
+                if pending:
+                    break
+                time.sleep(.02)
+            assert pending and pending[0]["session_id"] == str(sid_beta)
+            assert limited.call("prompt.list")["payload"]["prompts"] == []
+            answer = {key: pending[0][key] for key in ("prompt_id", "prompt_epoch")}
+            answer.update(option_index=0, request_id="private-fixture")
+            assert limited.call("prompt.answer", answer)["error"]["code"] == "permission_denied"
+            assert owner.call("prompt.answer", answer)["ok"]
+            resumed = limited.call("resume", {"epoch": before["epoch"], "cursor": before["cursor"]})
+            assert not any(e["event"].startswith("prompt.") for e in resumed["payload"]["events"])
+            assert not limited.call("transcript.subscribe", {"session_id": sid_alpha,
+                                                             "path": str(tmp / "other")})["ok"]
+        finally:
+            asker.close()
+            owner.close()
+            limited.close()
+
+        # Expiry must close an already authenticated socket with no traffic.
+        admin = WsClient(unix_path=ws_a)
+        assert admin.recv_json()["type"] == "welcome"
+        issued = admin.call("token.issue", {"label": "short-lived",
+                            "scopes": ["term:meta"], "ttl_ms": 650})
+        assert issued["ok"], issued
+        secret = issued["payload"]["token"]
+        all_secrets.append(secret)
+        short = WsClient(tcp_port=ws_tcp_port, bearer=secret)
+        assert short.recv_json()["type"] == "welcome"
+        short.sock.settimeout(3)
+        assert not short.sock.recv(1)
+        short.close()
+        # Idle local handshakes expire without affecting upgraded clients.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as idle:
+            idle.connect(str(ws_a))
+            idle.settimeout(8)
+            assert not idle.recv(1)
+        assert admin.call("ping", {})["ok"]
+        admin.close()
+
         # 4. Live revocation (WS Close 1008 + reconnect HTTP 401)
         # ------------------------------------------------------------------
         rev_tok = json.loads(
@@ -538,6 +594,10 @@ def main():
         procs.append(ws_v1)
         wait_for_tcp(v1_port)
 
+        restricted = WsClient(tcp_port=v1_port, path="/v1",
+                              protocol="side2.phone.v1", bearer=ro_tok["token"])
+        assert restricted.status == 401, restricted.status
+        restricted.close()
         c_v1_ok = WsClient(tcp_port=v1_port, path="/v1", protocol="side2.phone.v1", bearer=legacy_secret)
         assert c_v1_ok.status == 101, c_v1_ok.status
         v1_welcome = c_v1_ok.recv_json()
@@ -613,6 +673,18 @@ def main():
         assert len(id_a["fingerprint"]) == 64 and len(id_b["fingerprint"]) == 64
         assert id_a["fingerprint"] != id_b["fingerprint"]
         assert id_a["mesh_listen"].endswith(f":{mesh_port_a}"), id_a
+
+        # The private, as-yet unpaired peer sends a field of the wrong type.
+        # A normal pairing and ping below must still succeed.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.load_verify_locations(cafile=str(state_a / "host.crt"))
+        ctx.load_cert_chain(str(state_b / "host.crt"), str(state_b / "host.key"))
+        with socket.create_connection(("127.0.0.1", mesh_port_a), timeout=3) as local:
+            with ctx.wrap_socket(local) as peer:
+                peer.sendall(b'{"type":"mesh.join","keep_alive":null}\n')
+                assert json.loads(peer.makefile("rb").readline())["ok"] is False
+        assert daemon_a.poll() is None
 
         inv = json.loads(
             run_ctl(

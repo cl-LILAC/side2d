@@ -1862,10 +1862,13 @@ void spaces(Fixture &f) {
                 t.active_leaf == 1 && t.nodes[0].pane_name == "ClaudeMain" &&
                 t.nodes[1].pane_name == "AuxShell",
             "flattened shells survived SIGKILL");
-      check(t.nodes[0].keep.harness == "claude" &&
-                t.nodes[0].keep.external_session_id == "sess-abc-123" &&
-                t.nodes[0].keep.cwd == f.root,
-            "KeepSpec harness resume ID survived SIGKILL");
+      const auto &keep = t.nodes[0].keep;
+      check(keep.harness == "claude", "KeepSpec harness survived SIGKILL");
+      check(keep.external_session_id == "sess-abc-123",
+            "KeepSpec resume ID survived SIGKILL");
+      if (keep.cwd != f.root)
+        std::cerr << "Expected registered cwd " << f.root << ", recovered " << keep.cwd << '\n';
+      check(keep.cwd == f.root, "KeepSpec registered cwd survived SIGKILL");
       found_keep = true;
     }
   }

@@ -834,6 +834,15 @@ struct MeshServer::Impl {
     }
 
     std::string type = req["type"].get<std::string>();
+    if ((req.contains("keep_alive") && !req["keep_alive"].is_boolean()) ||
+        (type == "mesh.join" &&
+         (!req.contains("invite_id") || !req["invite_id"].is_string() ||
+          !req.contains("secret") || !req["secret"].is_string() ||
+          (req.contains("label") && !req["label"].is_string())))) {
+      c.keep_alive = false;
+      queue_reply(c, {{"ok", false}, {"error", "invalid mesh request fields"}});
+      return;
+    }
     c.keep_alive = req.value("keep_alive", false);
     std::string my_label = local_label_fn ? local_label_fn() : "local";
     std::string my_peer_id = "peer-" + identity.short_id();
@@ -1035,6 +1044,16 @@ struct MeshServer::Impl {
   }
 
   void drive(Conn &c) {
+    try {
+      drive_connection(c);
+    } catch (const std::exception &) {
+      // Contain a failed request without logging secrets or stopping PTYs.
+      SIDE2_LOG_WARN("mesh", "closing failed mesh connection");
+      c.drop = true;
+    }
+  }
+
+  void drive_connection(Conn &c) {
     while (!c.drop) {
       if (c.state == State::Handshaking) {
         auto st = c.tls.handshake_step();
@@ -1130,13 +1149,19 @@ struct MeshServer::Impl {
       int fd = s.fd;
       Conn c;
       c.sock = std::move(s);
-      c.tls = tls_ctx.accept(fd);
+      try {
+        c.tls = tls_ctx.accept(fd);
+      } catch (const std::exception &) {
+        SIDE2_LOG_WARN("mesh", "TLS setup failed");
+        continue;
+      }
       c.deadline_ms = now + kMeshConnTimeoutMs;
       epoll_ctl_fd(fd, EPOLLIN | EPOLLRDHUP, EPOLL_CTL_ADD);
       auto [it, _] = conns.emplace(fd, std::move(c));
       drive(it->second);
+      if (it->second.drop)
+        cleanup_dropped();
     }
-    cleanup_dropped();
   }
 
   void cleanup_dropped() {

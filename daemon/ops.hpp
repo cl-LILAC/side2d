@@ -54,6 +54,10 @@ struct CallerContext {
   uint64_t req_id{};
   std::string op_id;
   std::string token_id;
+  uint64_t expires_at_ms{}; // absolute wall clock, 0 for a non-expiring credential
+  bool resource_scoped() const {
+    return !allowed_space_ids.empty() || !allowed_session_ids.empty();
+  }
   bool v1_only{false};
   std::vector<std::string> allowed_hosts;
   std::vector<uint64_t> allowed_space_ids;

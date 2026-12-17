@@ -184,7 +184,7 @@ def run(daemon):
     os.environ["PATH"] = str(home / "bin") + os.pathsep + os.environ["PATH"]
     os.environ["XDG_CONFIG_HOME"] = str(home / ".config")
     try:
-        with instance(daemon) as (root, sock, ctl, m, n, script):
+        with instance(daemon, home=home) as (root, sock, ctl, m, n, script):
             tok = root / "phone_token"
             fd = os.open(tok, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             os.write(fd, (TOKEN + "\n").encode())
@@ -208,7 +208,7 @@ def run(daemon):
                 single_peer.terminate()
                 single_peer.wait(timeout=5)
             # Fleet aggregator mode: hop from local daemon into a second peer daemon
-            with instance(daemon) as (root2, sock2, ctl2, m2, _, _):
+            with instance(daemon, home=home) as (root2, sock2, ctl2, m2, _, _):
                 sid2 = int(subprocess.check_output([ctl2, "--socket", sock2, "term-new", "/bin/sh"], text=True).strip())
                 subprocess.check_output([ctl2, "--socket", sock2, "space", "new", "alpha-space", "--cwd", str(root2)])
                 fproc, fport = start_bridge(ctl, sock, tok, extra=("--peer", f"alpha=unix:{sock2}"))
