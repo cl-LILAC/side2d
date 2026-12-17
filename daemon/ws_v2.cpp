@@ -1938,7 +1938,6 @@ struct WsV2Server::Impl {
     }
 
     std::string_view hdr = view.substr(0, hdr_end);
-    c.rx.erase(c.rx.begin(), c.rx.begin() + ptrdiff_t(hdr_end + 4));
 
     size_t first_crlf = hdr.find("\r\n");
     std::string_view req_line =
@@ -2052,6 +2051,9 @@ struct WsV2Server::Impl {
         accept +
         "\r\n"
         "Sec-WebSocket-Protocol: side2.v2\r\n\r\n";
+    // hdr and its fields borrow c.rx. Consume the header only after parsing,
+    // preserving any frame bytes that arrived in the same read.
+    c.rx.erase(c.rx.begin(), c.rx.begin() + ptrdiff_t(hdr_end + 4));
     c.upgraded = true;
     queue_raw(c, std::make_shared<const Bytes>(resp.begin(), resp.end()));
     send_json(c, build_welcome(c.caller));

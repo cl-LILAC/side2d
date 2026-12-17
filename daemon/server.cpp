@@ -3050,8 +3050,15 @@ public:
           transcript_watcher.remove_client(c.cookie);
         }
       }
-      std::erase_if(clients,
-                    [](const auto &entry) { return entry.second.drop; });
+      std::erase_if(clients, [this](const auto &entry) {
+        if (!entry.second.drop)
+          return false;
+        // A forked peer can retain the socket until exec, keeping its epoll
+        // registration alive after close. Remove it before the descriptor
+        // number can be reused by another IPC or WebSocket connection.
+        watch(entry.first, 0, EPOLL_CTL_DEL);
+        return true;
+      });
     }
   }
 };

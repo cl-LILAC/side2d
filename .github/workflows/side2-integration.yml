@@ -1,0 +1,14 @@
+name: SIDE2 integration
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stack:
+    uses: cl-LILAC/cl-side2/.github/workflows/side2-integration.yml@main

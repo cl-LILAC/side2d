@@ -73,7 +73,7 @@ def decode_s2f2(payload: bytes) -> dict:
 class UnixWsClient:
     """Minimal stdlib RFC 6455 client over AF_UNIX."""
 
-    def __init__(self, sock_path: str, protocol="side2.v2", timeout=5.0, extra_headers=None):
+    def __init__(self, sock_path: str, protocol="side2.v2", timeout=5.0, extra_headers=None, initial_bytes=b""):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(timeout)
         self.sock.connect(sock_path)
@@ -91,7 +91,7 @@ class UnixWsClient:
         if extra_headers:
             for k, v in extra_headers.items():
                 headers.append(f"{k}: {v}")
-        self.sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode())
+        self.sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode() + initial_bytes)
         head = b""
         while b"\r\n\r\n" not in head:
             part = self.sock.recv(4096)
@@ -299,6 +299,15 @@ def test_handshake_and_framing(ws_sock: str):
     c_wrong = UnixWsClient(ws_sock, protocol="side2.phone.v1")
     assert c_wrong.status == 400, f"expected 400 on wrong proto, got {c_wrong.status}"
     c_wrong.close()
+
+    # A single read can include bytes after the upgrade. A masked Ping with
+    # a long payload catches erasing the header while still parsing its views.
+    ping = bytes([0x89, 0x80 | 100]) + b"abcd" + bytes(100)
+    pipelined = UnixWsClient(ws_sock, initial_bytes=ping)
+    assert pipelined.status == 101
+    assert pipelined.recv_json()["type"] == "welcome"
+    assert pipelined.recv_frame() == (0xA, b"abcd" * 25)
+    pipelined.close()
 
     # Valid handshake + Welcome
     c = UnixWsClient(ws_sock, protocol="side2.v2")
@@ -875,12 +884,8 @@ def test_transcript_stream_live(c: UnixWsClient, home_dir: Path):
     assert unsub["ok"] is True and unsub["payload"]["removed"] == 1, unsub
 
 
-def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
-    p_hub, sock_hub, ws_hub = start_daemon(exe, root / "hub")
-    p_peer, sock_peer, _ = start_daemon(exe, root / "peer")
-    try:
-        # Register peer2 on Hub A via IPC FleetPeerUpsert
-        ipc = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+def register_peer(exe, sock_hub, sock_peer):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as ipc:
         ipc.settimeout(5.0)
         ipc.connect(sock_hub)
         ipc.sendall(ipc_encode(0, 1, struct.pack(">H", 8) + ipc_str("fleet-wsv2-setup")))
@@ -900,8 +905,31 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         ipc.sendall(ipc_encode(123, 2, spec_body))
         op, rid, _ = ipc_recv(ipc)
         assert op == 31 and rid == 2, (op, rid)
-        ipc.close()
 
+
+def test_forked_peer_fd_reuse(exe: str, root: Path):
+    # Race the peer child's exec against immediate reuse of its inherited IPC
+    # descriptor. A stale EPOLLHUP must never close the new WebSocket.
+    peer, sock_peer, _ = start_daemon(exe, root / "peer")
+    try:
+        for i in range(16):
+            hub, ipc, ws = start_daemon(exe, root / str(i))
+            try:
+                register_peer(exe, ipc, sock_peer)
+                c = UnixWsClient(ws)
+                assert c.status == 101 and c.recv_json()["type"] == "welcome"
+                c.close()
+            finally:
+                stop_daemon(hub)
+    finally:
+        stop_daemon(peer)
+
+
+def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
+    p_hub, sock_hub, ws_hub = start_daemon(exe, root / "hub")
+    p_peer, sock_peer, _ = start_daemon(exe, root / "peer")
+    try:
+        register_peer(exe, sock_hub, sock_peer)
         c = UnixWsClient(ws_hub, protocol="side2.v2")
         assert c.status == 101
         welcome = c.recv_json()
@@ -1233,6 +1261,7 @@ def main():
         test_default_and_disabled_ws_unix(exe, root / "flags")
         test_scope_attenuation(exe, root / "scoped")
         test_fleet_replay_gap(exe, root / "fleet")
+        test_forked_peer_fd_reuse(exe, root / "reuse")
         test_fleet_remote_attach_and_streaming(exe, root / "fleet_remote")
         print("ws_v2_test: ALL CHECKS PASSED")
     finally:
