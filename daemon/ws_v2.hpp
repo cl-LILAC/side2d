@@ -33,8 +33,12 @@ struct WsV2ResumeResult {
 };
 
 constexpr uint64_t kWsV2TranscriptCookie = (1ULL << 62);
+constexpr uint64_t kWsV2FleetCookieBase = (1ULL << 61);
 
 struct WsV2Host {
+  using PeerSendFn = std::function<void(std::shared_ptr<const Bytes>)>;
+  using PeerCloseFn = std::function<void(std::string reason)>;
+
   std::function<std::string()> peer_id;
   std::function<DaemonId()> daemon_id;
   std::function<std::string()> boot_id;
@@ -50,6 +54,11 @@ struct WsV2Host {
   std::function<void(const std::string &host, const CallerContext &, Message,
                      std::function<void(Message)>)>
       dispatch_fleet;
+  std::function<bool(uint64_t peer_cookie, const std::string &peer_id,
+                     PeerSendFn send_fn, PeerCloseFn close_fn)>
+      bind_peer_client;
+  std::function<void(uint64_t peer_cookie)> unbind_peer_client;
+  std::function<void(uint64_t peer_cookie, Packet &&pkt)> forward_peer_packet;
   std::function<TerminalFrame(SessionId, Generation)> snapshot_terminal;
   std::function<std::optional<TerminalSummary>(SessionId)> terminal_summary;
   std::function<bool(SessionId)> ensure_session_recovered;

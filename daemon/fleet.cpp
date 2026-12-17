@@ -1669,12 +1669,11 @@ struct FleetMesh::Impl {
 
   bool bind_client(uint64_t client_cookie, const std::string &peer_id,
                    LocalSendFn send_fn, LocalCloseFn close_fn) {
-    auto it = peers.find(peer_id);
-    if (it == peers.end())
+    Peer *p = find_peer(peer_id);
+    if (!p)
       throw Problem(ErrorCode::Missing, "unknown fleet peer: " + peer_id);
-    Peer &p = it->second;
-    if (p.phase != Phase::Connected ||
-        p.info.state != FleetPeerState::Connected)
+    if (p->phase != Phase::Connected ||
+        p->info.state != FleetPeerState::Connected)
       throw Problem(ErrorCode::Io, "peer not connected");
 
     if (bound_clients.contains(client_cookie))
@@ -1682,11 +1681,11 @@ struct FleetMesh::Impl {
 
     BoundClient bc;
     bc.cookie = client_cookie;
-    bc.peer_id = peer_id;
+    bc.peer_id = p->info.id;
     bc.send_fn = std::move(send_fn);
     bc.close_fn = std::move(close_fn);
     bound_clients.emplace(client_cookie, std::move(bc));
-    p.bound_cookies.insert(client_cookie);
+    p->bound_cookies.insert(client_cookie);
     return true;
   }
 

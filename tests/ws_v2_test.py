@@ -73,7 +73,7 @@ def decode_s2f2(payload: bytes) -> dict:
 class UnixWsClient:
     """Minimal stdlib RFC 6455 client over AF_UNIX."""
 
-    def __init__(self, sock_path: str, protocol="side2.v2", timeout=5.0):
+    def __init__(self, sock_path: str, protocol="side2.v2", timeout=5.0, extra_headers=None):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(timeout)
         self.sock.connect(sock_path)
@@ -88,6 +88,9 @@ class UnixWsClient:
         ]
         if protocol is not None:
             headers.append(f"Sec-WebSocket-Protocol: {protocol}")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                headers.append(f"{k}: {v}")
         self.sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode())
         head = b""
         while b"\r\n\r\n" not in head:
@@ -478,6 +481,7 @@ def test_full_lifecycle_and_s2f2(c: UnixWsClient, tmpdir: str):
     sb = c.call("terminal.scrollback", {"session_id": sid, "start_row": 0, "max_rows": 50})
     assert sb["ok"] is True, sb
     assert sb["payload"]["session_id"] == sid
+    assert sb["payload"]["start_row"] == 0, sb
     assert isinstance(sb["payload"]["total"], str) and sb["payload"]["total"].isdigit()
 
     # Additional methods: resize, paste, clear_flags, prompt.list, fleet.status, transcript.subscribe stub
@@ -850,6 +854,313 @@ def test_transcript_stream_live(c: UnixWsClient, home_dir: Path):
     assert unsub["ok"] is True and unsub["payload"]["removed"] == 1, unsub
 
 
+def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
+    p_hub, sock_hub, ws_hub = start_daemon(exe, root / "hub")
+    p_peer, sock_peer, _ = start_daemon(exe, root / "peer")
+    try:
+        # Register peer2 on Hub A via IPC FleetPeerUpsert
+        ipc = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        ipc.settimeout(5.0)
+        ipc.connect(sock_hub)
+        ipc.sendall(ipc_encode(0, 1, struct.pack(">H", 8) + ipc_str("fleet-wsv2-setup")))
+        op, rid, _ = ipc_recv(ipc)
+        assert op == 1 and rid == 1, (op, rid)
+
+        cmd_list = [exe, "ctl", "--socket", sock_peer, "connect"]
+        spec_body = (
+            ipc_str("peer2")
+            + ipc_str("Peer Two")
+            + ipc_str("")
+            + struct.pack(">I", 0)
+            + struct.pack(">I", len(cmd_list))
+            + b"".join(ipc_str(x) for x in cmd_list)
+            + struct.pack(">B", 1)
+        )
+        ipc.sendall(ipc_encode(123, 2, spec_body))
+        op, rid, _ = ipc_recv(ipc)
+        assert op == 31 and rid == 2, (op, rid)
+        ipc.close()
+
+        c = UnixWsClient(ws_hub, protocol="side2.v2")
+        assert c.status == 101
+        welcome = c.recv_json()
+        assert welcome["type"] == "welcome", welcome
+        hub_host = welcome["peer_id"]
+
+        # Wait until peer2 is connected in fleet.status
+        deadline = time.time() + 6.0
+        peer_connected = False
+        while time.time() < deadline:
+            fs = c.call("fleet.status")
+            assert fs["ok"] is True, fs
+            for h in fs["payload"]["hosts"]:
+                if h["id"] == "peer2" and h["state"] == "connected":
+                    peer_connected = True
+                    break
+            if peer_connected:
+                break
+            time.sleep(0.05)
+        assert peer_connected, "peer2 did not reach connected state in time"
+
+        # Create session_id=1 on BOTH Hub A and Peer B
+        tc_hub = c.call(
+            "terminal.create",
+            {
+                "cols": 80,
+                "rows": 24,
+                "cwd": str(root),
+                "argv": ["/bin/sh", "-c", "printf 'HUB_A_LOCAL_ONLY\\n'; sleep 30"],
+            },
+        )
+        assert tc_hub["ok"] is True, tc_hub
+        sid_hub = tc_hub["payload"]["session_id"]
+        assert sid_hub == "1", tc_hub
+
+        peer_script = (
+            "stty -echo; "
+            "i=1; while [ $i -le 30 ]; do printf 'SCROLL_LINE_%02d\\n' $i; i=$((i+1)); done; "
+            "printf 'PEER_B_READY\\n'; "
+            "IFS= read -r line1; printf 'PEER_B_ECHO:%s\\n' \"$line1\"; "
+            "IFS= read -r line2; printf 'PEER_B_KEY:%s\\n' \"$line2\"; "
+            "sleep 30"
+        )
+        tc_peer = c.call(
+            "terminal.create",
+            {
+                "host": "peer2",
+                "cols": 80,
+                "rows": 24,
+                "cwd": str(root),
+                "argv": ["/bin/sh", "-c", peer_script],
+            },
+        )
+        assert tc_peer["ok"] is True, tc_peer
+        sid_peer = tc_peer["payload"]["session_id"]
+        assert sid_peer == "1", tc_peer
+
+        # 1. Verify workspace.get & terminal.list host tags on both Hub A and Peer B
+        ws_a = c.call("workspace.get")
+        assert ws_a["ok"] is True and ws_a["payload"]["host"] == hub_host, ws_a
+        ws_b = c.call("workspace.get", {"host": "peer2"})
+        assert ws_b["ok"] is True and ws_b["payload"]["host"] == "peer2", ws_b
+
+        tl_a = c.call("terminal.list")
+        assert tl_a["ok"] is True and tl_a["payload"]["host"] == hub_host, tl_a
+        assert any(
+            t["session_id"] == sid_hub and t["host"] == hub_host
+            for t in tl_a["payload"]["terminals"]
+        ), tl_a
+
+        tl_b = c.call("terminal.list", {"host": "peer2"})
+        assert tl_b["ok"] is True and tl_b["payload"]["host"] == "peer2", tl_b
+        assert any(
+            t["session_id"] == sid_peer and t["host"] == "peer2"
+            for t in tl_b["payload"]["terminals"]
+        ), tl_b
+
+        # 2. Remote terminal.attach with binary_frames: true + follow-active resize on Peer B
+        att = c.call(
+            "terminal.attach",
+            {
+                "host": "peer2",
+                "session_id": sid_peer,
+                "binary_frames": True,
+                "cols": 92,
+                "rows": 26,
+                "sizing_policy": "follow-active",
+            },
+        )
+        assert att["ok"] is True, att
+        assert att["payload"]["session_id"] == sid_peer, att
+        assert att["payload"]["host"] == "peer2", att
+        assert att["payload"]["attached"] is True, att
+        assert att["payload"]["binary_frames"] is True, att
+
+        def screen_contains(frame_dict, needle):
+            return any(needle in txt for txt in frame_dict["dirty_rows"].values())
+
+        ready_f = c.wait_binary(
+            lambda f: f["session_id"] == int(sid_peer) and screen_contains(f, "PEER_B_READY")
+        )
+        assert ready_f["cols"] == 92 and ready_f["rows"] == 26, ready_f
+        assert not screen_contains(ready_f, "HUB_A_LOCAL_ONLY"), ready_f
+
+        # Send terminal.input + string terminal.key ("Enter") to Peer B and verify S2F2 output
+        assert c.call(
+            "terminal.input",
+            {"host": "peer2", "session_id": sid_peer, "data": "REMOTE_STREAM_99"},
+        )["ok"] is True
+        assert c.call(
+            "terminal.key",
+            {"host": "peer2", "session_id": sid_peer, "key": "Enter"},
+        )["ok"] is True
+        echo_f = c.wait_binary(
+            lambda f: f["session_id"] == int(sid_peer)
+            and screen_contains(f, "PEER_B_ECHO:REMOTE_STREAM_99")
+        )
+        assert echo_f["session_id"] == int(sid_peer)
+
+        # Send string keys with mods (array & string), numeric key compatibility, + invalid key check
+        assert c.call(
+            "terminal.key",
+            {"host": "peer2", "session_id": sid_peer, "key": "x"},
+        )["ok"] is True
+        assert c.call(
+            "terminal.key",
+            {"host": "peer2", "session_id": sid_peer, "key": "y", "mods": ["shift"]},
+        )["ok"] is True
+        assert c.call(
+            "terminal.key",
+            {"host": "peer2", "session_id": sid_peer, "key": "z", "mods": "shift"},
+        )["ok"] is True
+        assert c.call(
+            "terminal.key",
+            {"host": "peer2", "session_id": sid_peer, "key": 0, "mods": 0, "utf8": "7"},
+        )["ok"] is True
+        assert c.call(
+            "terminal.key",
+            {"host": "peer2", "session_id": sid_peer, "key": "return"},
+        )["ok"] is True
+        key_f = c.wait_binary(
+            lambda f: f["session_id"] == int(sid_peer)
+            and screen_contains(f, "PEER_B_KEY:xYZ7")
+        )
+        assert key_f["session_id"] == int(sid_peer)
+
+        bad_key = c.call(
+            "terminal.key",
+            {"host": "peer2", "session_id": sid_peer, "key": "NoSuchKeyName"},
+        )
+        assert bad_key["ok"] is False and bad_key["error"]["code"] == "invalid", bad_key
+
+        # Scrollback read on Peer B checking start_row
+        sb = c.call(
+            "terminal.scrollback",
+            {"host": "peer2", "session_id": sid_peer, "start_row": 2, "max_rows": 10},
+        )
+        assert sb["ok"] is True, sb
+        assert sb["payload"]["session_id"] == sid_peer, sb
+        assert sb["payload"]["start_row"] == 2, sb
+        assert int(sb["payload"]["total"]) >= 4, sb
+        assert len(sb["payload"]["rows"]) > 0, sb
+
+        # Verify peer event forwarding tagged with "host": "peer2"
+        c.events.clear()
+        sp_remote = c.call(
+            "space.create",
+            {"host": "peer2", "name": "remote-ev-space", "cwd": str(root)},
+        )
+        assert sp_remote["ok"] is True, sp_remote
+        ev_ws = c.wait_event(
+            lambda e: e["event"] == "workspace.updated"
+            and e["host"] == "peer2"
+            and any(s["name"] == "remote-ev-space" for s in e["payload"]["spaces"])
+        )
+        assert ev_ws["host"] == "peer2", ev_ws
+
+        # Test JSON terminal.frame event mode (binary_frames: false) on Peer B
+        att_json = c.call(
+            "terminal.attach",
+            {"host": "peer2", "session_id": sid_peer, "binary_frames": False},
+        )
+        assert att_json["ok"] is True and att_json["payload"]["binary_frames"] is False, att_json
+        ev_frame = c.wait_event(
+            lambda e: e["event"] == "terminal.frame"
+            and e["host"] == "peer2"
+            and e["payload"]["session_id"] == sid_peer
+        )
+        assert ev_frame["host"] == "peer2", ev_frame
+
+        # Clean remote terminal.detach
+        det = c.call("terminal.detach", {"host": "peer2", "session_id": sid_peer})
+        assert det["ok"] is True and det["payload"]["detached"] is True and det["payload"]["host"] == "peer2", det
+
+        # Scope & resource enforcement on remote terminal.attach
+        tok = c.call(
+            "token.issue",
+            {
+                "label": "remote-ro",
+                "scopes": "fleet:route,term:read",
+                "hosts": ["peer2"],
+                "session_ids": [sid_peer],
+            },
+        )
+        assert tok["ok"] is True, tok
+        c_scoped = UnixWsClient(
+            ws_hub,
+            protocol="side2.v2",
+            extra_headers={"Authorization": f"Bearer {tok['payload']['token']}"},
+        )
+        assert c_scoped.status == 101
+        _ = c_scoped.recv_json()
+        # Resize requires term:write
+        deny_resize = c_scoped.call(
+            "terminal.attach",
+            {
+                "host": "peer2",
+                "session_id": sid_peer,
+                "cols": 80,
+                "rows": 24,
+                "sizing_policy": "follow-active",
+            },
+        )
+        assert deny_resize["ok"] is False and deny_resize["error"]["code"] == "permission_denied", deny_resize
+        # Disallowed session_id
+        deny_sid = c_scoped.call(
+            "terminal.attach",
+            {"host": "peer2", "session_id": "999", "binary_frames": True},
+        )
+        assert deny_sid["ok"] is False and deny_sid["error"]["code"] == "permission_denied", deny_sid
+        # Disallowed host (local Hub A is not in allowed_hosts=["peer2"])
+        deny_host = c_scoped.call(
+            "terminal.attach",
+            {"session_id": sid_hub, "binary_frames": True},
+        )
+        assert deny_host["ok"] is False and deny_host["error"]["code"] == "permission_denied", deny_host
+        # Allowed read-only remote attach succeeds and streams S2F2
+        ok_ro = c_scoped.call(
+            "terminal.attach",
+            {"host": "peer2", "session_id": sid_peer, "binary_frames": True},
+        )
+        assert ok_ro["ok"] is True and ok_ro["payload"]["attached"] is True, ok_ro
+        _ = c_scoped.wait_binary(lambda f: f["session_id"] == int(sid_peer))
+        c_scoped.close()
+
+        # 3. Verify abrupt WS disconnect cleanly unbinds peer stream without crash or leak
+        c_drop = UnixWsClient(ws_hub, protocol="side2.v2")
+        assert c_drop.status == 101
+        _ = c_drop.recv_json()
+        att2 = c_drop.call(
+            "terminal.attach",
+            {"host": "peer2", "session_id": sid_peer, "binary_frames": True},
+        )
+        assert att2["ok"] is True, att2
+        _ = c_drop.wait_binary(lambda f: f["session_id"] == int(sid_peer))
+        c_drop.close()
+        time.sleep(0.15)
+        assert p_hub.poll() is None, "Hub A crashed after WS disconnect"
+        assert p_peer.poll() is None, "Peer B crashed after WS disconnect"
+
+        # Original client remains fully functional and receives peer terminal.exited event
+        c.events.clear()
+        cl_peer = c.call(
+            "terminal.close",
+            {"host": "peer2", "session_id": sid_peer, "signal": "SIGKILL"},
+        )
+        assert cl_peer["ok"] is True, cl_peer
+        ev_ex = c.wait_event(
+            lambda e: e["event"] == "terminal.exited"
+            and e["host"] == "peer2"
+            and e["payload"]["session_id"] == sid_peer
+        )
+        assert ev_ex["host"] == "peer2", ev_ex
+        assert c.call("terminal.close", {"session_id": sid_hub, "signal": "SIGKILL"})["ok"] is True
+        c.close()
+    finally:
+        stop_daemon(p_hub)
+        stop_daemon(p_peer)
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: ws_v2_test.py <path/to/side2d>", file=sys.stderr)
@@ -870,6 +1181,7 @@ def main():
         test_default_and_disabled_ws_unix(exe, root / "flags")
         test_scope_attenuation(exe, root / "scoped")
         test_fleet_replay_gap(exe, root / "fleet")
+        test_fleet_remote_attach_and_streaming(exe, root / "fleet_remote")
         print("ws_v2_test: ALL CHECKS PASSED")
     finally:
         shutil.rmtree(root, ignore_errors=True)

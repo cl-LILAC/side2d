@@ -2671,6 +2671,23 @@ public:
           reply(ErrorResponse{ErrorCode::Io, e.what()});
         }
       };
+      ws_host.bind_peer_client = [this](uint64_t peer_cookie,
+                                        const std::string &peer_id,
+                                        WsV2Host::PeerSendFn send_fn,
+                                        WsV2Host::PeerCloseFn close_fn) {
+        if (!fleet)
+          throw Problem(ErrorCode::Io, "fleet mesh unavailable");
+        return fleet->bind_client(peer_cookie, peer_id, std::move(send_fn),
+                                  std::move(close_fn));
+      };
+      ws_host.unbind_peer_client = [this](uint64_t peer_cookie) {
+        if (fleet)
+          fleet->unbind_client(peer_cookie);
+      };
+      ws_host.forward_peer_packet = [this](uint64_t peer_cookie, Packet &&pkt) {
+        if (fleet)
+          fleet->forward_from_client(peer_cookie, std::move(pkt));
+      };
       ws_host.snapshot_terminal = [this](SessionId sid, Generation seen) {
         auto &t = term(sid);
         if (t.is_held() && t.fd.fd < 0)

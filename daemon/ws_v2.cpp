@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <ghostty/vt.h>
 #include <map>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -698,6 +699,147 @@ int parse_signal_value(const Json &req, const char *key,
   throw Problem(ErrorCode::Invalid, "invalid signal field");
 }
 
+size_t utf8_complete_prefix(std::string_view s) {
+  size_t n = s.size();
+  for (size_t back = 1; back <= 3 && back <= n; ++back) {
+    uint8_t c = uint8_t(s[n - back]);
+    if ((c & 0xC0) == 0x80)
+      continue;
+    size_t need = (c & 0xE0) == 0xC0   ? 2
+                  : (c & 0xF0) == 0xE0 ? 3
+                  : (c & 0xF8) == 0xF0 ? 4
+                                       : 1;
+    return back < need ? n - back : n;
+  }
+  return n;
+}
+
+struct KeySpec {
+  uint32_t key{};
+  std::string utf8;
+  bool ok{};
+};
+
+KeySpec key_spec(const std::string &name, bool shift) {
+  static const std::map<std::string, uint32_t> named = {
+      {"enter", GHOSTTY_KEY_ENTER},         {"return", GHOSTTY_KEY_ENTER},
+      {"escape", GHOSTTY_KEY_ESCAPE},       {"esc", GHOSTTY_KEY_ESCAPE},
+      {"tab", GHOSTTY_KEY_TAB},             {"backspace", GHOSTTY_KEY_BACKSPACE},
+      {"delete", GHOSTTY_KEY_DELETE},       {"del", GHOSTTY_KEY_DELETE},
+      {"insert", GHOSTTY_KEY_INSERT},       {"up", GHOSTTY_KEY_ARROW_UP},
+      {"arrowup", GHOSTTY_KEY_ARROW_UP},    {"down", GHOSTTY_KEY_ARROW_DOWN},
+      {"arrowdown", GHOSTTY_KEY_ARROW_DOWN}, {"left", GHOSTTY_KEY_ARROW_LEFT},
+      {"arrowleft", GHOSTTY_KEY_ARROW_LEFT}, {"right", GHOSTTY_KEY_ARROW_RIGHT},
+      {"arrowright", GHOSTTY_KEY_ARROW_RIGHT}, {"home", GHOSTTY_KEY_HOME},
+      {"end", GHOSTTY_KEY_END},             {"pageup", GHOSTTY_KEY_PAGE_UP},
+      {"page_up", GHOSTTY_KEY_PAGE_UP},     {"pagedown", GHOSTTY_KEY_PAGE_DOWN},
+      {"page_down", GHOSTTY_KEY_PAGE_DOWN},
+  };
+  KeySpec k;
+  auto l = lower_ascii(name);
+  if (auto it = named.find(l); it != named.end()) {
+    k.key = it->second;
+    k.ok = true;
+    return k;
+  }
+  if (l == "space") {
+    k.key = GHOSTTY_KEY_SPACE;
+    k.utf8 = " ";
+    k.ok = true;
+    return k;
+  }
+  if (l.size() >= 2 && l.size() <= 3 && l[0] == 'f' &&
+      std::all_of(l.begin() + 1, l.end(),
+                  [](char c) { return std::isdigit(static_cast<unsigned char>(c)); })) {
+    int n = std::stoi(l.substr(1));
+    if (n >= 1 && n <= 12) {
+      k.key = GHOSTTY_KEY_F1 + uint32_t(n - 1);
+      k.ok = true;
+    }
+    return k;
+  }
+  if (name.size() == 1) {
+    char c = name[0];
+    if (std::isalpha(static_cast<unsigned char>(c))) {
+      char lc = char(std::tolower(static_cast<unsigned char>(c)));
+      k.key = GHOSTTY_KEY_A + uint32_t(lc - 'a');
+      k.utf8 = std::string(1, (shift || std::isupper(static_cast<unsigned char>(c)))
+                                  ? char(std::toupper(static_cast<unsigned char>(lc)))
+                                  : lc);
+    } else if (c == '0') {
+      k.key = GHOSTTY_KEY_DIGIT_0;
+      k.utf8 = "0";
+    } else if (c >= '1' && c <= '9') {
+      k.key = GHOSTTY_KEY_DIGIT_1 + uint32_t(c - '1');
+      k.utf8 = std::string(1, c);
+    } else if (static_cast<unsigned char>(c) >= 0x20 &&
+               static_cast<unsigned char>(c) < 0x7f) {
+      k.key = 0;
+      k.utf8 = std::string(1, c);
+    } else {
+      return k;
+    }
+    k.ok = true;
+    return k;
+  }
+  if (!name.empty() && name.size() <= 4 && valid_utf8(name) &&
+      utf8_complete_prefix(name) == name.size() &&
+      static_cast<unsigned char>(name[0]) >= 0xC0) {
+    k.key = 0;
+    k.utf8 = name;
+    k.ok = true;
+  }
+  return k;
+}
+
+uint16_t parse_key_mods(const Json *v) {
+  if (!v || v->is_null())
+    return 0;
+  if (v->is_number_unsigned() || v->is_number_integer()) {
+    auto n = parse_u64_val(*v);
+    if (!n)
+      throw Problem(ErrorCode::Invalid, "invalid uint16 field: mods");
+    return uint16_t(*n);
+  }
+  uint16_t out = 0;
+  auto one = [&](std::string s) {
+    s = lower_ascii(trim_sv(s));
+    if (s == "shift")
+      out |= GHOSTTY_MODS_SHIFT;
+    else if (s == "ctrl" || s == "control")
+      out |= GHOSTTY_MODS_CTRL;
+    else if (s == "alt" || s == "meta" || s == "option")
+      out |= GHOSTTY_MODS_ALT;
+    else if (s == "super" || s == "cmd")
+      out |= GHOSTTY_MODS_SUPER;
+    else if (!s.empty())
+      throw Problem(ErrorCode::Invalid, "unknown modifier: " + s);
+  };
+  if (v->is_array()) {
+    for (const auto &x : *v) {
+      if (!x.is_string())
+        throw Problem(ErrorCode::Invalid, "mods array elements must be strings");
+      one(x.get<std::string>());
+    }
+    return out;
+  }
+  if (v->is_string()) {
+    if (auto num = parse_u64_val(*v))
+      return uint16_t(*num);
+    const auto &s = v->get_ref<const std::string &>();
+    size_t start = 0;
+    while (start <= s.size()) {
+      size_t sep = s.find_first_of("+,", start);
+      one(s.substr(start, sep == s.npos ? s.npos : sep - start));
+      if (sep == s.npos)
+        break;
+      start = sep + 1;
+    }
+    return out;
+  }
+  throw Problem(ErrorCode::Invalid, "invalid mods field");
+}
+
 Json json_labels(const std::vector<Label> &labels) {
   Json arr = Json::array();
   for (const auto &l : labels)
@@ -1373,6 +1515,19 @@ struct WsV2Server::Impl {
     Generation last_sent{};
   };
 
+  struct RemoteAttachedTerm {
+    bool binary_frames{false};
+  };
+
+  struct PeerBinding {
+    uint64_t peer_cookie{};
+    std::string peer_id;
+    uint64_t next_req_id{1};
+    bool has_lifecycle_events{false};
+    std::map<SessionId, RemoteAttachedTerm> attached;
+    std::map<uint64_t, SessionId> pending_attach_reqs;
+  };
+
   struct Client {
     Fd sock;
     uint64_t cookie{};
@@ -1397,6 +1552,7 @@ struct WsV2Server::Impl {
     std::map<SessionId, AttachedTerm> attached;
     std::set<SessionId> pending_frames;
     uint64_t last_frame_ms{};
+    std::map<std::string, PeerBinding> peer_bindings;
   };
 
   int ep{-1};
@@ -1409,6 +1565,7 @@ struct WsV2Server::Impl {
   std::string bound_tcp_addr;
   MeshTlsContext tls_ctx;
   uint64_t next_cookie{1};
+  uint64_t next_peer_cookie{kWsV2FleetCookieBase + 1};
   std::map<int, Client> clients;
   bool in_client_dispatch{false};
 
@@ -1434,6 +1591,23 @@ struct WsV2Server::Impl {
 
   std::string local_host_id() const {
     return host.peer_id ? host.peer_id() : std::string("local");
+  }
+
+  std::string resolve_peer_id(const std::string &target) const {
+    if (!host.list_fleet_peers)
+      return target;
+    std::string trimmed = trim_sv(target);
+    auto listing = host.list_fleet_peers();
+    for (const auto &p : listing.peers) {
+      if (p.id == trimmed)
+        return p.id;
+    }
+    std::string needle = lower_ascii(trimmed);
+    for (const auto &p : listing.peers) {
+      if (lower_ascii(p.id) == needle || lower_ascii(p.label) == needle)
+        return p.id;
+    }
+    return target;
   }
 
   void audit(const CallerContext &ctx, std::string_view target_host,
@@ -1498,6 +1672,7 @@ struct WsV2Server::Impl {
 
   ~Impl() {
     for (auto &[fd, c] : clients) {
+      cleanup_client_peers(c);
       if (ep >= 0 && fd >= 0)
         epoll_ctl(ep, EPOLL_CTL_DEL, fd, nullptr);
     }
@@ -1900,6 +2075,176 @@ struct WsV2Server::Impl {
     send_json(it->second, resp);
   }
 
+  void cleanup_client_peers(Client &c) {
+    if (c.peer_bindings.empty())
+      return;
+    std::vector<uint64_t> cookies;
+    cookies.reserve(c.peer_bindings.size());
+    for (const auto &[_, pb] : c.peer_bindings)
+      cookies.push_back(pb.peer_cookie);
+    c.peer_bindings.clear();
+    if (host.unbind_peer_client) {
+      for (uint64_t pc : cookies)
+        host.unbind_peer_client(pc);
+    }
+  }
+
+  void handle_peer_closed(int cfd, uint64_t client_cookie,
+                          const std::string &peer_id, uint64_t peer_cookie) {
+    auto cit = clients.find(cfd);
+    if (cit == clients.end() || cit->second.cookie != client_cookie)
+      return;
+    auto pit = cit->second.peer_bindings.find(peer_id);
+    if (pit != cit->second.peer_bindings.end() &&
+        pit->second.peer_cookie == peer_cookie) {
+      cit->second.peer_bindings.erase(pit);
+    }
+  }
+
+  void handle_peer_packet(int cfd, uint64_t client_cookie,
+                          const std::string &peer_id, uint64_t peer_cookie,
+                          const std::shared_ptr<const Bytes> &blob) {
+    auto cit = clients.find(cfd);
+    if (cit == clients.end() || cit->second.cookie != client_cookie)
+      return;
+    Client &c = cit->second;
+    if (!c.upgraded || c.drop || c.closing)
+      return;
+    auto pit = c.peer_bindings.find(peer_id);
+    if (pit == c.peer_bindings.end() || pit->second.peer_cookie != peer_cookie)
+      return;
+    PeerBinding &pb = pit->second;
+
+    if (!blob || blob->size() < 4)
+      return;
+    Packet pkt;
+    try {
+      auto span = std::span<const uint8_t>(blob->data(), blob->size());
+      uint32_t sz = payload_size(span);
+      if (span.size() < 4 + sz)
+        return;
+      pkt = decode(span.subspan(4, sz));
+    } catch (const std::exception &) {
+      return;
+    }
+
+    if (const auto *sc = std::get_if<ServerCapabilities>(&pkt.message)) {
+      pb.has_lifecycle_events =
+          (sc->capabilities & WireCapLifecycleEvents) != 0;
+      return;
+    }
+
+    if (std::holds_alternative<ErrorResponse>(pkt.message)) {
+      if (pkt.request_id.value != 0) {
+        if (auto rit = pb.pending_attach_reqs.find(pkt.request_id.value);
+            rit != pb.pending_attach_reqs.end()) {
+          pb.attached.erase(rit->second);
+          pb.pending_attach_reqs.erase(rit);
+        }
+      }
+      return;
+    }
+
+    if (!allows_host(c.caller, peer_id))
+      return;
+
+    // Terminal frames (both initial TerminalAttach snapshot replies and live pushes)
+    std::optional<TerminalFrame> unpacked;
+    const TerminalFrame *tf = std::get_if<TerminalFrame>(&pkt.message);
+    if (!tf) {
+      if (const auto *cf = std::get_if<CompactTerminalFrame>(&pkt.message)) {
+        unpacked = unpack_frame(*cf);
+        tf = &(*unpacked);
+      }
+    }
+    if (tf) {
+      if (pkt.request_id.value != 0)
+        pb.pending_attach_reqs.erase(pkt.request_id.value);
+      if (!has_scopes(c.caller, Scope::TermRead))
+        return;
+      if (!allows_session(c.caller, tf->session_id.value, std::nullopt))
+        return;
+      auto ait = pb.attached.find(tf->session_id);
+      if (ait == pb.attached.end())
+        return;
+      if (ait->second.binary_frames) {
+        Bytes payload = encode_s2f2_frame(*tf);
+        auto ws_blob =
+            std::make_shared<const Bytes>(build_ws_frame(0x2, payload));
+        queue_raw(c, std::move(ws_blob));
+      } else {
+        uint64_t cur = host.current_cursor ? host.current_cursor() : 0;
+        send_json(c, make_event_envelope("terminal.frame", cur, peer_id,
+                                         json_terminal_frame(*tf)));
+      }
+      cleanup_dropped();
+      return;
+    }
+
+    // Only forward push events (request_id == 0) beyond this point.
+    if (pkt.request_id.value != 0)
+      return;
+
+    uint64_t cur = host.current_cursor ? host.current_cursor() : 0;
+    if (const auto *ex = std::get_if<TerminalExited>(&pkt.message)) {
+      if (pb.has_lifecycle_events)
+        return;
+      if (!has_scopes(c.caller, Scope::TermMeta))
+        return;
+      if (!allows_session(c.caller, ex->session_id.value, std::nullopt))
+        return;
+      int32_t exit_status =
+          ex->term_signal ? (128 + ex->term_signal) : ex->exit_code;
+      Json payload{
+          {"session_id", u64_str(ex->session_id.value)},
+          {"exit_status", exit_status},
+          {"exit_code", ex->exit_code},
+          {"term_signal", ex->term_signal},
+          {"cause", "exited"},
+      };
+      send_json(c, make_event_envelope("terminal.exited", cur, peer_id,
+                                       std::move(payload)));
+      cleanup_dropped();
+      return;
+    }
+
+    auto translated = translate_message_to_event(pkt.message);
+    if (!translated)
+      return;
+    if (!has_scopes(c.caller, translated->required_scope))
+      return;
+
+    bool constrained = !c.caller.allowed_space_ids.empty() ||
+                       !c.caller.allowed_session_ids.empty();
+    if (const auto *ws_ev = std::get_if<WorkspaceStateUpdated>(&pkt.message)) {
+      if (constrained) {
+        translated->payload =
+            json_workspace(filter_workspace_for_caller(ws_ev->state, c.caller));
+      }
+      translated->payload["host"] = peer_id;
+    } else if (const auto *lc =
+                   std::get_if<TerminalLifecycleEvent>(&pkt.message)) {
+      if (lc->kind == TerminalLifecycleKind::Removed)
+        pb.attached.erase(lc->session_id);
+      if (constrained &&
+          !allows_session(c.caller, lc->session_id.value, std::nullopt))
+        return;
+    } else if (const auto *st =
+                   std::get_if<TerminalStatusUpdate>(&pkt.message)) {
+      if (constrained &&
+          !allows_session(c.caller, st->session_id.value, std::nullopt))
+        return;
+    } else if (const auto *po = std::get_if<PromptOpened>(&pkt.message)) {
+      if (constrained && po->session_id.value &&
+          !allows_session(c.caller, po->session_id.value, std::nullopt))
+        return;
+    }
+
+    send_json(c, make_event_envelope(translated->name, cur, peer_id,
+                                     std::move(translated->payload)));
+    cleanup_dropped();
+  }
+
   void handle_request(Client &c, const std::string &text) {
     Json req = Json::parse(text, nullptr, false);
     if (!req.is_object()) {
@@ -1927,7 +2272,8 @@ struct WsV2Server::Impl {
     else if (req_id.is_string())
       call_ctx.op_id = req_id.get<std::string>();
 
-    std::string eff_host = remote_host ? target_host : local_host_id();
+    std::string eff_host =
+        remote_host ? resolve_peer_id(target_host) : local_host_id();
     OpSpec op_spec{};
     try {
       op_spec = authorize_ws_v2_method(call_ctx, method, remote_host);
@@ -2095,11 +2441,17 @@ struct WsV2Server::Impl {
 
       if (method == "workspace.get") {
         enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
-        dispatch_msg(WorkspaceGet{}, [call_ctx](const Message &reply) -> Json {
-          if (const auto *ws = std::get_if<WorkspaceState>(&reply))
-            return json_workspace(filter_workspace_for_caller(*ws, call_ctx));
-          throw Problem(ErrorCode::Io, "unexpected reply for workspace.get");
-        });
+        dispatch_msg(WorkspaceGet{},
+                     [call_ctx, eff_host](const Message &reply) -> Json {
+                       if (const auto *ws = std::get_if<WorkspaceState>(&reply)) {
+                         Json j = json_workspace(
+                             filter_workspace_for_caller(*ws, call_ctx));
+                         j["host"] = eff_host;
+                         return j;
+                       }
+                       throw Problem(ErrorCode::Io,
+                                     "unexpected reply for workspace.get");
+                     });
         return;
       }
 
@@ -2766,23 +3118,33 @@ struct WsV2Server::Impl {
             if (!allows_session(call_ctx, ti.summary.session_id.value,
                                 owning_sp))
               continue;
-            arr.push_back(json_terminal_info(ti));
+            Json entry = json_terminal_info(ti);
+            entry["host"] = eff_host;
+            arr.push_back(std::move(entry));
           }
-          send_json(c, make_ok_response(req_id, {{"terminals", std::move(arr)}}));
+          send_json(c, make_ok_response(
+                           req_id,
+                           {{"host", eff_host}, {"terminals", std::move(arr)}}));
           return;
         }
-        dispatch_msg(TerminalList{}, [call_ctx](const Message &reply) -> Json {
-          if (const auto *tl = std::get_if<TerminalListing>(&reply)) {
-            Json arr = Json::array();
-            for (const auto &s : tl->terminals) {
-              if (!allows_session(call_ctx, s.session_id.value, std::nullopt))
-                continue;
-              arr.push_back(json_terminal_summary(s));
-            }
-            return {{"terminals", std::move(arr)}};
-          }
-          throw Problem(ErrorCode::Io, "unexpected reply for terminal.list");
-        });
+        dispatch_msg(TerminalList{},
+                     [call_ctx, eff_host](const Message &reply) -> Json {
+                       if (const auto *tl = std::get_if<TerminalListing>(&reply)) {
+                         Json arr = Json::array();
+                         for (const auto &s : tl->terminals) {
+                           if (!allows_session(call_ctx, s.session_id.value,
+                                               std::nullopt))
+                             continue;
+                           Json entry = json_terminal_summary(s);
+                           entry["host"] = eff_host;
+                           arr.push_back(std::move(entry));
+                         }
+                         return {{"host", eff_host},
+                                 {"terminals", std::move(arr)}};
+                       }
+                       throw Problem(ErrorCode::Io,
+                                     "unexpected reply for terminal.list");
+                     });
         return;
       }
 
@@ -2828,10 +3190,86 @@ struct WsV2Server::Impl {
                         !lookup_param(req, "cols")->is_null();
         bool has_rows = lookup_param(req, "rows") != nullptr &&
                         !lookup_param(req, "rows")->is_null();
+        std::string sizing_policy = req_str(req, "sizing_policy", "");
         if (remote_host) {
-          send_json(c, make_err_response(
-                           req_id, "unsupported",
-                           "remote terminal.attach streaming not enabled yet"));
+          if (!host.bind_peer_client || !host.forward_peer_packet)
+            throw Problem(ErrorCode::Io, "fleet peer streaming unavailable");
+          bool want_resize =
+              has_cols && has_rows && (sizing_policy == "follow-active");
+          uint16_t resize_cols = 0;
+          uint16_t resize_rows = 0;
+          uint16_t cell_w = 0;
+          uint16_t cell_h = 0;
+          if (want_resize) {
+            if (!has_scopes(call_ctx, Scope::TermWrite))
+              throw PermissionDenied(
+                  "permission_denied: missing scope [term:write] for resize in terminal.attach");
+            resize_cols =
+                uint16_t(std::clamp<uint64_t>(req_u64(req, "cols"), 1, 1000));
+            resize_rows =
+                uint16_t(std::clamp<uint64_t>(req_u64(req, "rows"), 1, 500));
+            cell_w = uint16_t(req_u64(req, "cell_w_px", 0));
+            cell_h = uint16_t(req_u64(req, "cell_h_px", 0));
+          }
+
+          auto pit = c.peer_bindings.find(eff_host);
+          if (pit == c.peer_bindings.end()) {
+            uint64_t pcookie = next_peer_cookie++;
+            auto send_fn = [this, cfd, cookie, eff_host,
+                            pcookie](std::shared_ptr<const Bytes> blob) {
+              handle_peer_packet(cfd, cookie, eff_host, pcookie, blob);
+            };
+            auto close_fn = [this, cfd, cookie, eff_host,
+                             pcookie](std::string) {
+              handle_peer_closed(cfd, cookie, eff_host, pcookie);
+            };
+            host.bind_peer_client(pcookie, eff_host, std::move(send_fn),
+                                  std::move(close_fn));
+            PeerBinding pb;
+            pb.peer_cookie = pcookie;
+            pb.peer_id = eff_host;
+            auto [inserted_it, _] =
+                c.peer_bindings.emplace(eff_host, std::move(pb));
+            uint64_t hello_rid = inserted_it->second.next_req_id++;
+            uint64_t neg_rid = inserted_it->second.next_req_id++;
+            host.forward_peer_packet(
+                pcookie, Packet{RequestId{hello_rid},
+                                Hello{lifecycle_server_revision, "side2-ws-v2"}});
+            host.forward_peer_packet(
+                pcookie,
+                Packet{RequestId{neg_rid},
+                       ClientNegotiate{WireCapLifecycleEvents, 16, 0, 0}});
+            pit = c.peer_bindings.find(eff_host);
+            if (pit == c.peer_bindings.end())
+              throw Problem(ErrorCode::Io, "peer disconnected during bind");
+          }
+
+          uint64_t pcookie = pit->second.peer_cookie;
+          uint64_t att_rid = pit->second.next_req_id++;
+          pit->second.attached[sid] = RemoteAttachedTerm{binary_frames};
+          pit->second.pending_attach_reqs[att_rid] = sid;
+
+          if (want_resize) {
+            host.forward_peer_packet(
+                pcookie,
+                Packet{RequestId{0},
+                       TerminalResize{sid, resize_cols, resize_rows, cell_w,
+                                      cell_h}});
+          }
+          host.forward_peer_packet(
+              pcookie,
+              Packet{RequestId{att_rid}, TerminalAttach{sid, Generation{0}}});
+          if (!c.peer_bindings.contains(eff_host))
+            throw Problem(ErrorCode::Io, "peer disconnected during attach");
+
+          audit(call_ctx, eff_host, method, scope_text, audit_target, "allow",
+                "ok");
+          send_json(c, make_ok_response(
+                           req_id,
+                           {{"session_id", u64_str(sid.value)},
+                            {"host", eff_host},
+                            {"attached", true},
+                            {"binary_frames", binary_frames}}));
           return;
         }
         if (host.ensure_session_recovered)
@@ -2857,6 +3295,8 @@ struct WsV2Server::Impl {
         send_json(c, make_ok_response(
                          req_id,
                          {{"session_id", u64_str(sid.value)},
+                          {"host", eff_host},
+                          {"attached", true},
                           {"cols", frame.cols},
                           {"rows", frame.rows},
                           {"generation", u64_str(frame.generation.value)},
@@ -2869,10 +3309,28 @@ struct WsV2Server::Impl {
 
       if (method == "terminal.detach") {
         SessionId sid{req_u64(req, "session_id")};
+        if (remote_host) {
+          check_session_access(sid);
+          if (auto pit = c.peer_bindings.find(eff_host);
+              pit != c.peer_bindings.end()) {
+            uint64_t pcookie = pit->second.peer_cookie;
+            pit->second.attached.erase(sid);
+            if (host.forward_peer_packet) {
+              host.forward_peer_packet(
+                  pcookie, Packet{RequestId{0}, TerminalDetach{sid}});
+            }
+          }
+          send_json(c, make_ok_response(req_id,
+                                        {{"session_id", u64_str(sid.value)},
+                                         {"host", eff_host},
+                                         {"detached", true}}));
+          return;
+        }
         c.attached.erase(sid);
         c.pending_frames.erase(sid);
         send_json(c, make_ok_response(req_id,
                                       {{"session_id", u64_str(sid.value)},
+                                       {"host", eff_host},
                                        {"detached", true}}));
         return;
       }
@@ -2898,10 +3356,32 @@ struct WsV2Server::Impl {
         TerminalKeyEvent ke;
         ke.session_id = SessionId{req_u64(req, "session_id")};
         check_session_access(ke.session_id);
-        ke.key = uint32_t(req_u64(req, "key", 0));
         ke.action = uint8_t(req_u64(req, "action", 1));
-        ke.mods = uint16_t(req_u64(req, "mods", 0));
+        ke.mods = parse_key_mods(lookup_param(req, "mods"));
         ke.utf8 = req_str(req, "utf8", "");
+        const Json *key_v = lookup_param(req, "key");
+        if (!key_v || key_v->is_null()) {
+          ke.key = 0;
+        } else if (key_v->is_number_unsigned() || key_v->is_number_integer()) {
+          auto parsed = parse_u64_val(*key_v);
+          if (!parsed)
+            throw Problem(ErrorCode::Invalid, "invalid uint32 field: key");
+          ke.key = uint32_t(*parsed);
+        } else if (key_v->is_string()) {
+          const auto &s = key_v->get_ref<const std::string &>();
+          auto k = key_spec(s, (ke.mods & GHOSTTY_MODS_SHIFT) != 0);
+          if (k.ok) {
+            ke.key = k.key;
+            if (ke.utf8.empty())
+              ke.utf8 = std::move(k.utf8);
+          } else if (auto num = parse_u64_val(*key_v)) {
+            ke.key = uint32_t(*num);
+          } else {
+            throw Problem(ErrorCode::Invalid, "unknown key: " + s);
+          }
+        } else {
+          throw Problem(ErrorCode::Invalid, "invalid key field");
+        }
         SessionId sid = ke.session_id;
         dispatch_msg(std::move(ke), [sid](const Message &) -> Json {
           return {{"session_id", u64_str(sid.value)}};
@@ -2995,13 +3475,15 @@ struct WsV2Server::Impl {
         sr.start_row = uint32_t(req_u64(req, "start_row", 0));
         sr.max_rows = uint32_t(std::clamp<uint64_t>(
             req_u64(req, "max_rows", 200), 1, 10000));
-        dispatch_msg(std::move(sr), [](const Message &reply) -> Json {
+        uint32_t start_row = sr.start_row;
+        dispatch_msg(std::move(sr), [start_row](const Message &reply) -> Json {
           if (const auto *rows = std::get_if<ScrollbackRows>(&reply)) {
             Json out_rows = Json::array();
             for (const auto &r : rows->rows)
               out_rows.push_back({{"y", r.y}, {"text", row_plain_text(r)}});
             return {
                 {"session_id", u64_str(rows->session_id.value)},
+                {"start_row", start_row},
                 {"total", u64_str(rows->total)},
                 {"rows", std::move(out_rows)},
             };
@@ -4506,6 +4988,7 @@ struct WsV2Server::Impl {
       return;
     for (auto it = clients.begin(); it != clients.end();) {
       if (it->second.drop) {
+        cleanup_client_peers(it->second);
         cleanup_client_transcripts(it->second.cookie);
         if (ep >= 0 && it->first >= 0)
           epoll_ctl(ep, EPOLL_CTL_DEL, it->first, nullptr);
