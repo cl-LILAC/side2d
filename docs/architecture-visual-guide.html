@@ -801,16 +801,15 @@ Safe argv only:  claude --resume &lt;id&gt; | codex resume &lt;id&gt; | agy --re
   <!-- TAB 6: FLEET & CLI CHEAT SHEET -->
   <section id="tab-ops" class="panel">
     <div class="card">
-      <h2>Live Fleet Status (Release <code>662e767df871</code> · Zero LuaJIT · Flat Shells · mTLS 1.3 Mesh + CADRLET v2)</h2>
+      <h2>Live Fleet Status (Release <code>662e767df871</code> · Zero LuaJIT · Flat Shells · 4-Node mTLS 1.3 Mesh + CADRLET v2)</h2>
       <table class="clean">
         <thead><tr><th>Host</th><th>Release / Role</th><th>Holders</th><th>Mesh / Transport</th><th>Ed25519 Peer ID / Notes</th></tr></thead>
         <tbody>
-          <tr><td><strong>steam-machine1</strong></td><td><code>662e767df871</code></td><td>4 / 4 live</td><td>mTLS <code>:8784</code> · v2 <code>:8786</code></td><td><code>peer-c33a34103b3b4274</code> · 2 peers paired, live <code>--self-check</code> OK, flat tabs verified, Familiar active</td></tr>
-          <tr><td><strong>chungus2</strong></td><td><code>662e767df871</code></td><td>4 / 4 live</td><td>mTLS <code>:8784</code> · v2 <code>:8786</code></td><td><code>peer-a2a8d7875a1b5a83</code> · 2 peers paired, LAN 6 ms RTT, <code>mesh ping</code> OK, <code>eager</code> recovery</td></tr>
-          <tr><td><strong>pop-os</strong></td><td><code>662e767df871</code></td><td>1 / 1 live</td><td>mTLS <code>:8784</code> · v2 <code>:8786</code></td><td><code>peer-ff206f0ec3ea7631</code> · 2 peers paired, LAN 7 ms RTT, <code>mesh ping</code> OK, static builder host</td></tr>
-          <tr><td><strong>cadrlet (Eee PC 900A)</strong></td><td><code>cadrlet 99a8042</code> (ELF32 client)</td><td>client-only</td><td><code>side2.v2</code> LAN + Tailscale</td><td>Scoped Bearer token <code>068da84fa427</code> (<code>workspace:*,term:*,transcript:read,prompt:*,fleet:*</code>), live <code>101</code> verified on LAN &amp; Tailscale</td></tr>
-          <tr><td><strong>z13-lilac</strong></td><td><em>pending sshd</em></td><td>—</td><td>—</td><td><code>192.168.1.146:22</code> returning <code>Connection refused</code> (ready to onboard as soon as sshd is up)</td></tr>
-          <tr><td><strong>bazzite</strong></td><td><em>deferred</em></td><td>—</td><td>—</td><td>Suspect Switchyard reservation <code>554e1252...</code> (awaiting operator attestation)</td></tr>
+          <tr><td><strong>steam-machine1</strong></td><td><code>662e767df871</code></td><td>1 / 1 live</td><td>mTLS <code>:8784</code> · v2 <code>:8786</code></td><td><code>peer-c33a34103b3b4274</code> · 3 peers paired (<code>K4</code>), <code>eager</code> recovery, Familiar active, clean slate</td></tr>
+          <tr><td><strong>chungus2</strong></td><td><code>662e767df871</code></td><td>0 / 0 live</td><td>mTLS <code>:8784</code> · v2 <code>:8786</code></td><td><code>peer-a2a8d7875a1b5a83</code> · 3 peers paired (<code>K4</code>), LAN 3 ms RTT, <code>eager</code> recovery, clean slate</td></tr>
+          <tr><td><strong>pop-os</strong></td><td><code>662e767df871</code></td><td>0 / 0 live</td><td>mTLS <code>:8784</code> · v2 <code>:8786</code></td><td><code>peer-ff206f0ec3ea7631</code> · 3 peers paired (<code>K4</code>), LAN 4 ms RTT, <code>eager</code> recovery, clean slate</td></tr>
+          <tr><td><strong>z13-lilac</strong></td><td><code>662e767df871</code></td><td>0 / 0 live</td><td>mTLS <code>:8784</code> · v2 <code>:8786</code></td><td><code>peer-32f96b658f8281b3</code> · 3 peers paired (<code>K4</code>), LAN 6 ms RTT, user <code>cl-init</code> (<code>50-side2d.lisp</code>), clean slate</td></tr>
+          <tr><td><strong>cadrlet (Eee PC 900A)</strong></td><td><code>cadrlet 99a8042</code> (ELF32 client)</td><td>client-only</td><td><code>side2.v2</code> LAN + Tailscale</td><td>Scoped Bearer token <code>068da84fa427</code> (<code>workspace:*,term:*,transcript:read,prompt:*,fleet:*</code>), live <code>101</code> verified</td></tr>
         </tbody>
       </table>
     </div>
