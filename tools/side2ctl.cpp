@@ -164,6 +164,7 @@ void usage() {
       "[--config-path PATH]\n"
       "  register-session <session_id> --harness <name> --external-id <id> "
       "[--cwd DIR]\n"
+      "  recover-sessions [--status] [--session <id>] [--json]\n"
       "  fleet [list [--json] | reconnect <id>]\n"
       "  token issue <label> --scopes <csv> [--space <name-or-id>] "
       "[--session <id>] [--host <id>] [--ttl <dur>] [--v1-only] [--json]\n"
@@ -1299,6 +1300,66 @@ int main(int argc, char **argv) {
         return 0;
       }
       usage();
+    }
+    if (cmd == "recover-sessions") {
+      std::string ws_sock = derive_ws_unix_path(path, ws_sock_override);
+      bool dry_run = false;
+      bool json_out = false;
+      std::optional<uint64_t> session_id;
+      while (i < argc) {
+        std::string a = argv[i++];
+        if (a == "--status" || a == "--dry-run")
+          dry_run = true;
+        else if (a == "--json")
+          json_out = true;
+        else if (a == "--session" && i < argc)
+          session_id = std::stoull(argv[i++]);
+        else if (a.starts_with("--session="))
+          session_id = std::stoull(a.substr(10));
+        else if (a == "--ws-socket" && i < argc)
+          ws_sock = argv[i++];
+        else
+          throw std::runtime_error("unknown recover-sessions option: " + a);
+      }
+      nlohmann::json params = nlohmann::json::object();
+      params["dry_run"] = dry_run;
+      if (session_id)
+        params["session_id"] = *session_id;
+      auto res = ws_v2_call(ws_sock, "workspace.recover_sessions", params);
+      if (json_out) {
+        std::cout << res.dump(2) << '\n';
+      } else {
+        const auto &pending = res["pending"];
+        const auto &recovered = res["recovered"];
+        const auto &failed = res["failed"];
+        std::cout << "mode=" << res.value("mode", "unknown")
+                  << " pending=" << (pending.is_array() ? pending.size() : 0)
+                  << " recovered="
+                  << (recovered.is_array() ? recovered.size() : 0)
+                  << " failed=" << (failed.is_array() ? failed.size() : 0)
+                  << '\n';
+        auto print_list = [](const char *tag, const nlohmann::json &arr) {
+          if (!arr.is_array())
+            return;
+          for (const auto &item : arr) {
+            std::cout << tag << "\tsession=" << item.value("session_id", "")
+                      << "\tharness=" << item.value("harness", "")
+                      << "\texternal_id="
+                      << item.value("external_session_id", "")
+                      << "\tpane=" << item.value("pane_name", "")
+                      << "\tcwd=" << item.value("cwd", "");
+            if (item.contains("error") && item["error"].is_string() &&
+                !item["error"].get<std::string>().empty()) {
+              std::cout << "\terror=" << item["error"].get<std::string>();
+            }
+            std::cout << '\n';
+          }
+        };
+        print_list("pending", pending);
+        print_list("recovered", recovered);
+        print_list("failed", failed);
+      }
+      return 0;
     }
     if (cmd == "token") {
       if (i >= argc)

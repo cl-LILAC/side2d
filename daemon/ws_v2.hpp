@@ -4,6 +4,7 @@
 #include "daemon/crypto.hpp"
 #include "daemon/mesh_config.hpp"
 #include "daemon/ops.hpp"
+#include "daemon/reboot_recovery.hpp"
 #include "daemon/release.hpp"
 #include "shared/io.hpp"
 #include "shared/protocol.hpp"
@@ -51,6 +52,9 @@ struct WsV2Host {
       dispatch_fleet;
   std::function<TerminalFrame(SessionId, Generation)> snapshot_terminal;
   std::function<std::optional<TerminalSummary>(SessionId)> terminal_summary;
+  std::function<bool(SessionId)> ensure_session_recovered;
+  std::function<RebootRecoveryStatus(std::optional<SessionId>, bool dry_run)>
+      recover_sessions;
   std::function<void(SessionId, int sig)> signal_terminal;
   std::function<WsV2ResumeResult(uint64_t req_epoch, uint64_t req_cursor)>
       resume_ring;

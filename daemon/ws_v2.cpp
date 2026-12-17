@@ -2078,6 +2078,96 @@ struct WsV2Server::Impl {
         return;
       }
 
+      if (method == "workspace.recover_sessions") {
+        if (remote_host) {
+          send_json(c, make_err_response(
+                           req_id, "unsupported",
+                           "remote workspace.recover_sessions is not supported"));
+          return;
+        }
+        if (!host.recover_sessions)
+          throw Problem(ErrorCode::Io, "reboot recovery unavailable");
+        std::optional<SessionId> target_sid;
+        if (const Json *sv = lookup_param(req, "session_id");
+            sv && !sv->is_null()) {
+          uint64_t raw = req_u64(req, "session_id");
+          if (raw == 0)
+            throw Problem(ErrorCode::Invalid, "session_id must be non-zero");
+          target_sid = SessionId{raw};
+          check_session_access(*target_sid);
+        } else {
+          enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
+        }
+        bool dry_run = req_bool(req, "dry_run", false);
+        if (!target_sid && !dry_run &&
+            (!call_ctx.allowed_space_ids.empty() ||
+             !call_ctx.allowed_session_ids.empty())) {
+          throw PermissionDenied(
+              "permission_denied: constrained token must specify session_id for workspace.recover_sessions");
+        }
+        auto st = host.recover_sessions(target_sid, dry_run);
+        auto filter_sid = [&](SessionId sid, SpaceId spid) {
+          return allows_session(call_ctx, sid.value,
+                                spid.value ? std::optional<uint64_t>(spid.value)
+                                           : std::nullopt);
+        };
+        Json pending = Json::array();
+        for (const auto &p : st.pending) {
+          if (!filter_sid(p.session_id, p.space_id))
+            continue;
+          pending.push_back({
+              {"session_id", u64_str(p.session_id.value)},
+              {"space_id", u64_str(p.space_id.value)},
+              {"tab_id", u64_str(p.tab_id.value)},
+              {"pane_name", p.pane_name},
+              {"template_name", p.template_name},
+              {"harness", p.harness},
+              {"external_session_id", p.external_session_id},
+              {"cwd", p.cwd},
+          });
+        }
+        Json recovered = Json::array();
+        for (const auto &r : st.recovered) {
+          if (!filter_sid(r.session_id, r.space_id))
+            continue;
+          recovered.push_back({
+              {"session_id", u64_str(r.session_id.value)},
+              {"space_id", u64_str(r.space_id.value)},
+              {"tab_id", u64_str(r.tab_id.value)},
+              {"pane_name", r.pane_name},
+              {"template_name", r.template_name},
+              {"harness", r.harness},
+              {"external_session_id", r.external_session_id},
+              {"cwd", r.cwd},
+          });
+        }
+        Json failed = Json::array();
+        for (const auto &f : st.failed) {
+          if (!filter_sid(f.session_id, f.space_id))
+            continue;
+          failed.push_back({
+              {"session_id", u64_str(f.session_id.value)},
+              {"space_id", u64_str(f.space_id.value)},
+              {"tab_id", u64_str(f.tab_id.value)},
+              {"pane_name", f.pane_name},
+              {"template_name", f.template_name},
+              {"harness", f.harness},
+              {"external_session_id", f.external_session_id},
+              {"cwd", f.cwd},
+              {"error", f.error},
+          });
+        }
+        audit(call_ctx, eff_host, method, scope_text, audit_target, "allow",
+              "ok");
+        send_json(c, make_ok_response(
+                         req_id,
+                         {{"mode", reboot_recovery_mode_str(st.mode)},
+                          {"pending", std::move(pending)},
+                          {"recovered", std::move(recovered)},
+                          {"failed", std::move(failed)}}));
+        return;
+      }
+
       if (method == "space.create") {
         enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
         if (!call_ctx.allowed_space_ids.empty()) {
@@ -2330,6 +2420,14 @@ struct WsV2Server::Impl {
                         !lookup_param(req, "cols")->is_null();
         bool has_rows = lookup_param(req, "rows") != nullptr &&
                         !lookup_param(req, "rows")->is_null();
+        if (remote_host) {
+          send_json(c, make_err_response(
+                           req_id, "unsupported",
+                           "remote terminal.attach streaming not enabled yet"));
+          return;
+        }
+        if (host.ensure_session_recovered)
+          (void)host.ensure_session_recovered(sid);
         if (has_cols && has_rows) {
           if (!has_scopes(call_ctx, Scope::TermWrite))
             throw PermissionDenied(
@@ -2338,12 +2436,6 @@ struct WsV2Server::Impl {
           uint16_t rows = uint16_t(std::clamp<uint64_t>(req_u64(req, "rows"), 1, 500));
           host.dispatch_local(call_ctx, TerminalResize{sid, cols, rows, 0, 0},
                               [](Message) {});
-        }
-        if (remote_host) {
-          send_json(c, make_err_response(
-                           req_id, "unsupported",
-                           "remote terminal.attach streaming not enabled yet"));
-          return;
         }
         auto summary = host.terminal_summary ? host.terminal_summary(sid)
                                              : std::nullopt;

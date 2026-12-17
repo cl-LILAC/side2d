@@ -13,6 +13,7 @@
 #include "daemon/mesh_server.hpp"
 #include "daemon/ops.hpp"
 #include "daemon/reaper.hpp"
+#include "daemon/reboot_recovery.hpp"
 #include "daemon/release.hpp"
 #include "daemon/search.hpp"
 #include "daemon/store.hpp"
@@ -477,6 +478,12 @@ class Server {
   bool ws_v2_tls{false};
   bool use_holders{true};
   ReapConfig reap_cfg;
+  RebootRecoveryConfig recovery_cfg;
+  std::deque<PendingSessionRecovery> pending_recoveries;
+  std::vector<SessionRecoveryRecord> recovered_sessions;
+  std::vector<SessionRecoveryRecord> failed_recoveries;
+  size_t auto_recovered_count{0};
+  uint64_t next_recovery_ms{0};
   Fd socket_lock, listener, loop, signals;
   Activity activity;
   bool bound{}, running{true};
@@ -1454,6 +1461,8 @@ class Server {
           } else if constexpr (std::is_same_v<T, TerminalList>)
             return TerminalListing{list()};
           else if constexpr (std::is_same_v<T, TerminalAttach>) {
+            if (!terminals.contains(m.session_id))
+              (void)recover_pending_session(m.session_id);
             auto &t = term(m.session_id);
             if (t.is_held() && t.fd.fd < 0)
               try_reconnect_holder(t);
@@ -1644,6 +1653,7 @@ class Server {
           } else if constexpr (std::is_same_v<T, SpaceDelete>) {
             auto before = referenced_workspace_sessions();
             store.space_delete(m.space_id);
+            prune_unreferenced_pending();
             emit(WorkspaceStateUpdated{store.workspace()});
             emit_detached_terminals(before, "space_deleted");
             return Ack{};
@@ -1660,6 +1670,7 @@ class Server {
             auto before = referenced_workspace_sessions();
             seed_pane_identities(m.nodes);
             auto tab = store.tab_update(m);
+            prune_unreferenced_pending();
             emit(WorkspaceStateUpdated{store.workspace()});
             emit_detached_terminals(before, "pane_detached");
             return tab;
@@ -1670,12 +1681,14 @@ class Server {
           } else if constexpr (std::is_same_v<T, TabClose>) {
             auto before = referenced_workspace_sessions();
             store.tab_close(m.tab_id);
+            prune_unreferenced_pending();
             emit(WorkspaceStateUpdated{store.workspace()});
             emit_detached_terminals(before, "tab_closed");
             return Ack{};
           } else if constexpr (std::is_same_v<T, TabSelect>) {
             auto s = store.tab_select(m);
             emit(WorkspaceStateUpdated{store.workspace()});
+            (void)recover_pending_for_tab(m.tab_id);
             return s;
           } else if constexpr (std::is_same_v<T, TerminalSessionRegister>) {
             if (store.register_terminal_session(m))
@@ -2245,6 +2258,187 @@ class Server {
       }
     }
   }
+  bool spawn_recovered_terminal(const PendingSessionRecovery &rec) {
+    auto record_failure = [&](std::string reason, std::string effective_cwd) {
+      SIDE2_LOG_WARN("recovery",
+                     "reboot_recovery: skipped/failed session "
+                         << rec.session_id.value << " harness=" << rec.harness
+                         << ": " << reason);
+      failed_recoveries.push_back(SessionRecoveryRecord{
+          rec.session_id, rec.space_id, rec.tab_id, rec.pane_name,
+          rec.template_name, rec.harness, rec.external_session_id,
+          std::move(effective_cwd), std::move(reason)});
+      return false;
+    };
+
+    if (terminals.contains(rec.session_id))
+      return false;
+    if (use_holders) {
+      std::string sock_path = state_dir + "/holders/term-" +
+                              std::to_string(rec.session_id.value) + ".sock";
+      struct stat st {};
+      if (lstat(sock_path.c_str(), &st) == 0)
+        return record_failure("preserved holder socket exists on disk",
+                              rec.cwd);
+    }
+    if (terminals.size() >= 128)
+      return record_failure("terminal limit reached", rec.cwd);
+
+    auto argv = build_resume_argv(rec.harness, rec.external_session_id);
+    if (!argv)
+      return record_failure("unsupported harness or invalid external_session_id",
+                            rec.cwd);
+
+    auto effective_cwd = resolve_recovery_cwd(rec.cwd);
+    if (!effective_cwd)
+      return record_failure("working directory unavailable", rec.cwd);
+
+    if (!is_executable_command((*argv)[0]))
+      return record_failure("resume binary not found or not executable: " +
+                                (*argv)[0],
+                            *effective_cwd);
+
+    TerminalCreate create{rec.cols, rec.rows, *effective_cwd, std::move(*argv)};
+    store.reserve_session_id(rec.session_id.value);
+
+    try {
+      std::unique_ptr<HeldTerminal> obj;
+      if (use_holders)
+        obj = HeldTerminal::spawn_held(rec.session_id, create, id, path,
+                                       state_dir + "/holders");
+      else
+        obj = std::make_unique<HeldTerminal>(
+            std::make_unique<Terminal>(rec.session_id, create, id, path));
+      auto &t = *obj;
+      watch(t.fd.fd, EPOLLIN, EPOLL_CTL_ADD);
+      masters.emplace(t.fd.fd, rec.session_id);
+      terminals.emplace(rec.session_id, std::move(obj));
+
+      if (dead_since_ms.erase(rec.session_id) > 0)
+        save_dead_timestamps(state_dir, dead_since_ms);
+
+      auto &probe = probes[rec.session_id];
+      probe.process = inspect_pty_foreground(
+          t.is_held() ? holder_pty_child(t.fd.fd) : t.local_pid());
+      probe.next_probe_ms = now_ms() + 1000;
+      probe.discovered = {{}, rec.harness, rec.external_session_id};
+      probe.launch_cwd = *effective_cwd;
+      try {
+        with_holder_write(
+            t,
+            [&] { t.set_agent_identity(rec.harness, rec.external_session_id); },
+            /*allow_retry_after_io=*/true);
+      } catch (const Problem &) {
+      }
+
+      emit(TerminalStatusUpdate{rec.session_id, false, false, true, -1});
+      emit(TerminalLifecycleEvent{rec.session_id,
+                                  TerminalLifecycleKind::Created, -1,
+                                  store.workspace().workspace_rev,
+                                  "reboot_recovery"});
+      publish_agent(t);
+
+      recovered_sessions.push_back(SessionRecoveryRecord{
+          rec.session_id, rec.space_id, rec.tab_id, rec.pane_name,
+          rec.template_name, rec.harness, rec.external_session_id,
+          *effective_cwd, {}});
+      SIDE2_LOG_INFO("recovery",
+                     "reboot_recovery: recovered session "
+                         << rec.session_id.value
+                         << " harness=" << rec.harness
+                         << " pane=" << rec.pane_name
+                         << " cwd=" << *effective_cwd);
+      return true;
+    } catch (const std::exception &e) {
+      return record_failure(e.what(), *effective_cwd);
+    }
+  }
+  bool recover_pending_session(SessionId sid) {
+    auto it = std::find_if(
+        pending_recoveries.begin(), pending_recoveries.end(),
+        [&](const PendingSessionRecovery &r) { return r.session_id == sid; });
+    if (it == pending_recoveries.end())
+      return false;
+    auto rec = std::move(*it);
+    pending_recoveries.erase(it);
+    return spawn_recovered_terminal(rec);
+  }
+  size_t recover_pending_for_tab(TabId tab_id) {
+    if (pending_recoveries.empty() || !tab_id.value)
+      return 0;
+    std::set<SessionId> tab_sids;
+    for (const auto &tab : store.workspace().tabs) {
+      if (tab.tab_id != tab_id)
+        continue;
+      for (const auto &node : tab.nodes) {
+        if (!node.is_split && node.kind == PaneKind::Terminal &&
+            node.session_id.value)
+          tab_sids.insert(node.session_id);
+      }
+      break;
+    }
+    std::vector<SessionId> to_recover;
+    for (const auto &r : pending_recoveries) {
+      if (r.tab_id == tab_id || tab_sids.contains(r.session_id))
+        to_recover.push_back(r.session_id);
+    }
+    size_t count = 0;
+    for (SessionId sid : to_recover) {
+      if (recover_pending_session(sid))
+        ++count;
+    }
+    return count;
+  }
+  void recover_all_pending() {
+    while (!pending_recoveries.empty()) {
+      auto rec = std::move(pending_recoveries.front());
+      pending_recoveries.pop_front();
+      (void)spawn_recovered_terminal(rec);
+    }
+    next_recovery_ms = 0;
+  }
+  void prune_unreferenced_pending() {
+    if (pending_recoveries.empty())
+      return;
+    auto referenced = referenced_workspace_sessions();
+    std::erase_if(pending_recoveries, [&](const PendingSessionRecovery &r) {
+      return !referenced.contains(r.session_id);
+    });
+    if (pending_recoveries.empty())
+      next_recovery_ms = 0;
+  }
+  RebootRecoveryStatus reboot_recovery_status() const {
+    RebootRecoveryStatus st;
+    st.mode = recovery_cfg.mode;
+    st.pending.assign(pending_recoveries.begin(), pending_recoveries.end());
+    st.recovered = recovered_sessions;
+    st.failed = failed_recoveries;
+    return st;
+  }
+  void init_reboot_recovery() {
+    if (recovery_cfg.mode == RebootRecoveryMode::Off)
+      return;
+    std::set<SessionId> active;
+    for (const auto &[sid, _] : terminals)
+      active.insert(sid);
+    std::string holders_dir = use_holders ? (state_dir + "/holders") : "";
+    auto candidates = collect_reboot_recovery_candidates(
+        store.workspace(), active, holders_dir);
+    for (auto &cand : candidates)
+      pending_recoveries.push_back(std::move(cand));
+    if (!pending_recoveries.empty()) {
+      SIDE2_LOG_INFO("recovery",
+                     "reboot_recovery: initialized mode="
+                         << reboot_recovery_mode_str(recovery_cfg.mode)
+                         << " pending=" << pending_recoveries.size()
+                         << " stagger_ms=" << recovery_cfg.stagger_ms
+                         << " max_auto=" << recovery_cfg.max_auto);
+      if (recovery_cfg.mode == RebootRecoveryMode::Eager &&
+          recovery_cfg.max_auto > 0) {
+        next_recovery_ms = now_ms() + recovery_cfg.stagger_ms;
+      }
+    }
+  }
 
 public:
   Server(std::string socket_path, std::string state,
@@ -2252,7 +2446,8 @@ public:
          std::string script, bool holders = true, ReapConfig reap = {},
          std::string ws_unix = {}, std::string ws_v2_listen = {},
          bool ws_v2_use_tls = false, std::string mesh_listen = {},
-         UpdatePolicyConfig update_policy = {})
+         UpdatePolicyConfig update_policy = {},
+         RebootRecoveryConfig recovery = {})
       : store(state), auth_store(state), audit_log(state),
         host_identity(
             HostIdentity::load_or_create(state, default_host_label())),
@@ -2266,7 +2461,7 @@ public:
         ws_unix_path(std::move(ws_unix)),
         ws_v2_listen_addr(std::move(ws_v2_listen)),
         mesh_listen_addr(std::move(mesh_listen)), ws_v2_tls(ws_v2_use_tls),
-        use_holders(holders), reap_cfg(reap) {
+        use_holders(holders), reap_cfg(reap), recovery_cfg(recovery) {
     if (update_cfg.config_dir.empty())
       update_cfg.config_dir = default_config_dir();
     if (update_cfg.release_root.empty())
@@ -2485,6 +2680,22 @@ public:
           return std::nullopt;
         return it->second->summary;
       };
+      ws_host.ensure_session_recovered = [this](SessionId sid) -> bool {
+        if (terminals.contains(sid))
+          return true;
+        return recover_pending_session(sid);
+      };
+      ws_host.recover_sessions = [this](std::optional<SessionId> target_sid,
+                                        bool dry_run) {
+        if (!dry_run) {
+          if (target_sid) {
+            (void)recover_pending_session(*target_sid);
+          } else {
+            recover_all_pending();
+          }
+        }
+        return reboot_recovery_status();
+      };
       ws_host.signal_terminal = [this](SessionId sid, int sig) {
         if (sig <= 0 || sig >= NSIG)
           throw Problem(ErrorCode::Invalid, "invalid signal");
@@ -2591,6 +2802,7 @@ public:
     if (reconcile_dead_timestamps(dead_since_ms, reap_candidates(),
                                   wall_now_ms()))
       save_dead_timestamps(state_dir, dead_since_ms);
+    init_reboot_recovery();
     for (auto &s : store.list())
       if (!s.path.empty()) {
         try {
@@ -2643,6 +2855,22 @@ public:
         ws_v2->tick(loop_now);
       if (mesh_server)
         mesh_server->tick(loop_now);
+      if (recovery_cfg.mode == RebootRecoveryMode::Eager &&
+          !pending_recoveries.empty() &&
+          auto_recovered_count < recovery_cfg.max_auto) {
+        if (next_recovery_ms == 0 || loop_now >= next_recovery_ms) {
+          auto rec = std::move(pending_recoveries.front());
+          pending_recoveries.pop_front();
+          ++auto_recovered_count;
+          (void)spawn_recovered_terminal(rec);
+          if (!pending_recoveries.empty() &&
+              auto_recovered_count < recovery_cfg.max_auto) {
+            next_recovery_ms = now_ms() + recovery_cfg.stagger_ms;
+          } else {
+            next_recovery_ms = 0;
+          }
+        }
+      }
       if (transcript_watcher.has_pending_work())
         flush_transcript_updates(/*pending_only=*/true);
       for (auto &[fd, c] : clients) {
@@ -2730,6 +2958,16 @@ public:
       }
       if (transcript_watcher.has_pending_work())
         timeout = 0;
+      if (recovery_cfg.mode == RebootRecoveryMode::Eager &&
+          !pending_recoveries.empty() &&
+          auto_recovered_count < recovery_cfg.max_auto &&
+          next_recovery_ms > 0) {
+        uint64_t rnow = now_ms();
+        int rwait = next_recovery_ms <= rnow
+                        ? 0
+                        : int(std::min<uint64_t>(next_recovery_ms - rnow, 1000));
+        timeout = timeout < 0 ? rwait : std::min(timeout, rwait);
+      }
       if (!submit_queues.empty()) {
         uint64_t now = now_ms();
         uint64_t soonest = UINT64_MAX;
@@ -2828,6 +3066,16 @@ int main(int argc, char **argv) {
     if (auto env = getenv("SIDE2_AUTO_CLOSE_GRACE_S"))
       reap.auto_close_grace_s =
           side2::parse_ttl_seconds(env, "SIDE2_AUTO_CLOSE_GRACE_S");
+    side2::RebootRecoveryConfig recovery;
+    if (auto env = getenv("SIDE2_REBOOT_RECOVERY"); env && *env)
+      recovery.mode =
+          side2::parse_reboot_recovery_mode(env, "SIDE2_REBOOT_RECOVERY");
+    if (auto env = getenv("SIDE2_REBOOT_RECOVERY_STAGGER_MS"); env && *env)
+      recovery.stagger_ms = side2::parse_reboot_recovery_uint(
+          env, "SIDE2_REBOOT_RECOVERY_STAGGER_MS");
+    if (auto env = getenv("SIDE2_REBOOT_RECOVERY_MAX"); env && *env)
+      recovery.max_auto = static_cast<size_t>(
+          side2::parse_reboot_recovery_uint(env, "SIDE2_REBOOT_RECOVERY_MAX"));
     side2::UpdatePolicyConfig update_policy;
     update_policy.config_dir = side2::default_config_dir();
     update_policy.release_root = side2::default_release_root_dir();
@@ -2954,6 +3202,22 @@ int main(int argc, char **argv) {
             std::string_view(opt).substr(16), "--dead-kept-ttl");
         continue;
       }
+      if (opt.starts_with("--reboot-recovery=")) {
+        recovery.mode = side2::parse_reboot_recovery_mode(
+            std::string_view(opt).substr(18), "--reboot-recovery");
+        continue;
+      }
+      if (opt.starts_with("--reboot-recovery-stagger-ms=")) {
+        recovery.stagger_ms = side2::parse_reboot_recovery_uint(
+            std::string_view(opt).substr(29), "--reboot-recovery-stagger-ms");
+        continue;
+      }
+      if (opt.starts_with("--reboot-recovery-max=")) {
+        recovery.max_auto = static_cast<size_t>(
+            side2::parse_reboot_recovery_uint(
+                std::string_view(opt).substr(22), "--reboot-recovery-max"));
+        continue;
+      }
       if (i + 1 >= argc)
         throw std::runtime_error("expected value for " + opt);
       if (opt == "--socket")
@@ -2995,6 +3259,16 @@ int main(int argc, char **argv) {
       else if (opt == "--auto-close-grace-s")
         reap.auto_close_grace_s =
             side2::parse_ttl_seconds(argv[++i], "--auto-close-grace-s");
+      else if (opt == "--reboot-recovery")
+        recovery.mode = side2::parse_reboot_recovery_mode(
+            argv[++i], "--reboot-recovery");
+      else if (opt == "--reboot-recovery-stagger-ms")
+        recovery.stagger_ms = side2::parse_reboot_recovery_uint(
+            argv[++i], "--reboot-recovery-stagger-ms");
+      else if (opt == "--reboot-recovery-max")
+        recovery.max_auto = static_cast<size_t>(
+            side2::parse_reboot_recovery_uint(argv[++i],
+                                              "--reboot-recovery-max"));
       else
         throw std::runtime_error("unknown option " + opt);
     }
@@ -3041,7 +3315,7 @@ int main(int argc, char **argv) {
                          std::move(commands), allow, script, holders, reap,
                          std::move(resolved_ws_unix), std::move(ws_v2_listen),
                          ws_v2_tls, std::move(mesh_listen),
-                         std::move(update_policy));
+                         std::move(update_policy), recovery);
     server.run();
     return 0;
   } catch (const std::exception &e) {
