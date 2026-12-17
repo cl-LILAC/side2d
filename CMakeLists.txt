@@ -58,7 +58,7 @@ add_executable(side2d
   daemon/lsp.cpp daemon/mcp.cpp daemon/lua_daemon.cpp
   daemon/ops.cpp daemon/ws_v2.cpp daemon/auth.cpp daemon/audit.cpp daemon/crypto.cpp
   daemon/mesh_server.cpp
-  tools/side2ctl.cpp tools/mcp_bridge.cpp tools/ws_bridge.cpp tools/tui.cpp)
+  tools/side2ctl.cpp tools/mcp_bridge.cpp tools/ws_bridge.cpp tools/tui.cpp tools/updater.cpp)
 target_compile_definitions(side2d PRIVATE SIDE2_UNIFIED_BINARY=1)
 
 find_package(PkgConfig REQUIRED)
@@ -110,6 +110,10 @@ if(BUILD_TESTING)
   target_link_libraries(mesh_crypto_tests PRIVATE side2_shared side2_json side2_openssl_deps)
   add_test(NAME mesh_crypto_tests COMMAND mesh_crypto_tests)
   set_tests_properties(mesh_crypto_tests PROPERTIES TIMEOUT 20)
+  add_executable(side2_updater_harness tests/updater_harness.cpp tools/updater.cpp)
+  target_link_libraries(side2_updater_harness PRIVATE side2_shared side2_json side2_openssl_deps)
+  add_test(NAME updater_test COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/updater_test.py" $<TARGET_FILE:side2d> $<TARGET_FILE:side2_updater_harness>)
+  set_tests_properties(updater_test PROPERTIES TIMEOUT 90 ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
   add_executable(side2_daemon_tests tests/daemon_tests.cpp daemon/agent_status.cpp)
   target_link_libraries(side2_daemon_tests PRIVATE side2_shared)
   add_dependencies(side2_daemon_tests side2d)
