@@ -551,8 +551,11 @@ json load_trust_json(const fs::path &state_dir) {
 
 bool save_trust_json(const fs::path &state_dir, const json &j,
                      std::string &error) {
+  json out = j.is_object() ? j : json::object();
+  if (!out.contains("schema_version"))
+    out["schema_version"] = uint32_t{1};
   fs::path p = state_dir / "update_trust.json";
-  return atomic_write_file(p, j.dump(2) + "\n", 0600, error);
+  return atomic_write_file(p, out.dump(2) + "\n", 0600, error);
 }
 
 bool is_sha_quarantined(const fs::path &state_dir, std::string_view sha256) {
@@ -584,8 +587,26 @@ bool append_trust_history(const fs::path &state_dir, const json &entry,
   json root = load_trust_json(state_dir);
   if (!root.contains("history") || !root["history"].is_array())
     root["history"] = json::array();
-  root["history"].push_back(entry);
-  constexpr size_t kMaxHistory = 64;
+  json normalized = entry.is_object() ? entry : json::object();
+  if (!normalized.contains("ts_ms") || !normalized["ts_ms"].is_number_unsigned())
+    normalized["ts_ms"] = wall_now_ms();
+  if (!normalized.contains("action") || !normalized["action"].is_string())
+    normalized["action"] = "updater";
+  if (!normalized.contains("sha256") || !normalized["sha256"].is_string())
+    normalized["sha256"] = normalized.value("candidate_sha256", std::string{});
+  if (!normalized.contains("release_seq") ||
+      !normalized["release_seq"].is_number_unsigned())
+    normalized["release_seq"] = uint64_t{0};
+  if (!normalized.contains("version") || !normalized["version"].is_string())
+    normalized["version"] = normalized.value("release_id", std::string{});
+  if (!normalized.contains("detail") || !normalized["detail"].is_string()) {
+    std::string det = normalized.value("reason", std::string{});
+    if (det.empty())
+      det = normalized.value("rollback_error", std::string{});
+    normalized["detail"] = std::move(det);
+  }
+  root["history"].push_back(std::move(normalized));
+  constexpr size_t kMaxHistory = 50;
   if (root["history"].size() > kMaxHistory) {
     json trimmed = json::array();
     size_t start = root["history"].size() - kMaxHistory;

@@ -1150,11 +1150,13 @@ void ReleaseTrustStore::load() {
                   "corrupt update_trust.json: " +
                       (err.empty() ? "root must be object" : err));
 
-  uint32_t schema = 0;
-  if (!require_u32_field(*parsed, "schema_version", schema, &err) ||
-      schema != kReleaseTrustSchemaVersion)
-    throw Problem(ErrorCode::Version,
-                  "unsupported update_trust.json schema_version");
+  if (parsed->contains("schema_version")) {
+    uint32_t schema = 0;
+    if (!require_u32_field(*parsed, "schema_version", schema, &err) ||
+        schema != kReleaseTrustSchemaVersion)
+      throw Problem(ErrorCode::Version,
+                    "unsupported update_trust.json schema_version");
+  }
 
   if (parsed->contains("highest_accepted_seq")) {
     const auto &jseq = (*parsed)["highest_accepted_seq"];

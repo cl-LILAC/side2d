@@ -2,6 +2,8 @@
 
 #include "daemon/audit.hpp"
 #include "daemon/crypto.hpp"
+#include "daemon/mesh_config.hpp"
+#include "daemon/release.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -32,6 +34,37 @@ struct MeshPingReply {
   std::string fingerprint;
 };
 
+// Result of pulling a verified signed release from a pinned peer over mTLS 1.3.
+struct MeshReleasePullResult {
+  bool has_release{false};
+  ReleaseManifest manifest;
+  std::string manifest_json;
+  std::string binary_path;
+  bool already_cached{false};
+};
+
+// Result of pushing a signed data-only config bundle to a pinned peer.
+struct MeshConfigPushReply {
+  bool ok{false};
+  std::string status;
+  std::string message;
+};
+
+// Result of pulling the latest signed config bundle for a namespace from a peer.
+struct MeshConfigPullReply {
+  bool has_bundle{false};
+  std::string ns;
+  std::string bundle_json;
+};
+
+// Optional Phase 4 stores wired into MeshServer for active pinned peers.
+struct MeshServerStores {
+  ReleaseCache *release_cache{nullptr};
+  ReleaseTrustStore *release_trust{nullptr};
+  MeshConfigStore *mesh_config{nullptr};
+  std::string default_channel{"stable"};
+};
+
 // Connect to inviter's --mesh-listen over pinned mTLS 1.3 (verifying
 // expected_fingerprint BEFORE transmitting invite_id or secret).
 MeshJoinReply mesh_client_join(const HostIdentity &identity,
@@ -49,6 +82,37 @@ MeshPingReply mesh_client_ping(const HostIdentity &identity,
                                const std::string &expected_fingerprint,
                                int timeout_ms = 5000);
 
+// Connect to a pinned peer over mTLS 1.3, query release.latest, verify manifest
+// BEFORE pulling any bytes, stream chunks via release.chunk into release_cache,
+// and finalize (re-verifying SHA-256 + Ed25519 signature).
+MeshReleasePullResult mesh_client_pull_release(
+    const HostIdentity &identity, const std::string &addr,
+    const std::string &expected_fingerprint, const std::string &channel,
+    const HostReleaseCaps &host_caps, const TrustedReleaseKeys &trusted_keys,
+    const ReleaseTrustStore &trust_store, ReleaseCache &release_cache,
+    uint64_t wall_now_ms, bool allow_same_seq = false, int timeout_ms = 30000);
+
+// Best-effort gossip notification of a newly published signed release manifest
+// to an active pinned peer over mTLS 1.3.
+bool mesh_client_announce_release(const HostIdentity &identity,
+                                  const std::string &addr,
+                                  const std::string &expected_fingerprint,
+                                  const std::string &manifest_json,
+                                  int timeout_ms = 2000);
+
+// Push a signed data-only config bundle to a pinned peer over mTLS 1.3.
+MeshConfigPushReply mesh_client_push_config(
+    const HostIdentity &identity, const std::string &addr,
+    const std::string &expected_fingerprint, const std::string &bundle_json,
+    int timeout_ms = 5000);
+
+// Pull the latest signed data-only config bundle for a namespace from a pinned
+// peer over mTLS 1.3.
+MeshConfigPullReply mesh_client_pull_config(
+    const HostIdentity &identity, const std::string &addr,
+    const std::string &expected_fingerprint, const std::string &ns,
+    int timeout_ms = 5000);
+
 // Epoll-driven mTLS 1.3 mesh listener (--mesh-listen <addr:port>).
 class MeshServer {
   struct Impl;
@@ -59,7 +123,8 @@ public:
              const HostIdentity &identity, KnownPeersStore &known_peers,
              AuditLog &audit_log, std::function<std::string()> local_label_fn,
              std::function<uint64_t()> now_ms_fn,
-             std::function<uint64_t()> wall_now_ms_fn);
+             std::function<uint64_t()> wall_now_ms_fn,
+             MeshServerStores stores = {});
   ~MeshServer();
 
   MeshServer(const MeshServer &) = delete;

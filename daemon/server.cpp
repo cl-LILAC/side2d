@@ -9,9 +9,11 @@
 #include "daemon/log.hpp"
 #include "daemon/lsp.hpp"
 #include "daemon/mcp.hpp"
+#include "daemon/mesh_config.hpp"
 #include "daemon/mesh_server.hpp"
 #include "daemon/ops.hpp"
 #include "daemon/reaper.hpp"
+#include "daemon/release.hpp"
 #include "daemon/search.hpp"
 #include "daemon/store.hpp"
 #include "daemon/terminal.hpp"
@@ -74,6 +76,58 @@ std::string default_host_label() {
     return std::string(buf);
   return "local";
 }
+
+std::string default_config_dir() {
+  if (const char *xdg = getenv("XDG_CONFIG_HOME"); xdg && *xdg)
+    return std::string(xdg) + "/side2";
+  const char *home = getenv("HOME");
+  return std::string(home && *home ? home : ".") + "/.config/side2";
+}
+
+std::string default_release_root_dir() {
+  if (const char *ov = getenv("SIDE2_RELEASE_ROOT"); ov && *ov)
+    return ov;
+  if (const char *xdg = getenv("XDG_DATA_HOME"); xdg && *xdg)
+    return std::string(xdg) + "/side2";
+  const char *home = getenv("HOME");
+  return std::string(home && *home ? home : ".") + "/.local/share/side2";
+}
+
+std::string default_trusted_release_keys_path() {
+  if (const char *ov = getenv("SIDE2_TRUSTED_RELEASE_KEYS"); ov && *ov)
+    return ov;
+  return default_config_dir() + "/trusted_release_keys.pub";
+}
+
+std::string parse_auto_update_mode(std::string_view raw,
+                                   std::string_view source) {
+  std::string s(raw);
+  for (char &c : s)
+    c = char(std::tolower(static_cast<unsigned char>(c)));
+  if (s == "off" || s == "stage" || s == "apply")
+    return s;
+  throw std::runtime_error("invalid " + std::string(source) + " value '" +
+                           std::string(raw) + "' (expected off|stage|apply)");
+}
+
+std::string parse_update_channel(std::string_view raw,
+                                 std::string_view source) {
+  std::string s(raw);
+  for (char &c : s)
+    c = char(std::tolower(static_cast<unsigned char>(c)));
+  if (s == "stable" || s == "canary")
+    return s;
+  throw std::runtime_error("invalid " + std::string(source) + " value '" +
+                           std::string(raw) + "' (expected stable|canary)");
+}
+
+struct UpdatePolicyConfig {
+  std::string auto_update_mode{"stage"};
+  std::string update_channel{"stable"};
+  std::string config_dir;
+  std::string release_root;
+  std::string trusted_release_keys_path;
+};
 
 uint64_t file_mtime_ms(const struct stat &st) {
   return st.st_mtim.tv_sec < 0 ? 0
@@ -408,6 +462,11 @@ class Server {
   AuditLog audit_log;
   HostIdentity host_identity;
   KnownPeersStore known_peers;
+  MeshConfigStore mesh_config;
+  ReleaseTrustStore release_trust;
+  ReleaseCache release_cache;
+  UpdatePolicyConfig update_cfg;
+  std::string current_exe_sha256;
   Search search;
   Watcher watcher;
   TranscriptWatcher transcript_watcher;
@@ -2192,16 +2251,37 @@ public:
          std::map<std::string, std::string> commands, bool allow,
          std::string script, bool holders = true, ReapConfig reap = {},
          std::string ws_unix = {}, std::string ws_v2_listen = {},
-         bool ws_v2_use_tls = false, std::string mesh_listen = {})
+         bool ws_v2_use_tls = false, std::string mesh_listen = {},
+         UpdatePolicyConfig update_policy = {})
       : store(state), auth_store(state), audit_log(state),
         host_identity(
             HostIdentity::load_or_create(state, default_host_label())),
         known_peers(KnownPeersStore::open(state, host_identity.fingerprint_hex)),
+        mesh_config(MeshConfigStore::open(
+            state, update_policy.config_dir.empty() ? default_config_dir()
+                                                    : update_policy.config_dir)),
+        release_trust(ReleaseTrustStore::open(state)),
+        release_cache(state), update_cfg(std::move(update_policy)),
         path(std::move(socket_path)), state_dir(std::move(state)),
         ws_unix_path(std::move(ws_unix)),
         ws_v2_listen_addr(std::move(ws_v2_listen)),
         mesh_listen_addr(std::move(mesh_listen)), ws_v2_tls(ws_v2_use_tls),
         use_holders(holders), reap_cfg(reap) {
+    if (update_cfg.config_dir.empty())
+      update_cfg.config_dir = default_config_dir();
+    if (update_cfg.release_root.empty())
+      update_cfg.release_root = default_release_root_dir();
+    if (update_cfg.trusted_release_keys_path.empty())
+      update_cfg.trusted_release_keys_path = default_trusted_release_keys_path();
+    try {
+      auto exe_path = std::filesystem::read_symlink("/proc/self/exe");
+      auto dig = hash_file_streaming(exe_path.string());
+      current_exe_sha256 = dig.sha256_hex;
+      release_cache.set_active_sha256(current_exe_sha256);
+    } catch (const std::exception &e) {
+      SIDE2_LOG_WARN("release",
+                     "could not hash running executable: " << e.what());
+    }
     search.exclude_dir(state_dir);
     try {
       if (auth_store.import_legacy_phone_token(default_phone_token_path(),
@@ -2314,11 +2394,16 @@ public:
     fleet = std::make_unique<FleetMesh>(loop.fd);
     fleet->load_default_config();
     if (!mesh_listen_addr.empty()) {
+      MeshServerStores mesh_stores;
+      mesh_stores.release_cache = &release_cache;
+      mesh_stores.release_trust = &release_trust;
+      mesh_stores.mesh_config = &mesh_config;
+      mesh_stores.default_channel = update_cfg.update_channel;
       mesh_server = std::make_unique<MeshServer>(
           loop.fd, mesh_listen_addr, host_identity, known_peers, audit_log,
           [this]() { return fleet ? fleet->local_label() : default_host_label(); },
           []() { return Server::now_ms(); },
-          []() { return Server::wall_now_ms(); });
+          []() { return Server::wall_now_ms(); }, std::move(mesh_stores));
     }
     if (!ws_unix_path.empty() || !ws_v2_listen_addr.empty()) {
       WsV2Host ws_host;
@@ -2480,6 +2565,16 @@ public:
       ws_host.audit_log = &audit_log;
       ws_host.host_identity = &host_identity;
       ws_host.known_peers = &known_peers;
+      ws_host.release_trust = &release_trust;
+      ws_host.release_cache = &release_cache;
+      ws_host.mesh_config = &mesh_config;
+      ws_host.state_dir = state_dir;
+      ws_host.ipc_socket_path = path;
+      ws_host.release_root = update_cfg.release_root;
+      ws_host.auto_update_mode = update_cfg.auto_update_mode;
+      ws_host.update_channel = update_cfg.update_channel;
+      ws_host.trusted_release_keys_path = update_cfg.trusted_release_keys_path;
+      ws_host.current_exe_sha256 = current_exe_sha256;
       ws_host.mesh_listen_addr = [this]() {
         return mesh_server ? mesh_server->listen_address() : mesh_listen_addr;
       };
@@ -2733,6 +2828,17 @@ int main(int argc, char **argv) {
     if (auto env = getenv("SIDE2_AUTO_CLOSE_GRACE_S"))
       reap.auto_close_grace_s =
           side2::parse_ttl_seconds(env, "SIDE2_AUTO_CLOSE_GRACE_S");
+    side2::UpdatePolicyConfig update_policy;
+    update_policy.config_dir = side2::default_config_dir();
+    update_policy.release_root = side2::default_release_root_dir();
+    update_policy.trusted_release_keys_path =
+        side2::default_trusted_release_keys_path();
+    if (auto env = getenv("SIDE2_AUTO_UPDATE"); env && *env)
+      update_policy.auto_update_mode =
+          side2::parse_auto_update_mode(env, "SIDE2_AUTO_UPDATE");
+    if (auto env = getenv("SIDE2_UPDATE_CHANNEL"); env && *env)
+      update_policy.update_channel =
+          side2::parse_update_channel(env, "SIDE2_UPDATE_CHANNEL");
     std::string script = "lua/daemon/init.lua";
     std::string script_origin = "none";
     if (auto env = getenv("SIDE2_DAEMON_LUA")) {
@@ -2790,6 +2896,20 @@ int main(int argc, char **argv) {
       }
       if (opt == "--ws-v2-tls") {
         ws_v2_tls = true;
+        continue;
+      }
+      if (opt == "--no-auto-update") {
+        update_policy.auto_update_mode = "off";
+        continue;
+      }
+      if (opt.starts_with("--auto-update=")) {
+        update_policy.auto_update_mode = side2::parse_auto_update_mode(
+            std::string_view(opt).substr(14), "--auto-update");
+        continue;
+      }
+      if (opt.starts_with("--update-channel=")) {
+        update_policy.update_channel = side2::parse_update_channel(
+            std::string_view(opt).substr(17), "--update-channel");
         continue;
       }
       if (opt.starts_with("--ws-v2-listen=")) {
@@ -2866,6 +2986,12 @@ int main(int argc, char **argv) {
       else if (opt == "--auto-close-exited")
         reap.auto_close_exited =
             side2::parse_auto_close_mode(argv[++i], "--auto-close-exited");
+      else if (opt == "--auto-update")
+        update_policy.auto_update_mode =
+            side2::parse_auto_update_mode(argv[++i], "--auto-update");
+      else if (opt == "--update-channel")
+        update_policy.update_channel =
+            side2::parse_update_channel(argv[++i], "--update-channel");
       else if (opt == "--auto-close-grace-s")
         reap.auto_close_grace_s =
             side2::parse_ttl_seconds(argv[++i], "--auto-close-grace-s");
@@ -2914,7 +3040,8 @@ int main(int argc, char **argv) {
                          std::filesystem::absolute(state).string(),
                          std::move(commands), allow, script, holders, reap,
                          std::move(resolved_ws_unix), std::move(ws_v2_listen),
-                         ws_v2_tls, std::move(mesh_listen));
+                         ws_v2_tls, std::move(mesh_listen),
+                         std::move(update_policy));
     server.run();
     return 0;
   } catch (const std::exception &e) {

@@ -9,18 +9,23 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <nlohmann/json.hpp>
+#include <poll.h>
 #include <set>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace side2 {
@@ -960,6 +965,285 @@ std::optional<EncodedEvent> translate_message_to_event(const Message &msg) {
                         json_prompt_result(*pr)};
   }
   return std::nullopt;
+}
+
+std::string read_small_text_file(const std::string &path, size_t max_bytes) {
+  Fd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+  if (fd.fd < 0)
+    throw Problem(ErrorCode::Missing,
+                  "cannot open file '" + path + "': " + std::strerror(errno));
+  struct stat st {};
+  if (::fstat(fd.fd, &st) != 0 || !S_ISREG(st.st_mode))
+    throw Problem(ErrorCode::Invalid, "not a regular file: " + path);
+  if (st.st_size < 0 || static_cast<size_t>(st.st_size) > max_bytes)
+    throw Problem(ErrorCode::Limit, "file exceeds size limit: " + path);
+  std::string out;
+  out.reserve(static_cast<size_t>(st.st_size));
+  char buf[8192];
+  for (;;) {
+    ssize_t n = ::read(fd.fd, buf, sizeof(buf));
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0)
+      throw Problem(ErrorCode::Io,
+                    "read failed for '" + path + "': " + std::strerror(errno));
+    if (n == 0)
+      break;
+    if (out.size() + static_cast<size_t>(n) > max_bytes)
+      throw Problem(ErrorCode::Limit, "file grew past size limit: " + path);
+    out.append(buf, static_cast<size_t>(n));
+  }
+  return out;
+}
+
+Json json_config_conflict(const ConfigConflict &c) {
+  return {
+      {"ns", c.ns},
+      {"current_revision", c.current_revision},
+      {"current_sha256", c.current_sha256},
+      {"incoming_revision", c.incoming_revision},
+      {"incoming_sha256", c.incoming_sha256},
+      {"incoming_parent_sha256", c.incoming_parent_sha256},
+      {"incoming_publisher", c.incoming_publisher},
+      {"incoming_key_id", c.incoming_key_id},
+      {"diff_keys", c.diff_keys},
+  };
+}
+
+Json json_cached_release(const CachedRelease &cr) {
+  Json mj = Json::parse(canonical_signed_manifest_json(cr.manifest), nullptr,
+                        false);
+  return {
+      {"manifest", std::move(mj)},
+      {"binary_path", cr.binary_path},
+      {"manifest_path", cr.manifest_path},
+      {"total_bytes", cr.total_bytes},
+      {"mtime_ms", cr.mtime_ms},
+  };
+}
+
+bool run_staged_self_check(const std::string &staged_bin,
+                           const std::string &state_dir, Json &out_report,
+                           std::string &out_error) {
+  int pipefd[2]{-1, -1};
+  if (::pipe2(pipefd, O_CLOEXEC | O_NONBLOCK) != 0) {
+    out_error = std::string("pipe2 failed: ") + std::strerror(errno);
+    return false;
+  }
+
+  pid_t pid = ::fork();
+  if (pid < 0) {
+    out_error = std::string("fork failed: ") + std::strerror(errno);
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    return false;
+  }
+
+  if (pid == 0) {
+    ::setpgid(0, 0);
+    sigset_t empty;
+    sigemptyset(&empty);
+    ::sigprocmask(SIG_SETMASK, &empty, nullptr);
+    ::signal(SIGPIPE, SIG_DFL);
+    int devnull = ::open("/dev/null", O_RDONLY);
+    if (devnull >= 0) {
+      ::dup2(devnull, STDIN_FILENO);
+      ::close(devnull);
+    }
+    ::dup2(pipefd[1], STDOUT_FILENO);
+    ::dup2(pipefd[1], STDERR_FILENO);
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+
+    std::vector<std::string> argv_s{staged_bin, "--self-check"};
+    if (!state_dir.empty()) {
+      argv_s.push_back("--checkpoint");
+      argv_s.push_back(state_dir);
+    }
+    std::vector<char *> cargv;
+    cargv.reserve(argv_s.size() + 1);
+    for (auto &s : argv_s)
+      cargv.push_back(s.data());
+    cargv.push_back(nullptr);
+    ::execv(staged_bin.c_str(), cargv.data());
+    ::_exit(127);
+  }
+
+  ::close(pipefd[1]);
+  Fd read_fd(pipefd[0]);
+
+  std::string output;
+  auto drain = [&]() {
+    constexpr size_t kCap = 32768;
+    char buf[4096];
+    for (;;) {
+      ssize_t n = ::read(read_fd.fd, buf, sizeof(buf));
+      if (n > 0) {
+        if (output.size() < kCap) {
+          size_t take = std::min(static_cast<size_t>(n), kCap - output.size());
+          output.append(buf, take);
+        }
+        continue;
+      }
+      if (n < 0 && errno == EINTR)
+        continue;
+      break;
+    }
+  };
+
+  auto now_mono = []() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  };
+  int64_t deadline = now_mono() + 10'000;
+  int status = 0;
+  bool exited = false;
+  for (;;) {
+    pid_t w = ::waitpid(pid, &status, WNOHANG);
+    if (w == pid) {
+      exited = true;
+      break;
+    }
+    if (w < 0 && errno != EINTR) {
+      out_error = std::string("waitpid failed: ") + std::strerror(errno);
+      break;
+    }
+    drain();
+    int64_t now = now_mono();
+    if (now >= deadline) {
+      ::kill(-pid, SIGKILL);
+      ::kill(pid, SIGKILL);
+      ::waitpid(pid, &status, 0);
+      drain();
+      out_error = "staged --self-check timed out";
+      return false;
+    }
+    pollfd pfd{read_fd.fd, POLLIN, 0};
+    ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(25, deadline - now)));
+  }
+  drain();
+
+  if (!exited)
+    return false;
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    out_error = "staged --self-check exited " + std::to_string(code);
+    if (!output.empty())
+      out_error += ": " + trim_sv(output);
+    return false;
+  }
+
+  Json parsed = Json::parse(output, nullptr, false);
+  if (!parsed.is_object() || !parsed.value("ok", false)) {
+    out_error = "staged --self-check reported ok=false";
+    if (!output.empty())
+      out_error += ": " + trim_sv(output);
+    return false;
+  }
+  out_report = std::move(parsed);
+  return true;
+}
+
+bool spawn_detached_updater_apply(const std::string &staged_bin,
+                                  const std::string &sha256,
+                                  const std::string &release_id,
+                                  const std::string &release_root,
+                                  const std::string &state_dir,
+                                  const std::string &socket_path,
+                                  std::string &out_error) {
+  std::error_code ec;
+  std::string self_exe;
+  auto current_bin = std::filesystem::path(release_root) / "current" / "side2d";
+  if (std::filesystem::exists(current_bin, ec) && !ec) {
+    self_exe = std::filesystem::canonical(current_bin, ec).string();
+  }
+  if (self_exe.empty()) {
+    self_exe = std::filesystem::read_symlink("/proc/self/exe", ec).string();
+  }
+  if (self_exe.empty()) {
+    out_error = "cannot resolve side2d executable path for updater";
+    return false;
+  }
+
+  std::vector<std::string> args{
+      self_exe,         "updater",        "apply",
+      "--candidate",    staged_bin,       "--sha256",
+      sha256,           "--release-id",   release_id,
+      "--release-root", release_root,     "--state-dir",
+      state_dir,        "--socket",       socket_path,
+  };
+  if (const char *rcmd = std::getenv("SIDE2_UPDATER_RESTART_CMD");
+      rcmd && *rcmd) {
+    args.push_back("--restart-cmd");
+    args.emplace_back(rcmd);
+  }
+  if (const char *v = std::getenv("SIDE2_UPDATER_CRASH_DETECT_MS"); v && *v) {
+    args.push_back("--crash-detect-ms");
+    args.emplace_back(v);
+  }
+  if (const char *v = std::getenv("SIDE2_UPDATER_READY_TIMEOUT_MS"); v && *v) {
+    args.push_back("--ready-timeout-ms");
+    args.emplace_back(v);
+  }
+  if (const char *v = std::getenv("SIDE2_UPDATER_STABILITY_MS"); v && *v) {
+    args.push_back("--stability-ms");
+    args.emplace_back(v);
+  }
+
+  std::filesystem::create_directories(release_root, ec);
+  std::string log_path =
+      (std::filesystem::path(release_root) / "updater.log").string();
+
+  pid_t mid = ::fork();
+  if (mid < 0) {
+    out_error = std::string("fork failed: ") + std::strerror(errno);
+    return false;
+  }
+  if (mid == 0) {
+    ::setsid();
+    sigset_t empty;
+    sigemptyset(&empty);
+    ::sigprocmask(SIG_SETMASK, &empty, nullptr);
+    ::signal(SIGPIPE, SIG_DFL);
+    pid_t grand = ::fork();
+    if (grand < 0)
+      ::_exit(1);
+    if (grand > 0)
+      ::_exit(0);
+
+    int devnull = ::open("/dev/null", O_RDONLY);
+    if (devnull >= 0) {
+      ::dup2(devnull, STDIN_FILENO);
+      ::close(devnull);
+    }
+    int logfd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (logfd < 0)
+      logfd = ::open("/dev/null", O_WRONLY);
+    if (logfd >= 0) {
+      ::dup2(logfd, STDOUT_FILENO);
+      ::dup2(logfd, STDERR_FILENO);
+      if (logfd > STDERR_FILENO)
+        ::close(logfd);
+    }
+
+    std::vector<char *> cargv;
+    cargv.reserve(args.size() + 1);
+    for (auto &a : args)
+      cargv.push_back(a.data());
+    cargv.push_back(nullptr);
+    ::execv(self_exe.c_str(), cargv.data());
+    ::_exit(127);
+  }
+
+  int status = 0;
+  while (::waitpid(mid, &status, 0) < 0 && errno == EINTR) {
+  }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    out_error = "failed to spawn detached updater helper";
+    return false;
+  }
+  return true;
 }
 
 } // namespace
@@ -2711,6 +2995,554 @@ struct WsV2Server::Impl {
                           {"peer_id", reply.peer_id},
                           {"label", reply.label},
                           {"fingerprint", reply.fingerprint}}));
+        return;
+      }
+
+      if (method == "mesh.publish_release") {
+        if (!host.release_cache || !host.release_trust)
+          throw Problem(ErrorCode::Io, "release store unavailable");
+        std::string binary_path = req_str(req, "binary_path");
+        std::string manifest_path = req_str(req, "manifest_path", "");
+        std::string manifest_json = req_str(req, "manifest_json", "");
+        if (manifest_json.empty()) {
+          if (const Json *mj = lookup_param(req, "manifest");
+              mj && mj->is_object()) {
+            manifest_json = mj->dump();
+          } else if (!manifest_path.empty()) {
+            manifest_json = read_small_text_file(manifest_path, 64 * 1024);
+          } else {
+            throw Problem(
+                ErrorCode::Invalid,
+                "mesh.publish_release requires manifest_path or manifest_json");
+          }
+        }
+
+        try {
+          if (host.trusted_release_keys_path.empty())
+            throw Problem(ErrorCode::Invalid,
+                          "trusted release keys path not configured");
+          auto trusted =
+              TrustedReleaseKeys::load_file(host.trusted_release_keys_path);
+          if (trusted.empty())
+            throw Problem(ErrorCode::Invalid,
+                          "no trusted release keys loaded");
+          host.release_trust->load();
+          uint64_t wall = get_wall_now_ms();
+          auto caps = HostReleaseCaps::local_default();
+          ReleaseManifest published = host.release_cache->publish_local(
+              binary_path, manifest_json, trusted, caps, wall,
+              host.release_trust, /*allow_same_seq=*/true);
+          host.release_trust->record_accepted(published, wall, "published");
+
+          std::string canon = canonical_signed_manifest_json(published);
+          size_t notified_peers = 0;
+          if (host.known_peers && host.host_identity) {
+            for (const auto &peer : host.known_peers->list_peers(false)) {
+              if (!peer.is_active() || peer.endpoints.empty())
+                continue;
+              if (mesh_client_announce_release(*host.host_identity,
+                                               peer.endpoints.front(),
+                                               peer.fingerprint, canon, 1000)) {
+                ++notified_peers;
+              }
+            }
+          }
+
+          audit(call_ctx, eff_host, "mesh.publish_release", scope_text,
+                "release:" + published.sha256.substr(0, 12), "allow", "ok");
+          auto cached = host.release_cache->get(published.sha256);
+          send_json(
+              c, make_ok_response(
+                     req_id,
+                     {{"ok", true},
+                      {"manifest", Json::parse(canon, nullptr, false)},
+                      {"binary_path",
+                       cached ? cached->binary_path : std::string{}},
+                      {"notified_peers", notified_peers}}));
+        } catch (const std::exception &e) {
+          audit(call_ctx, eff_host, "mesh.publish_release", scope_text,
+                "release:publish", "deny", "verification_failed");
+          throw;
+        }
+        return;
+      }
+
+      if (method == "mesh.sync_release") {
+        if (!host.release_cache || !host.release_trust || !host.host_identity ||
+            !host.known_peers)
+          throw Problem(ErrorCode::Io, "release sync store unavailable");
+
+        std::string mode = host.auto_update_mode.empty()
+                               ? std::string("stage")
+                               : host.auto_update_mode;
+        if (mode == "off") {
+          audit(call_ctx, eff_host, "mesh.sync_release", scope_text,
+                "release:sync", "deny", "auto_update_off");
+          send_json(
+              c,
+              make_ok_response(
+                  req_id,
+                  {{"status", "auto_update_off"},
+                   {"auto_update_mode", "off"},
+                   {"message",
+                    "auto-update is disabled (SIDE2_AUTO_UPDATE=off)"}}));
+          return;
+        }
+
+        std::string channel = req_str(
+            req, "channel",
+            host.update_channel.empty() ? std::string("stable")
+                                        : host.update_channel);
+        bool explicit_apply = req_bool(req, "apply", false);
+        bool want_apply = (mode == "apply") || explicit_apply;
+
+        std::string peer_addr = req_str(req, "peer_addr", "");
+        if (peer_addr.empty())
+          peer_addr = req_str(req, "addr", "");
+        std::string peer_fp =
+            lower_ascii(trim_sv(req_str(req, "peer_fingerprint", "")));
+        if (peer_fp.empty())
+          peer_fp = lower_ascii(trim_sv(req_str(req, "fingerprint", "")));
+        std::string peer_id = req_str(req, "peer_id", "");
+
+        struct TargetPeer {
+          std::string addr;
+          std::string fp;
+        };
+        std::vector<TargetPeer> targets;
+        if (!peer_id.empty()) {
+          auto p = host.known_peers->find_peer(peer_id);
+          if (!p || !p->is_active())
+            throw Problem(ErrorCode::Missing,
+                          "unknown or revoked mesh peer: " + peer_id);
+          std::string a = !peer_addr.empty()
+                              ? peer_addr
+                              : (!p->endpoints.empty() ? p->endpoints.front()
+                                                       : std::string{});
+          std::string f = !peer_fp.empty() ? peer_fp : p->fingerprint;
+          if (a.empty() || f.empty())
+            throw Problem(ErrorCode::Invalid,
+                          "mesh peer has no endpoint address: " + peer_id);
+          targets.push_back({std::move(a), std::move(f)});
+        } else if (!peer_addr.empty() || !peer_fp.empty()) {
+          if (peer_fp.empty() && !peer_addr.empty()) {
+            for (const auto &p : host.known_peers->list_peers(false)) {
+              if (!p.is_active())
+                continue;
+              if (std::find(p.endpoints.begin(), p.endpoints.end(),
+                            peer_addr) != p.endpoints.end()) {
+                peer_fp = p.fingerprint;
+                break;
+              }
+            }
+          } else if (peer_addr.empty() && !peer_fp.empty()) {
+            if (auto p = host.known_peers->find_active_peer_by_fingerprint(
+                    peer_fp);
+                p && !p->endpoints.empty()) {
+              peer_addr = p->endpoints.front();
+            }
+          }
+          if (peer_addr.empty() || peer_fp.empty())
+            throw Problem(
+                ErrorCode::Invalid,
+                "mesh.sync_release requires pinned peer (peer_addr & peer_fingerprint)");
+          targets.push_back({std::move(peer_addr), std::move(peer_fp)});
+        } else {
+          for (const auto &p : host.known_peers->list_peers(false)) {
+            if (p.is_active() && !p.endpoints.empty())
+              targets.push_back({p.endpoints.front(), p.fingerprint});
+          }
+          if (targets.empty()) {
+            audit(call_ctx, eff_host, "mesh.sync_release", scope_text,
+                  "release:sync", "allow", "no_peers");
+            send_json(c, make_ok_response(
+                             req_id,
+                             {{"status", "no_peers"},
+                              {"auto_update_mode", mode},
+                              {"channel", channel},
+                              {"message", "no active pinned peers with endpoints"}}));
+            return;
+          }
+        }
+
+        try {
+          if (host.trusted_release_keys_path.empty())
+            throw Problem(ErrorCode::Invalid,
+                          "trusted release keys path not configured");
+          auto trusted =
+              TrustedReleaseKeys::load_file(host.trusted_release_keys_path);
+          if (trusted.empty())
+            throw Problem(ErrorCode::Invalid,
+                          "no trusted release keys loaded");
+          host.release_trust->load();
+          uint64_t wall = get_wall_now_ms();
+          auto caps = HostReleaseCaps::local_default();
+
+          MeshReleasePullResult pulled;
+          TargetPeer chosen;
+          std::string last_err;
+          for (const auto &t : targets) {
+            try {
+              auto res = mesh_client_pull_release(
+                  *host.host_identity, t.addr, t.fp, channel, caps, trusted,
+                  *host.release_trust, *host.release_cache, wall,
+                  /*allow_same_seq=*/false);
+              if (res.has_release) {
+                pulled = std::move(res);
+                chosen = t;
+                break;
+              }
+            } catch (const std::exception &e) {
+              last_err = e.what();
+              if (targets.size() == 1)
+                throw;
+            }
+          }
+
+          if (!pulled.has_release) {
+            if (!last_err.empty())
+              throw Problem(ErrorCode::Invalid, last_err);
+            audit(call_ctx, eff_host, "mesh.sync_release", scope_text,
+                  "release:sync", "allow", "no_release");
+            send_json(c, make_ok_response(
+                             req_id,
+                             {{"status", "no_release"},
+                              {"auto_update_mode", mode},
+                              {"channel", channel}}));
+            return;
+          }
+
+          // Run inert read-only `--self-check --checkpoint <state_dir>` on the
+          // staged binary BEFORE accepting or applying!
+          Json sc_report = Json::object();
+          std::string sc_err;
+          if (!run_staged_self_check(pulled.binary_path, host.state_dir,
+                                     sc_report, sc_err)) {
+            host.release_trust->quarantine_sha256(
+                pulled.manifest.sha256, "self_check_failed: " + sc_err, wall,
+                pulled.manifest.release_seq, pulled.manifest.version);
+            throw Problem(ErrorCode::Invalid,
+                          "staged candidate failed --self-check: " + sc_err);
+          }
+
+          host.release_trust->record_accepted(
+              pulled.manifest, wall, want_apply ? "applying" : "staged");
+
+          std::string status_str = "staged";
+          bool updater_spawned = false;
+          if (want_apply) {
+            std::string rel_id =
+                "seq" + std::to_string(pulled.manifest.release_seq) + "-" +
+                pulled.manifest.sha256.substr(0, 12);
+            std::string spawn_err;
+            if (!spawn_detached_updater_apply(
+                    pulled.binary_path, pulled.manifest.sha256, rel_id,
+                    host.release_root, host.state_dir, host.ipc_socket_path,
+                    spawn_err)) {
+              throw Problem(ErrorCode::Io,
+                            "failed to spawn updater apply: " + spawn_err);
+            }
+            status_str = "applying";
+            updater_spawned = true;
+          }
+
+          audit(call_ctx, eff_host, "mesh.sync_release", scope_text,
+                "release:" + pulled.manifest.sha256.substr(0, 12), "allow",
+                status_str);
+          send_json(
+              c, make_ok_response(
+                     req_id,
+                     {{"status", status_str},
+                      {"auto_update_mode", mode},
+                      {"channel", channel},
+                      {"peer_addr", chosen.addr},
+                      {"peer_fingerprint", chosen.fp},
+                      {"manifest",
+                       Json::parse(pulled.manifest_json, nullptr, false)},
+                      {"staged_binary", pulled.binary_path},
+                      {"already_cached", pulled.already_cached},
+                      {"self_check", std::move(sc_report)},
+                      {"updater_spawned", updater_spawned}}));
+        } catch (const std::exception &e) {
+          audit(call_ctx, eff_host, "mesh.sync_release", scope_text,
+                "release:sync", "deny", "verification_failed");
+          throw;
+        }
+        return;
+      }
+
+      if (method == "mesh.update_status") {
+        if (!host.release_cache || !host.release_trust)
+          throw Problem(ErrorCode::Io, "release store unavailable");
+        try {
+          host.release_trust->load();
+        } catch (const std::exception &e) {
+          SIDE2_LOG_WARN("release",
+                         "reload update_trust.json warning: " << e.what());
+        }
+        std::string mode = host.auto_update_mode.empty()
+                               ? std::string("stage")
+                               : host.auto_update_mode;
+        std::string channel = host.update_channel.empty()
+                                  ? std::string("stable")
+                                  : host.update_channel;
+        Json trust_j =
+            Json::parse(host.release_trust->status_json(), nullptr, false);
+        auto latest = host.release_cache->latest_for(
+            channel, current_target_os(), current_target_arch(),
+            host.release_trust);
+        Json staged_latest =
+            latest ? json_cached_release(*latest) : Json(nullptr);
+        Json key_ids = Json::array();
+        if (!host.trusted_release_keys_path.empty()) {
+          try {
+            auto tk =
+                TrustedReleaseKeys::load_file(host.trusted_release_keys_path);
+            for (const auto &[kid, _] : tk.keys())
+              key_ids.push_back(kid);
+          } catch (...) {
+          }
+        }
+        send_json(
+            c, make_ok_response(
+                   req_id,
+                   {{"auto_update_mode", mode},
+                    {"channel", channel},
+                    {"release_root", host.release_root},
+                    {"trusted_keys_path", host.trusted_release_keys_path},
+                    {"trusted_key_ids", std::move(key_ids)},
+                    {"trust_status", std::move(trust_j)},
+                    {"staged_latest", std::move(staged_latest)},
+                    {"current_version", current_release_version()},
+                    {"current_sha256", host.current_exe_sha256}}));
+        return;
+      }
+
+      if (method == "mesh.config_publish") {
+        if (!host.mesh_config)
+          throw Problem(ErrorCode::Io, "mesh config store unavailable");
+        std::string bundle_str = req_str(req, "bundle_json", "");
+        if (bundle_str.empty()) {
+          if (const Json *bj = lookup_param(req, "bundle");
+              bj && bj->is_object()) {
+            bundle_str = bj->dump();
+          } else {
+            throw Problem(
+                ErrorCode::Invalid,
+                "mesh.config_publish requires bundle_json or bundle object");
+          }
+        }
+        bool force_resolve = req_bool(req, "force_resolve", false);
+        try {
+          host.mesh_config->reload_trusted_keys();
+        } catch (const std::exception &e) {
+          SIDE2_LOG_WARN("mesh_config",
+                         "reload trusted config keys: " << e.what());
+        }
+        uint64_t wall = get_wall_now_ms();
+        auto res = host.mesh_config->verify_and_apply(bundle_str, wall,
+                                                      force_resolve);
+        std::string st_name(config_apply_status_name(res.status));
+        audit(call_ctx, eff_host, "mesh.config_publish", scope_text,
+              res.applied ? ("config:" + res.applied->ns)
+                          : (res.conflict ? ("config:" + res.conflict->ns)
+                                          : "config:publish"),
+              res.ok() ? "allow" : "deny", st_name);
+
+        if (res.ok()) {
+          send_json(c, make_ok_response(
+                           req_id,
+                           {{"applied", true},
+                            {"status", st_name},
+                            {"message", res.message},
+                            {"namespace", res.applied->ns},
+                            {"revision", res.applied->revision},
+                            {"sha256", res.applied->sha256}}));
+          return;
+        }
+        if (res.status == ConfigApplyStatus::Conflict && res.conflict) {
+          send_json(c, make_ok_response(
+                           req_id,
+                           {{"applied", false},
+                            {"status", st_name},
+                            {"message", res.message},
+                            {"conflict", json_config_conflict(*res.conflict)}}));
+          return;
+        }
+        throw Problem(ErrorCode::Invalid,
+                      "config publish rejected (" + st_name +
+                          "): " + res.message);
+      }
+
+      if (method == "mesh.config_sync") {
+        if (!host.mesh_config || !host.host_identity || !host.known_peers)
+          throw Problem(ErrorCode::Io, "mesh config sync unavailable");
+
+        std::string peer_addr = req_str(req, "peer_addr", "");
+        if (peer_addr.empty())
+          peer_addr = req_str(req, "addr", "");
+        std::string peer_fp =
+            lower_ascii(trim_sv(req_str(req, "peer_fingerprint", "")));
+        if (peer_fp.empty())
+          peer_fp = lower_ascii(trim_sv(req_str(req, "fingerprint", "")));
+        std::string peer_id = req_str(req, "peer_id", "");
+        std::string ns = req_str(req, "namespace", "");
+        bool force_resolve = req_bool(req, "force_resolve", false);
+
+        if (!peer_id.empty()) {
+          auto p = host.known_peers->find_peer(peer_id);
+          if (!p || !p->is_active())
+            throw Problem(ErrorCode::Missing,
+                          "unknown or revoked mesh peer: " + peer_id);
+          if (peer_addr.empty() && !p->endpoints.empty())
+            peer_addr = p->endpoints.front();
+          if (peer_fp.empty())
+            peer_fp = p->fingerprint;
+        } else if (peer_addr.empty() && peer_fp.empty()) {
+          for (const auto &p : host.known_peers->list_peers(false)) {
+            if (p.is_active() && !p.endpoints.empty()) {
+              peer_addr = p.endpoints.front();
+              peer_fp = p.fingerprint;
+              break;
+            }
+          }
+        } else if (peer_fp.empty() && !peer_addr.empty()) {
+          for (const auto &p : host.known_peers->list_peers(false)) {
+            if (p.is_active() &&
+                std::find(p.endpoints.begin(), p.endpoints.end(), peer_addr) !=
+                    p.endpoints.end()) {
+              peer_fp = p.fingerprint;
+              break;
+            }
+          }
+        } else if (peer_addr.empty() && !peer_fp.empty()) {
+          if (auto p = host.known_peers->find_active_peer_by_fingerprint(
+                  peer_fp);
+              p && !p->endpoints.empty()) {
+            peer_addr = p->endpoints.front();
+          }
+        }
+        if (peer_addr.empty() || peer_fp.empty())
+          throw Problem(
+              ErrorCode::Invalid,
+              "mesh.config_sync requires a pinned peer (peer_addr & peer_fingerprint)");
+
+        std::vector<std::string> namespaces;
+        if (!ns.empty()) {
+          if (!is_allowed_config_namespace(ns))
+            throw Problem(ErrorCode::Invalid,
+                          "unknown config namespace: " + ns);
+          namespaces.push_back(ns);
+        } else {
+          namespaces = allowed_config_namespaces();
+        }
+
+        try {
+          host.mesh_config->reload_trusted_keys();
+        } catch (const std::exception &e) {
+          SIDE2_LOG_WARN("mesh_config",
+                         "reload trusted config keys: " << e.what());
+        }
+
+        uint64_t wall = get_wall_now_ms();
+        Json results = Json::array();
+        for (const auto &target_ns : namespaces) {
+          auto pulled = mesh_client_pull_config(*host.host_identity, peer_addr,
+                                                peer_fp, target_ns);
+          if (!pulled.has_bundle) {
+            results.push_back({{"namespace", target_ns},
+                               {"has_bundle", false},
+                               {"applied", false},
+                               {"status", "none"}});
+            continue;
+          }
+          auto res = host.mesh_config->verify_and_apply(pulled.bundle_json,
+                                                        wall, force_resolve);
+          std::string st_name(config_apply_status_name(res.status));
+          audit(call_ctx, eff_host, "mesh.config_sync", scope_text,
+                "config:" + target_ns, res.ok() ? "allow" : "deny", st_name);
+
+          if (!res.ok() && res.status != ConfigApplyStatus::Conflict &&
+              res.status != ConfigApplyStatus::StaleRevision &&
+              namespaces.size() == 1) {
+            throw Problem(ErrorCode::Invalid,
+                          "config sync rejected (" + st_name +
+                              "): " + res.message);
+          }
+
+          Json item{
+              {"namespace", target_ns},
+              {"has_bundle", true},
+              {"applied", res.ok()},
+              {"status", st_name},
+              {"message", res.message},
+          };
+          if (res.applied) {
+            item["revision"] = res.applied->revision;
+            item["sha256"] = res.applied->sha256;
+          }
+          if (res.conflict)
+            item["conflict"] = json_config_conflict(*res.conflict);
+          results.push_back(std::move(item));
+        }
+
+        Json resp{
+            {"peer_addr", peer_addr},
+            {"peer_fingerprint", peer_fp},
+            {"results", results},
+        };
+        if (namespaces.size() == 1 && !results.empty()) {
+          const auto &first = results[0];
+          resp["namespace"] = first["namespace"];
+          resp["has_bundle"] = first["has_bundle"];
+          resp["applied"] = first["applied"];
+          resp["status"] = first["status"];
+          if (first.contains("message"))
+            resp["message"] = first["message"];
+          if (first.contains("revision"))
+            resp["revision"] = first["revision"];
+          if (first.contains("sha256"))
+            resp["sha256"] = first["sha256"];
+          if (first.contains("conflict"))
+            resp["conflict"] = first["conflict"];
+        }
+        send_json(c, make_ok_response(req_id, std::move(resp)));
+        return;
+      }
+
+      if (method == "mesh.config_status") {
+        if (!host.mesh_config)
+          throw Problem(ErrorCode::Io, "mesh config store unavailable");
+        try {
+          host.mesh_config->reload_local_overrides();
+        } catch (const std::exception &e) {
+          SIDE2_LOG_WARN("mesh_config",
+                         "reload local_overrides.json: " << e.what());
+        }
+        send_json(c, make_ok_response(req_id, host.mesh_config->status_json()));
+        return;
+      }
+
+      if (method == "mesh.config_rollback") {
+        if (!host.mesh_config)
+          throw Problem(ErrorCode::Io, "mesh config store unavailable");
+        std::string ns = req_str(req, "namespace");
+        std::string err;
+        bool ok = host.mesh_config->rollback(ns, &err);
+        audit(call_ctx, eff_host, "mesh.config_rollback", scope_text,
+              "config:" + ns, ok ? "allow" : "deny",
+              ok ? "ok" : "rollback_failed");
+        if (!ok)
+          throw Problem(ErrorCode::Missing,
+                        err.empty() ? "config rollback failed" : err);
+        auto act = host.mesh_config->active_bundle(ns);
+        send_json(c, make_ok_response(
+                         req_id,
+                         {{"ok", true},
+                          {"namespace", ns},
+                          {"rolled_back", true},
+                          {"revision", act ? act->revision : uint64_t{0}},
+                          {"sha256", act ? act->sha256 : std::string{}}}));
         return;
       }
 

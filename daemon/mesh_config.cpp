@@ -1284,22 +1284,44 @@ struct MeshConfigStore::Impl {
   void load_trusted_keys_locked() {
     trusted_keys.clear();
     trusted_keys_source.clear();
-    if (config_dir.empty())
-      return;
 
-    fs::path primary = trusted_config_keys_path();
-    auto raw = read_regular_file(primary, kMaxConfigBundleBytes);
-    if (raw) {
-      trusted_keys = parse_trusted_config_keys(*raw);
-      trusted_keys_source = primary.string();
-      return;
+    if (const char *env_cfg = std::getenv("SIDE2_TRUSTED_CONFIG_KEYS");
+        env_cfg && env_cfg[0] != '\0') {
+      fs::path ep(env_cfg);
+      auto raw = read_regular_file(ep, kMaxConfigBundleBytes);
+      if (raw) {
+        trusted_keys = parse_trusted_config_keys(*raw);
+        trusted_keys_source = ep.string();
+        return;
+      }
     }
 
-    fs::path fallback = trusted_release_keys_path();
-    auto fb_raw = read_regular_file(fallback, kMaxConfigBundleBytes);
-    if (fb_raw) {
-      trusted_keys = parse_trusted_config_keys(*fb_raw);
-      trusted_keys_source = fallback.string();
+    if (!config_dir.empty()) {
+      fs::path primary = trusted_config_keys_path();
+      auto raw = read_regular_file(primary, kMaxConfigBundleBytes);
+      if (raw) {
+        trusted_keys = parse_trusted_config_keys(*raw);
+        trusted_keys_source = primary.string();
+        return;
+      }
+
+      fs::path fallback = trusted_release_keys_path();
+      auto fb_raw = read_regular_file(fallback, kMaxConfigBundleBytes);
+      if (fb_raw) {
+        trusted_keys = parse_trusted_config_keys(*fb_raw);
+        trusted_keys_source = fallback.string();
+        return;
+      }
+    }
+
+    if (const char *env_rel = std::getenv("SIDE2_TRUSTED_RELEASE_KEYS");
+        env_rel && env_rel[0] != '\0') {
+      fs::path ep(env_rel);
+      auto raw = read_regular_file(ep, kMaxConfigBundleBytes);
+      if (raw) {
+        trusted_keys = parse_trusted_config_keys(*raw);
+        trusted_keys_source = ep.string();
+      }
     }
   }
 
@@ -1754,7 +1776,8 @@ json MeshConfigStore::status_json() const {
     json origins = json::object();
     for (const auto &[k, origin] : eff.origins)
       origins[k] = origin;
-    ns_obj["effective_origins"] = std::move(origins);
+    ns_obj["effective_data"] = eff.data;
+    ns_obj["effective_origins"] = origins;
 
     json ov_keys = json::array();
     auto ov_it = impl_->local_overrides.find(ns);
@@ -1767,6 +1790,17 @@ json MeshConfigStore::status_json() const {
     namespaces[ns] = std::move(ns_obj);
   }
   out["namespaces"] = std::move(namespaces);
+
+  json eff_all = json::object();
+  for (const auto &ns : allowed_config_namespaces()) {
+    auto eff = impl_->effective_config_locked(ns);
+    json origins = json::object();
+    for (const auto &[k, origin] : eff.origins)
+      origins[k] = origin;
+    eff_all[ns] = json{{"data", std::move(eff.data)},
+                       {"origins", std::move(origins)}};
+  }
+  out["effective_config"] = std::move(eff_all);
 
   json conflicts = json::array();
   for (const auto &[_, c] : impl_->conflicts)

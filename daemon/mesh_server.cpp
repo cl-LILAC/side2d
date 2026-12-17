@@ -23,8 +23,85 @@ namespace {
 using Json = nlohmann::json;
 
 constexpr size_t kMaxMeshClients = 64;
-constexpr size_t kMaxMeshLineBytes = 64 * 1024;
-constexpr uint64_t kMeshConnTimeoutMs = 10'000;
+constexpr size_t kMaxMeshLineBytes = 512 * 1024;
+constexpr size_t kMaxMeshChunkRawBytes = 192 * 1024;
+constexpr uint64_t kMeshConnTimeoutMs = 15'000;
+
+std::string base64_encode(std::span<const uint8_t> data) {
+  static constexpr char kTbl[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((data.size() + 2) / 3) * 4);
+  size_t i = 0;
+  while (i + 3 <= data.size()) {
+    uint32_t v = (uint32_t(data[i]) << 16) | (uint32_t(data[i + 1]) << 8) |
+                 uint32_t(data[i + 2]);
+    out.push_back(kTbl[(v >> 18) & 0x3F]);
+    out.push_back(kTbl[(v >> 12) & 0x3F]);
+    out.push_back(kTbl[(v >> 6) & 0x3F]);
+    out.push_back(kTbl[v & 0x3F]);
+    i += 3;
+  }
+  size_t rem = data.size() - i;
+  if (rem == 1) {
+    uint32_t v = uint32_t(data[i]) << 16;
+    out.push_back(kTbl[(v >> 18) & 0x3F]);
+    out.push_back(kTbl[(v >> 12) & 0x3F]);
+    out.push_back('=');
+    out.push_back('=');
+  } else if (rem == 2) {
+    uint32_t v = (uint32_t(data[i]) << 16) | (uint32_t(data[i + 1]) << 8);
+    out.push_back(kTbl[(v >> 18) & 0x3F]);
+    out.push_back(kTbl[(v >> 12) & 0x3F]);
+    out.push_back(kTbl[(v >> 6) & 0x3F]);
+    out.push_back('=');
+  }
+  return out;
+}
+
+std::optional<std::vector<uint8_t>> base64_decode(std::string_view input) {
+  if (input.size() % 4 != 0)
+    return std::nullopt;
+  auto val = [](char c) -> int {
+    if (c >= 'A' && c <= 'Z')
+      return c - 'A';
+    if (c >= 'a' && c <= 'z')
+      return 26 + (c - 'a');
+    if (c >= '0' && c <= '9')
+      return 52 + (c - '0');
+    if (c == '+')
+      return 62;
+    if (c == '/')
+      return 63;
+    return -1;
+  };
+  std::vector<uint8_t> out;
+  out.reserve((input.size() / 4) * 3);
+  for (size_t i = 0; i < input.size(); i += 4) {
+    int a = val(input[i]);
+    int b = val(input[i + 1]);
+    if (a < 0 || b < 0)
+      return std::nullopt;
+    bool pad2 = (input[i + 2] == '=');
+    bool pad3 = (input[i + 3] == '=');
+    if (pad2 && !pad3)
+      return std::nullopt;
+    if ((pad2 || pad3) && (i + 4 != input.size()))
+      return std::nullopt;
+    int c = pad2 ? 0 : val(input[i + 2]);
+    int d = pad3 ? 0 : val(input[i + 3]);
+    if (c < 0 || d < 0)
+      return std::nullopt;
+    uint32_t v = (uint32_t(a) << 18) | (uint32_t(b) << 12) |
+                 (uint32_t(c) << 6) | uint32_t(d);
+    out.push_back(uint8_t((v >> 16) & 0xFF));
+    if (!pad2)
+      out.push_back(uint8_t((v >> 8) & 0xFF));
+    if (!pad3)
+      out.push_back(uint8_t(v & 0xFF));
+  }
+  return out;
+}
 
 uint64_t monotonic_ms() {
   return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -198,105 +275,131 @@ bool wait_tls_poll(int fd, bool want_read, bool want_write, uint64_t deadline) {
   }
 }
 
+class PinnedMeshClient {
+  Fd sock;
+  MeshTlsContext ctx;
+  TlsChannel ch;
+  std::string peer_pub;
+  std::string rx_buf;
+
+public:
+  PinnedMeshClient(const HostIdentity &identity, const std::string &addr,
+                   const std::string &expected_fingerprint, int timeout_ms) {
+    if (expected_fingerprint.size() != 64) {
+      throw Problem(ErrorCode::Invalid,
+                    "expected 64-char hex fingerprint for mesh peer");
+    }
+    uint64_t deadline = monotonic_ms() + uint64_t(std::max(timeout_ms, 500));
+    sock = connect_tcp_nonblock(addr, timeout_ms);
+
+    // Pin strictly to expected_fingerprint BEFORE sending any application data!
+    ctx = MeshTlsContext::make_client(
+        identity, [expected_fingerprint](std::string_view fp, std::string_view) {
+          return crypto::constant_time_equal(fp, expected_fingerprint);
+        });
+    ch = ctx.connect(sock.fd);
+
+    while (!ch.handshake_done()) {
+      TlsStepResult st = ch.handshake_step();
+      if (st == TlsStepResult::Ok)
+        break;
+      if (st == TlsStepResult::WantRead || st == TlsStepResult::WantWrite) {
+        if (!wait_tls_poll(sock.fd, st == TlsStepResult::WantRead,
+                           st == TlsStepResult::WantWrite, deadline)) {
+          throw Problem(ErrorCode::Io, "mTLS handshake timed out");
+        }
+        continue;
+      }
+      throw Problem(ErrorCode::Invalid,
+                    "mTLS handshake failed (pin mismatch or rejected): " +
+                        ch.last_error());
+    }
+
+    if (!crypto::constant_time_equal(ch.peer_fingerprint(),
+                                     expected_fingerprint)) {
+      throw Problem(ErrorCode::Invalid,
+                    "mTLS peer fingerprint mismatch after handshake");
+    }
+    peer_pub = ch.peer_pubkey_pem();
+  }
+
+  ~PinnedMeshClient() { (void)ch.shutdown(); }
+
+  const std::string &peer_pubkey_pem() const { return peer_pub; }
+
+  Json rpc(const Json &request_obj, int timeout_ms) {
+    uint64_t deadline = monotonic_ms() + uint64_t(std::max(timeout_ms, 500));
+    std::string line = request_obj.dump();
+    line.push_back('\n');
+    size_t sent = 0;
+    while (sent < line.size()) {
+      auto wr = ch.write(std::span<const uint8_t>(
+          reinterpret_cast<const uint8_t *>(line.data() + sent),
+          line.size() - sent));
+      if (wr.status == TlsStepResult::Ok) {
+        sent += wr.bytes;
+        continue;
+      }
+      if (wr.status == TlsStepResult::WantRead ||
+          wr.status == TlsStepResult::WantWrite) {
+        if (!wait_tls_poll(sock.fd, wr.status == TlsStepResult::WantRead,
+                           wr.status == TlsStepResult::WantWrite, deadline)) {
+          throw Problem(ErrorCode::Io, "mTLS write timed out");
+        }
+        continue;
+      }
+      throw Problem(ErrorCode::Io, "mTLS write failed: " + wr.error);
+    }
+
+    uint8_t buf[8192];
+    while (rx_buf.find('\n') == std::string::npos) {
+      auto rd = ch.read(buf);
+      if (rd.status == TlsStepResult::Ok) {
+        if (rx_buf.size() + rd.bytes > kMaxMeshLineBytes)
+          throw Problem(ErrorCode::Limit, "mesh reply exceeded size limit");
+        rx_buf.append(reinterpret_cast<const char *>(buf), rd.bytes);
+        continue;
+      }
+      if (rd.status == TlsStepResult::WantRead ||
+          rd.status == TlsStepResult::WantWrite) {
+        if (!wait_tls_poll(sock.fd, rd.status == TlsStepResult::WantRead,
+                           rd.status == TlsStepResult::WantWrite, deadline)) {
+          throw Problem(ErrorCode::Io, "mTLS read timed out");
+        }
+        continue;
+      }
+      if (rd.status == TlsStepResult::Closed)
+        break;
+      throw Problem(ErrorCode::Io, "mTLS read failed: " + rd.error);
+    }
+
+    auto nl = rx_buf.find('\n');
+    std::string resp_line;
+    if (nl != std::string::npos) {
+      resp_line = rx_buf.substr(0, nl);
+      rx_buf.erase(0, nl + 1);
+    } else {
+      resp_line = std::move(rx_buf);
+      rx_buf.clear();
+    }
+    if (!resp_line.empty() && resp_line.back() == '\r')
+      resp_line.pop_back();
+    if (resp_line.empty())
+      throw Problem(ErrorCode::Io, "empty reply from mesh peer");
+    Json reply = Json::parse(resp_line, nullptr, false);
+    if (!reply.is_object())
+      throw Problem(ErrorCode::Invalid, "malformed JSON reply from mesh peer");
+    return reply;
+  }
+};
+
 Json mesh_client_rpc(const HostIdentity &identity, const std::string &addr,
                      const std::string &expected_fingerprint,
                      const Json &request_obj, int timeout_ms,
                      std::string &out_peer_pubkey_pem) {
-  if (expected_fingerprint.size() != 64) {
-    throw Problem(ErrorCode::Invalid,
-                  "expected 64-char hex fingerprint for mesh peer");
-  }
-  uint64_t deadline = monotonic_ms() + uint64_t(std::max(timeout_ms, 500));
-  Fd sock = connect_tcp_nonblock(addr, timeout_ms);
-
-  // Pin strictly to expected_fingerprint BEFORE sending any application data!
-  auto ctx = MeshTlsContext::make_client(
-      identity, [expected_fingerprint](std::string_view fp, std::string_view) {
-        return crypto::constant_time_equal(fp, expected_fingerprint);
-      });
-  TlsChannel ch = ctx.connect(sock.fd);
-
-  // Drive TLS 1.3 mutual-auth handshake to completion.
-  while (!ch.handshake_done()) {
-    TlsStepResult st = ch.handshake_step();
-    if (st == TlsStepResult::Ok)
-      break;
-    if (st == TlsStepResult::WantRead || st == TlsStepResult::WantWrite) {
-      if (!wait_tls_poll(sock.fd, st == TlsStepResult::WantRead,
-                         st == TlsStepResult::WantWrite, deadline)) {
-        throw Problem(ErrorCode::Io, "mTLS handshake timed out");
-      }
-      continue;
-    }
-    throw Problem(ErrorCode::Invalid,
-                  "mTLS handshake failed (pin mismatch or rejected): " +
-                      ch.last_error());
-  }
-
-  // Double-check verified peer fingerprint & public key before sending secret!
-  if (!crypto::constant_time_equal(ch.peer_fingerprint(),
-                                   expected_fingerprint)) {
-    throw Problem(ErrorCode::Invalid,
-                  "mTLS peer fingerprint mismatch after handshake");
-  }
-  out_peer_pubkey_pem = ch.peer_pubkey_pem();
-
-  std::string line = request_obj.dump();
-  line.push_back('\n');
-  size_t sent = 0;
-  while (sent < line.size()) {
-    auto wr = ch.write(std::span<const uint8_t>(
-        reinterpret_cast<const uint8_t *>(line.data() + sent),
-        line.size() - sent));
-    if (wr.status == TlsStepResult::Ok) {
-      sent += wr.bytes;
-      continue;
-    }
-    if (wr.status == TlsStepResult::WantRead ||
-        wr.status == TlsStepResult::WantWrite) {
-      if (!wait_tls_poll(sock.fd, wr.status == TlsStepResult::WantRead,
-                         wr.status == TlsStepResult::WantWrite, deadline)) {
-        throw Problem(ErrorCode::Io, "mTLS write timed out");
-      }
-      continue;
-    }
-    throw Problem(ErrorCode::Io, "mTLS write failed: " + wr.error);
-  }
-
-  std::string rx;
-  uint8_t buf[4096];
-  while (rx.find('\n') == std::string::npos) {
-    auto rd = ch.read(buf);
-    if (rd.status == TlsStepResult::Ok) {
-      if (rx.size() + rd.bytes > kMaxMeshLineBytes)
-        throw Problem(ErrorCode::Limit, "mesh reply exceeded size limit");
-      rx.append(reinterpret_cast<const char *>(buf), rd.bytes);
-      continue;
-    }
-    if (rd.status == TlsStepResult::WantRead ||
-        rd.status == TlsStepResult::WantWrite) {
-      if (!wait_tls_poll(sock.fd, rd.status == TlsStepResult::WantRead,
-                         rd.status == TlsStepResult::WantWrite, deadline)) {
-        throw Problem(ErrorCode::Io, "mTLS read timed out");
-      }
-      continue;
-    }
-    if (rd.status == TlsStepResult::Closed)
-      break;
-    throw Problem(ErrorCode::Io, "mTLS read failed: " + rd.error);
-  }
-
-  (void)ch.shutdown();
-
-  auto nl = rx.find('\n');
-  if (nl != std::string::npos)
-    rx.resize(nl);
-  if (rx.empty())
-    throw Problem(ErrorCode::Io, "empty reply from mesh peer");
-  Json reply = Json::parse(rx, nullptr, false);
-  if (!reply.is_object())
-    throw Problem(ErrorCode::Invalid, "malformed JSON reply from mesh peer");
-  return reply;
+  PinnedMeshClient cli(identity, addr, expected_fingerprint, timeout_ms);
+  out_peer_pubkey_pem = cli.peer_pubkey_pem();
+  return cli.rpc(request_obj, timeout_ms);
 }
 
 } // namespace
@@ -393,6 +496,206 @@ MeshPingReply mesh_client_ping(const HostIdentity &identity,
   return out;
 }
 
+MeshReleasePullResult mesh_client_pull_release(
+    const HostIdentity &identity, const std::string &addr,
+    const std::string &expected_fingerprint, const std::string &channel,
+    const HostReleaseCaps &host_caps, const TrustedReleaseKeys &trusted_keys,
+    const ReleaseTrustStore &trust_store, ReleaseCache &release_cache,
+    uint64_t wall_now_ms, bool allow_same_seq, int timeout_ms) {
+  PinnedMeshClient cli(identity, addr, expected_fingerprint, timeout_ms);
+  Json latest_req{
+      {"type", "release.latest"},
+      {"channel", channel},
+      {"target_os", host_caps.target_os},
+      {"target_arch", host_caps.target_arch},
+      {"keep_alive", true},
+  };
+  Json latest = cli.rpc(latest_req, timeout_ms);
+  if (!latest.value("ok", false)) {
+    throw Problem(ErrorCode::Invalid,
+                  latest.value("error", std::string("release.latest rejected")));
+  }
+  MeshReleasePullResult out;
+  if (!latest.value("has_release", false)) {
+    out.has_release = false;
+    return out;
+  }
+
+  std::string manifest_json;
+  if (latest.contains("manifest_json") && latest["manifest_json"].is_string()) {
+    manifest_json = latest["manifest_json"].get<std::string>();
+  } else if (latest.contains("manifest") && latest["manifest"].is_object()) {
+    manifest_json = latest["manifest"].dump();
+  } else {
+    throw Problem(ErrorCode::Invalid,
+                  "release.latest missing manifest payload");
+  }
+
+  // Strictly verify signed manifest BEFORE pulling any binary bytes!
+  ManifestVerifyResult vr = trust_store.verify_manifest(
+      manifest_json, trusted_keys, host_caps, wall_now_ms, allow_same_seq);
+  if (!vr.ok || !vr.manifest) {
+    throw Problem(ErrorCode::Invalid,
+                  vr.error.empty() ? "release manifest verification failed"
+                                   : vr.error);
+  }
+  const ReleaseManifest &manifest = *vr.manifest;
+  if (manifest.channel != channel) {
+    throw Problem(ErrorCode::Invalid,
+                  "peer returned release for wrong channel: " +
+                      manifest.channel);
+  }
+
+  // Reuse already cached release if binary on disk still matches exact SHA-256.
+  if (auto cached = release_cache.get(manifest.sha256)) {
+    try {
+      auto dig = hash_file_streaming(cached->binary_path);
+      if (dig.size == manifest.size && dig.sha256_hex == manifest.sha256) {
+        out.has_release = true;
+        out.manifest = manifest;
+        out.manifest_json = canonical_signed_manifest_json(manifest);
+        out.binary_path = cached->binary_path;
+        out.already_cached = true;
+        return out;
+      }
+    } catch (...) {
+    }
+  }
+
+  release_cache.begin_download(manifest.sha256, manifest.size);
+  try {
+    uint64_t offset = 0;
+    while (offset < manifest.size) {
+      size_t req_len = static_cast<size_t>(
+          std::min<uint64_t>(manifest.size - offset, kMaxMeshChunkRawBytes));
+      bool more_after = (offset + req_len < manifest.size);
+      Json chunk_req{
+          {"type", "release.chunk"},
+          {"sha256", manifest.sha256},
+          {"offset", offset},
+          {"max_bytes", req_len},
+          {"keep_alive", more_after},
+      };
+      Json chunk_rep = cli.rpc(chunk_req, timeout_ms);
+      if (!chunk_rep.value("ok", false)) {
+        throw Problem(
+            ErrorCode::Io,
+            chunk_rep.value("error", std::string("release.chunk failed")));
+      }
+      if (!chunk_rep.contains("data_b64") ||
+          !chunk_rep["data_b64"].is_string()) {
+        throw Problem(ErrorCode::Invalid,
+                      "release.chunk missing data_b64 field");
+      }
+      auto decoded = base64_decode(chunk_rep["data_b64"].get<std::string>());
+      if (!decoded) {
+        throw Problem(ErrorCode::Invalid,
+                      "release.chunk invalid base64 payload");
+      }
+      if (decoded->empty() || decoded->size() > kMaxMeshChunkRawBytes ||
+          offset + decoded->size() > manifest.size) {
+        throw Problem(ErrorCode::Invalid,
+                      "release.chunk unexpected chunk length");
+      }
+      release_cache.write_chunk(manifest.sha256, offset, *decoded);
+      offset += decoded->size();
+    }
+
+    ReleaseManifest finalized = release_cache.finalize_download(
+        manifest.sha256, manifest.size, manifest_json, trusted_keys, host_caps,
+        wall_now_ms, &trust_store, allow_same_seq);
+    auto cached = release_cache.get(finalized.sha256);
+    if (!cached) {
+      throw Problem(ErrorCode::Io,
+                    "finalized release missing from ReleaseCache");
+    }
+    out.has_release = true;
+    out.manifest = finalized;
+    out.manifest_json = canonical_signed_manifest_json(finalized);
+    out.binary_path = cached->binary_path;
+    out.already_cached = false;
+    return out;
+  } catch (...) {
+    release_cache.abort_download(manifest.sha256);
+    throw;
+  }
+}
+
+bool mesh_client_announce_release(const HostIdentity &identity,
+                                  const std::string &addr,
+                                  const std::string &expected_fingerprint,
+                                  const std::string &manifest_json,
+                                  int timeout_ms) {
+  try {
+    Json req{
+        {"type", "release.announce"},
+        {"manifest_json", manifest_json},
+    };
+    if (Json parsed = Json::parse(manifest_json, nullptr, false);
+        parsed.is_object()) {
+      req["manifest"] = std::move(parsed);
+    }
+    std::string peer_pub;
+    Json reply = mesh_client_rpc(identity, addr, expected_fingerprint, req,
+                                 timeout_ms, peer_pub);
+    return reply.value("ok", false);
+  } catch (...) {
+    return false;
+  }
+}
+
+MeshConfigPushReply mesh_client_push_config(
+    const HostIdentity &identity, const std::string &addr,
+    const std::string &expected_fingerprint, const std::string &bundle_json,
+    int timeout_ms) {
+  Json req{
+      {"type", "config.sync"},
+      {"bundle_json", bundle_json},
+  };
+  if (Json parsed = Json::parse(bundle_json, nullptr, false);
+      parsed.is_object()) {
+    req["bundle"] = std::move(parsed);
+  }
+  std::string peer_pub;
+  Json reply = mesh_client_rpc(identity, addr, expected_fingerprint, req,
+                               timeout_ms, peer_pub);
+  MeshConfigPushReply out;
+  out.ok = reply.value("ok", false);
+  out.status = reply.value("status", out.ok ? "applied" : "error");
+  out.message = reply.value("message", reply.value("error", std::string{}));
+  return out;
+}
+
+MeshConfigPullReply mesh_client_pull_config(
+    const HostIdentity &identity, const std::string &addr,
+    const std::string &expected_fingerprint, const std::string &ns,
+    int timeout_ms) {
+  Json req{
+      {"type", "config.latest"},
+      {"namespace", ns},
+  };
+  std::string peer_pub;
+  Json reply = mesh_client_rpc(identity, addr, expected_fingerprint, req,
+                               timeout_ms, peer_pub);
+  if (!reply.value("ok", false)) {
+    throw Problem(ErrorCode::Invalid,
+                  reply.value("error", std::string("config.latest rejected")));
+  }
+  MeshConfigPullReply out;
+  out.ns = ns;
+  out.has_bundle = reply.value("has_bundle", false);
+  if (out.has_bundle) {
+    if (reply.contains("bundle_json") && reply["bundle_json"].is_string())
+      out.bundle_json = reply["bundle_json"].get<std::string>();
+    else if (reply.contains("bundle") && reply["bundle"].is_object())
+      out.bundle_json = reply["bundle"].dump();
+    else
+      throw Problem(ErrorCode::Invalid,
+                    "config.latest missing bundle payload");
+  }
+  return out;
+}
+
 struct MeshServer::Impl {
   enum class State : uint8_t {
     Handshaking,
@@ -409,6 +712,7 @@ struct MeshServer::Impl {
     std::string rx;
     std::string tx;
     size_t tx_off{};
+    bool keep_alive{};
     bool drop{};
   };
 
@@ -420,6 +724,7 @@ struct MeshServer::Impl {
   std::function<std::string()> local_label_fn;
   std::function<uint64_t()> now_ms_fn;
   std::function<uint64_t()> wall_now_ms_fn;
+  MeshServerStores stores;
 
   Fd listener;
   MeshTlsContext tls_ctx;
@@ -429,10 +734,10 @@ struct MeshServer::Impl {
        KnownPeersStore &peers, AuditLog &audit,
        std::function<std::string()> label_fn,
        std::function<uint64_t()> now_fn,
-       std::function<uint64_t()> wall_fn)
+       std::function<uint64_t()> wall_fn, MeshServerStores st)
       : ep(epoll_fd), identity(ident), known_peers(peers), audit_log(audit),
         local_label_fn(std::move(label_fn)), now_ms_fn(std::move(now_fn)),
-        wall_now_ms_fn(std::move(wall_fn)) {
+        wall_now_ms_fn(std::move(wall_fn)), stores(std::move(st)) {
     listener = bind_tcp_listener(listen_addr, bound_addr);
     // Accept any valid Ed25519 certificate during TLS 1.3 handshake (which
     // cryptographically proves possession of the private key). Authorization
@@ -529,10 +834,12 @@ struct MeshServer::Impl {
     }
 
     std::string type = req["type"].get<std::string>();
+    c.keep_alive = req.value("keep_alive", false);
     std::string my_label = local_label_fn ? local_label_fn() : "local";
     std::string my_peer_id = "peer-" + identity.short_id();
 
     if (type == "mesh.join") {
+      c.keep_alive = false;
       std::string invite_id = req.value("invite_id", std::string{});
       std::string secret = req.value("secret", std::string{});
       std::string joiner_label = req.value("label", std::string{});
@@ -563,16 +870,17 @@ struct MeshServer::Impl {
       return;
     }
 
+    // All non-join mesh RPCs are STRICTLY for active pinned peers ONLY!
+    auto active = known_peers.find_active_peer_by_fingerprint(peer_fp);
+    if (!active) {
+      c.keep_alive = false;
+      record_audit(peer_fp, type, "peer:" + short_fingerprint(peer_fp), "deny",
+                   "unpinned_or_revoked");
+      queue_reply(c, {{"ok", false}, {"error", "peer not pinned or revoked"}});
+      return;
+    }
+
     if (type == "mesh.ping") {
-      auto active = known_peers.find_active_peer_by_fingerprint(peer_fp);
-      if (!active) {
-        record_audit(peer_fp, "mesh.ping",
-                     "peer:" + short_fingerprint(peer_fp), "deny",
-                     "unpinned_or_revoked");
-        queue_reply(c,
-                    {{"ok", false}, {"error", "peer not pinned or revoked"}});
-        return;
-      }
       queue_reply(c, {{"ok", true},
                       {"peer_id", my_peer_id},
                       {"label", my_label},
@@ -581,6 +889,146 @@ struct MeshServer::Impl {
       return;
     }
 
+    if (type == "release.latest" || type == "release.announce") {
+      if (type == "release.announce" &&
+          (req.contains("manifest") || req.contains("manifest_json"))) {
+        SIDE2_LOG_INFO("mesh", "received release.announce from pinned peer "
+                                   << active->peer_id);
+        record_audit(peer_fp, "release.announce", "peer:" + active->peer_id,
+                     "allow", "ok");
+      }
+      std::string channel =
+          req.value("channel", stores.default_channel.empty()
+                                   ? std::string("stable")
+                                   : stores.default_channel);
+      std::string target_os = req.value("target_os", current_target_os());
+      std::string target_arch =
+          req.value("target_arch", current_target_arch());
+      if (!stores.release_cache) {
+        queue_reply(c, {{"ok", true},
+                        {"has_release", false},
+                        {"manifest", nullptr}});
+        return;
+      }
+      auto latest = stores.release_cache->latest_for(
+          channel, target_os, target_arch, stores.release_trust);
+      if (!latest) {
+        queue_reply(c, {{"ok", true},
+                        {"has_release", false},
+                        {"manifest", nullptr}});
+        return;
+      }
+      std::string canon = canonical_signed_manifest_json(latest->manifest);
+      Json mjson = Json::parse(canon, nullptr, false);
+      queue_reply(c, {{"ok", true},
+                      {"has_release", true},
+                      {"manifest", std::move(mjson)},
+                      {"manifest_json", std::move(canon)}});
+      return;
+    }
+
+    if (type == "release.chunk") {
+      if (!stores.release_cache) {
+        queue_reply(c, {{"ok", false}, {"error", "release cache unavailable"}});
+        return;
+      }
+      std::string sha = req.value("sha256", std::string{});
+      uint64_t offset = req.value("offset", uint64_t{0});
+      uint64_t max_req = req.value("max_bytes", uint64_t{kMaxMeshChunkRawBytes});
+      size_t clamped = static_cast<size_t>(
+          std::clamp<uint64_t>(max_req, 1ULL, kMaxMeshChunkRawBytes));
+      try {
+        auto chunk = stores.release_cache->read_chunk(sha, offset, clamped);
+        std::string b64 = base64_encode(chunk.data);
+        queue_reply(c, {{"ok", true},
+                        {"sha256", sha},
+                        {"offset", chunk.offset},
+                        {"size", chunk.data.size()},
+                        {"total_size", chunk.total_size},
+                        {"eof", chunk.eof},
+                        {"data_b64", std::move(b64)}});
+      } catch (const std::exception &e) {
+        queue_reply(c, {{"ok", false}, {"error", e.what()}});
+      }
+      return;
+    }
+
+    if (type == "config.latest") {
+      if (!stores.mesh_config) {
+        queue_reply(c, {{"ok", true},
+                        {"has_bundle", false},
+                        {"bundle", nullptr}});
+        return;
+      }
+      std::string ns = req.value("namespace", std::string{});
+      if (!is_allowed_config_namespace(ns)) {
+        queue_reply(c, {{"ok", false},
+                        {"error", "unknown config namespace: " + ns}});
+        return;
+      }
+      auto active_b = stores.mesh_config->active_bundle(ns);
+      if (!active_b) {
+        queue_reply(c, {{"ok", true},
+                        {"namespace", ns},
+                        {"has_bundle", false},
+                        {"bundle", nullptr}});
+        return;
+      }
+      queue_reply(c, {{"ok", true},
+                      {"namespace", ns},
+                      {"has_bundle", true},
+                      {"bundle", bundle_to_json(*active_b)},
+                      {"bundle_json", bundle_to_json_string(*active_b)}});
+      return;
+    }
+
+    if (type == "config.sync") {
+      if (!stores.mesh_config) {
+        queue_reply(c, {{"ok", false}, {"error", "mesh config unavailable"}});
+        return;
+      }
+      std::string bundle_str;
+      if (req.contains("bundle_json") && req["bundle_json"].is_string()) {
+        bundle_str = req["bundle_json"].get<std::string>();
+      } else if (req.contains("bundle") && req["bundle"].is_object()) {
+        bundle_str = req["bundle"].dump();
+      } else {
+        record_audit(peer_fp, "config.sync", "peer:" + active->peer_id, "deny",
+                     "missing_bundle");
+        queue_reply(c, {{"ok", false}, {"error", "missing config bundle"}});
+        return;
+      }
+      uint64_t wall = wall_now_ms_fn ? wall_now_ms_fn() : 0;
+      auto res = stores.mesh_config->verify_and_apply(bundle_str, wall);
+      std::string st_name(config_apply_status_name(res.status));
+      record_audit(peer_fp, "config.sync", "peer:" + active->peer_id,
+                   res.ok() ? "allow" : "deny", st_name);
+      Json rep{
+          {"ok", res.ok()},
+          {"status", st_name},
+          {"message", res.message},
+      };
+      if (res.applied) {
+        rep["namespace"] = res.applied->ns;
+        rep["revision"] = res.applied->revision;
+        rep["sha256"] = res.applied->sha256;
+      }
+      if (res.conflict) {
+        rep["conflict"] = {
+            {"ns", res.conflict->ns},
+            {"current_revision", res.conflict->current_revision},
+            {"current_sha256", res.conflict->current_sha256},
+            {"incoming_revision", res.conflict->incoming_revision},
+            {"incoming_sha256", res.conflict->incoming_sha256},
+            {"incoming_parent_sha256", res.conflict->incoming_parent_sha256},
+            {"diff_keys", res.conflict->diff_keys},
+        };
+      }
+      queue_reply(c, rep);
+      return;
+    }
+
+    c.keep_alive = false;
     record_audit(peer_fp, "mesh." + type, "peer:" + short_fingerprint(peer_fp),
                  "deny", "unsupported");
     queue_reply(c, {{"ok", false}, {"error", "unsupported mesh request"}});
@@ -602,7 +1050,16 @@ struct MeshServer::Impl {
       }
 
       if (c.state == State::Reading) {
-        uint8_t buf[4096];
+        auto nl = c.rx.find('\n');
+        if (nl != std::string::npos) {
+          std::string line = c.rx.substr(0, nl);
+          c.rx.erase(0, nl + 1);
+          if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+          handle_request_line(c, line);
+          continue;
+        }
+        uint8_t buf[8192];
         auto rd = c.tls.read(buf);
         if (rd.status == TlsStepResult::Ok) {
           if (c.rx.size() + rd.bytes > kMaxMeshLineBytes) {
@@ -610,14 +1067,6 @@ struct MeshServer::Impl {
             break;
           }
           c.rx.append(reinterpret_cast<const char *>(buf), rd.bytes);
-          auto nl = c.rx.find('\n');
-          if (nl != std::string::npos) {
-            std::string line = c.rx.substr(0, nl);
-            if (!line.empty() && line.back() == '\r')
-              line.pop_back();
-            handle_request_line(c, line);
-            continue;
-          }
           continue;
         }
         if (rd.status == TlsStepResult::WantRead ||
@@ -629,6 +1078,15 @@ struct MeshServer::Impl {
 
       if (c.state == State::Writing) {
         if (c.tx_off >= c.tx.size()) {
+          if (c.keep_alive) {
+            c.tx.clear();
+            c.tx_off = 0;
+            c.keep_alive = false;
+            uint64_t now = now_ms_fn ? now_ms_fn() : monotonic_ms();
+            c.deadline_ms = now + kMeshConnTimeoutMs;
+            c.state = State::Reading;
+            continue;
+          }
           (void)c.tls.shutdown();
           c.state = State::Closing;
           c.drop = true;
@@ -734,12 +1192,14 @@ MeshServer::MeshServer(int epoll_fd, std::string listen_addr,
                        KnownPeersStore &known_peers, AuditLog &audit_log,
                        std::function<std::string()> local_label_fn,
                        std::function<uint64_t()> now_ms_fn,
-                       std::function<uint64_t()> wall_now_ms_fn)
+                       std::function<uint64_t()> wall_now_ms_fn,
+                       MeshServerStores stores)
     : impl(std::make_unique<Impl>(epoll_fd, std::move(listen_addr), identity,
                                   known_peers, audit_log,
                                   std::move(local_label_fn),
                                   std::move(now_ms_fn),
-                                  std::move(wall_now_ms_fn))) {}
+                                  std::move(wall_now_ms_fn),
+                                  std::move(stores))) {}
 
 MeshServer::~MeshServer() = default;
 

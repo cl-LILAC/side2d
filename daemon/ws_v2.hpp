@@ -2,7 +2,9 @@
 #include "daemon/audit.hpp"
 #include "daemon/auth.hpp"
 #include "daemon/crypto.hpp"
+#include "daemon/mesh_config.hpp"
 #include "daemon/ops.hpp"
+#include "daemon/release.hpp"
 #include "shared/io.hpp"
 #include "shared/protocol.hpp"
 #include <cstdint>
@@ -65,6 +67,16 @@ struct WsV2Host {
   AuditLog *audit_log{nullptr};
   const HostIdentity *host_identity{nullptr};
   KnownPeersStore *known_peers{nullptr};
+  ReleaseTrustStore *release_trust{nullptr};
+  ReleaseCache *release_cache{nullptr};
+  MeshConfigStore *mesh_config{nullptr};
+  std::string state_dir;
+  std::string ipc_socket_path;
+  std::string release_root;
+  std::string auto_update_mode{"stage"};
+  std::string update_channel{"stable"};
+  std::string trusted_release_keys_path;
+  std::string current_exe_sha256;
   std::function<std::string()> mesh_listen_addr;
   std::function<void(const std::string &token_id)> on_token_revoked;
   std::string tcp_listen_addr;

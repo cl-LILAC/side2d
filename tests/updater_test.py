@@ -207,7 +207,9 @@ def main() -> int:
     assert side2d_bin.is_file() and os.access(side2d_bin, os.X_OK), f"missing side2d: {side2d_bin}"
     assert updater_bin.is_file() and os.access(updater_bin, os.X_OK), f"missing updater: {updater_bin}"
 
-    tmp = Path(tempfile.mkdtemp(prefix="side2_updater_test_"))
+    # Keep AF_UNIX socket paths well under Linux's 108-byte sun_path limit even
+    # when build wrappers set a long worktree-local TMPDIR.
+    tmp = Path(tempfile.mkdtemp(prefix="s2ut_", dir="/tmp"))
     pid_file = tmp / "supervisor.pid"
     shell_pid = -1
     holder_pids_to_clean = []

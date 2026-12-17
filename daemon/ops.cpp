@@ -323,7 +323,7 @@ static_assert(std::variant_size_v<Message> == 133,
               "update daemon/ops.cpp message classification table when adding "
               "new Message alternatives");
 
-constexpr std::array<OpSpec, 37> kWsV2Methods{{
+constexpr std::array<OpSpec, 44> kWsV2Methods{{
     {"ping", OpKind::Read, Scope::None, true},
     {"resume", OpKind::Read, Scope::None, true},
     {"workspace.get", OpKind::Read, Scope::WorkspaceRead, true},
@@ -362,6 +362,13 @@ constexpr std::array<OpSpec, 37> kWsV2Methods{{
     {"mesh.list", OpKind::Read, Scope::AdminMesh, true},
     {"mesh.revoke", OpKind::Admin, Scope::AdminMesh, true},
     {"mesh.ping", OpKind::Read, Scope::AdminMesh, true},
+    {"mesh.publish_release", OpKind::Admin, Scope::AdminUpdate, true},
+    {"mesh.sync_release", OpKind::Admin, Scope::AdminUpdate, true},
+    {"mesh.update_status", OpKind::Read, Scope::AdminUpdate, true},
+    {"mesh.config_publish", OpKind::IdempotentWrite, Scope::ConfigWrite, true},
+    {"mesh.config_sync", OpKind::IdempotentWrite, Scope::ConfigWrite, true},
+    {"mesh.config_status", OpKind::Read, Scope::ConfigRead, true},
+    {"mesh.config_rollback", OpKind::IdempotentWrite, Scope::ConfigWrite, true},
 }};
 
 struct NamedScope {

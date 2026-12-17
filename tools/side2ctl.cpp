@@ -1,5 +1,9 @@
 #include "daemon/agent_status.hpp"
+#include "daemon/crypto.hpp"
+#include "daemon/mesh_config.hpp"
+#include "daemon/release.hpp"
 #include "shared/io.hpp"
+#include "tools/updater.hpp"
 #include "tools/ws_bridge.hpp"
 #include <algorithm>
 #include <array>
@@ -168,6 +172,17 @@ void usage() {
       "  mesh invite --label <name> [--scopes <csv>] [--ttl <dur>] [--addr <host:port>] [--json]\n"
       "  mesh join [<uri>] [--invite-file <path>] [--label <name>] [--scopes <csv>] [--json]\n"
       "  mesh ping <peer_id_or_fp> [--addr <host:port>] [--fp <hex>] [--json]\n"
+      "  mesh publish-release <binary_path> <manifest_path> [--json]\n"
+      "  mesh sync-release [--peer <addr>] [--fp <hex>] [--channel <ch>] [--apply] [--json]\n"
+      "  mesh update-status [--json]\n"
+      "  mesh config-publish <bundle.json> [--force] [--json]\n"
+      "  mesh config-sync [--peer <addr>] [--fp <hex>] [--ns <namespace>] [--force] [--json]\n"
+      "  mesh config-status [--json] | mesh config-rollback <namespace> [--json]\n"
+      "  release keygen --out-key <priv> --out-pub <pub> [--key-id <id>] [--json]\n"
+      "  release sign <binary> --key <priv> --key-id <id> --version <ver> --seq <u64> [opts...] [--out <manifest>]\n"
+      "  release verify <binary> <manifest> --trusted-keys <pub> [--json]\n"
+      "  config sign <ns> <data.json> --key <priv> --key-id <id> --rev <u64> [--parent <sha>] [--publisher <name>] [--ttl <dur>] [--out <bundle>]\n"
+      "  updater <apply|resume|status> [opts...]\n"
       "  ws-serve [--listen ADDR:PORT] [--token TOK | --token-file PATH] "
       "[--socket SOCK] [--state-dir DIR] [--print-token]\n"
       "           Phone Protocol v1 WebSocket bridge (docs/PHONE_PROTOCOL.md)");
@@ -395,9 +410,10 @@ std::pair<uint8_t, std::string> read_ws_frame(int fd, std::string &buf) {
 
 nlohmann::json ws_v2_call(const std::string &ws_sock_path,
                           const std::string &method,
-                          const nlohmann::json &params) {
+                          const nlohmann::json &params,
+                          int timeout_sec = 30) {
   Fd fd = connect_local(ws_sock_path);
-  timeval tv{10, 0};
+  timeval tv{timeout_sec, 0};
   setsockopt(fd.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
   setsockopt(fd.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 
@@ -899,6 +915,391 @@ int main(int argc, char **argv) {
     }
     if (cmd == "ws-serve") // connects per phone; must not hold a socket here
       return side2::phone::ws_serve_main(argc - i, argv + i, path);
+    if (cmd == "updater") {
+      std::vector<char *> fwd;
+      fwd.push_back(argv[0]);
+      for (int k = i; k < argc; ++k)
+        fwd.push_back(argv[k]);
+      return side2::side2_updater_main(int(fwd.size()), fwd.data());
+    }
+    if (cmd == "release") {
+      if (i >= argc)
+        usage();
+      std::string sub = argv[i++];
+      auto read_text_file = [](const std::string &fpath, size_t max_bytes) {
+        std::ifstream in(fpath, std::ios::binary);
+        if (!in)
+          throw std::runtime_error("cannot open file: " + fpath);
+        std::string raw((std::istreambuf_iterator<char>(in)), {});
+        if (raw.size() > max_bytes)
+          throw std::runtime_error("file exceeds size limit: " + fpath);
+        return raw;
+      };
+      auto write_text_file = [](const std::string &fpath,
+                                std::string_view content) {
+        std::filesystem::path p(fpath);
+        if (p.has_parent_path())
+          std::filesystem::create_directories(p.parent_path());
+        std::string tmp = fpath + ".tmp." + std::to_string(getpid());
+        {
+          std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+          out.write(content.data(), std::streamsize(content.size()));
+          if (!out)
+            throw std::runtime_error("failed writing file: " + fpath);
+        }
+        std::filesystem::rename(tmp, fpath);
+      };
+      auto wall_now_ms = []() {
+        return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count());
+      };
+
+      if (sub == "keygen") {
+        std::string out_key, out_pub, key_id;
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--out-key" && i < argc)
+            out_key = argv[i++];
+          else if (a == "--out-pub" && i < argc)
+            out_pub = argv[i++];
+          else if (a == "--key-id" && i < argc)
+            key_id = argv[i++];
+          else if (a == "--json")
+            json_out = true;
+          else
+            throw std::runtime_error("unknown release keygen option: " + a);
+        }
+        if (out_key.empty() || out_pub.empty())
+          throw std::runtime_error(
+              "release keygen requires --out-key <priv> and --out-pub <pub>");
+        if (key_id.empty())
+          key_id = "op-" + crypto::random_hex(4);
+        auto kp = generate_release_keypair(out_key, out_pub, key_id);
+        if (json_out) {
+          std::cout << nlohmann::json{
+                           {"key_id", kp.key_id},
+                           {"fingerprint", kp.fingerprint_hex},
+                           {"private_key_path", kp.private_key_path},
+                           {"public_key_path", kp.public_key_path},
+                       }
+                           .dump(2)
+                    << '\n';
+        } else {
+          std::cout << "key_id=" << kp.key_id << '\n'
+                    << "fingerprint=" << kp.fingerprint_hex << '\n'
+                    << "private_key_path=" << kp.private_key_path << '\n'
+                    << "public_key_path=" << kp.public_key_path << '\n';
+        }
+        return 0;
+      }
+
+      if (sub == "sign") {
+        std::string binary_path, key_path, key_id, out_path;
+        ReleaseSignParams params;
+        params.channel = "stable";
+        params.git_sha = current_release_git_sha();
+        if (params.git_sha.empty())
+          params.git_sha = "unknown";
+        params.target_os = current_target_os();
+        params.target_arch = current_target_arch();
+        params.abi_floor = current_abi_floor();
+        params.min_state_schema = current_state_schema_version();
+        params.max_state_schema = current_state_schema_version();
+        params.min_holder_rev = current_holder_protocol_rev();
+        uint64_t ttl_ms = 30ULL * 86400ULL * 1000ULL;
+        bool has_seq = false;
+        bool has_issued = false;
+        bool has_expires = false;
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--key" && i < argc)
+            key_path = argv[i++];
+          else if (a == "--key-id" && i < argc)
+            key_id = argv[i++];
+          else if (a == "--version" && i < argc)
+            params.version = argv[i++];
+          else if (a == "--seq" && i < argc) {
+            params.release_seq = std::stoull(argv[i++]);
+            has_seq = true;
+          } else if (a == "--channel" && i < argc)
+            params.channel = argv[i++];
+          else if (a == "--git-sha" && i < argc)
+            params.git_sha = argv[i++];
+          else if (a == "--arch" && i < argc)
+            params.target_arch = argv[i++];
+          else if (a == "--os" && i < argc)
+            params.target_os = argv[i++];
+          else if (a == "--abi" && i < argc)
+            params.abi_floor = argv[i++];
+          else if (a == "--min-state-schema" && i < argc)
+            params.min_state_schema = uint32_t(std::stoul(argv[i++]));
+          else if (a == "--max-state-schema" && i < argc)
+            params.max_state_schema = uint32_t(std::stoul(argv[i++]));
+          else if (a == "--min-holder-rev" && i < argc)
+            params.min_holder_rev = uint32_t(std::stoul(argv[i++]));
+          else if (a == "--ttl" && i < argc)
+            ttl_ms = parse_ttl_ms(argv[i++]);
+          else if (a == "--issued-at-ms" && i < argc) {
+            params.issued_at_ms = std::stoull(argv[i++]);
+            has_issued = true;
+          } else if (a == "--expires-at-ms" && i < argc) {
+            params.expires_at_ms = std::stoull(argv[i++]);
+            has_expires = true;
+          } else if (a == "--out" && i < argc)
+            out_path = argv[i++];
+          else if (a == "--json")
+            json_out = true;
+          else if (!a.starts_with("-") && binary_path.empty())
+            binary_path = std::move(a);
+          else
+            throw std::runtime_error("unknown release sign option: " + a);
+        }
+        if (binary_path.empty() || key_path.empty() || key_id.empty() ||
+            params.version.empty() || !has_seq) {
+          throw std::runtime_error(
+              "release sign requires <binary_path> --key <priv> --key-id <id> "
+              "--version <ver> --seq <u64>");
+        }
+        if (!has_issued)
+          params.issued_at_ms = wall_now_ms();
+        if (!has_expires)
+          params.expires_at_ms = params.issued_at_ms + ttl_ms;
+
+        std::string priv_pem = read_text_file(key_path, 64 * 1024);
+        auto signed_rel =
+            sign_release_binary(binary_path, priv_pem, key_id, params);
+        std::string out_json = signed_rel.canonical_json + "\n";
+        if (!out_path.empty()) {
+          write_text_file(out_path, out_json);
+          if (json_out) {
+            std::cout << nlohmann::json{
+                             {"ok", true},
+                             {"manifest_path", out_path},
+                             {"sha256", signed_rel.manifest.sha256},
+                             {"size", signed_rel.manifest.size},
+                             {"release_seq", signed_rel.manifest.release_seq},
+                             {"version", signed_rel.manifest.version},
+                             {"channel", signed_rel.manifest.channel},
+                         }
+                             .dump(2)
+                      << '\n';
+          } else {
+            std::cout << "signed manifest=" << out_path
+                      << " seq=" << signed_rel.manifest.release_seq
+                      << " sha256=" << signed_rel.manifest.sha256 << '\n';
+          }
+        } else {
+          std::cout << out_json;
+        }
+        return 0;
+      }
+
+      if (sub == "verify") {
+        std::string binary_path, manifest_path, trusted_keys_path;
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--trusted-keys" && i < argc)
+            trusted_keys_path = argv[i++];
+          else if (a == "--json")
+            json_out = true;
+          else if (!a.starts_with("-") && binary_path.empty())
+            binary_path = std::move(a);
+          else if (!a.starts_with("-") && manifest_path.empty())
+            manifest_path = std::move(a);
+          else
+            throw std::runtime_error("unknown release verify option: " + a);
+        }
+        if (binary_path.empty() || manifest_path.empty() ||
+            trusted_keys_path.empty()) {
+          throw std::runtime_error(
+              "release verify requires <binary_path> <manifest_path> "
+              "--trusted-keys <pub_path>");
+        }
+        auto trusted = TrustedReleaseKeys::load_file(trusted_keys_path);
+        std::string manifest_raw = read_text_file(manifest_path, 64 * 1024);
+        auto vr = verify_manifest_stateless(
+            manifest_raw, trusted, HostReleaseCaps::local_default(),
+            wall_now_ms());
+        if (!vr.ok || !vr.manifest) {
+          if (json_out) {
+            std::cout << nlohmann::json{{"ok", false}, {"error", vr.error}}
+                             .dump(2)
+                      << '\n';
+          } else {
+            std::cerr << "side2ctl release verify FAILED: " << vr.error << '\n';
+          }
+          return 1;
+        }
+        auto dig = hash_file_streaming(binary_path);
+        if (dig.size != vr.manifest->size ||
+            dig.sha256_hex != vr.manifest->sha256) {
+          std::string err =
+              "binary digest mismatch (expected sha256=" + vr.manifest->sha256 +
+              " size=" + std::to_string(vr.manifest->size) +
+              ", got sha256=" + dig.sha256_hex +
+              " size=" + std::to_string(dig.size) + ")";
+          if (json_out) {
+            std::cout << nlohmann::json{{"ok", false}, {"error", err}}.dump(2)
+                      << '\n';
+          } else {
+            std::cerr << "side2ctl release verify FAILED: " << err << '\n';
+          }
+          return 1;
+        }
+        if (json_out) {
+          std::cout << nlohmann::json{
+                           {"ok", true},
+                           {"version", vr.manifest->version},
+                           {"channel", vr.manifest->channel},
+                           {"release_seq", vr.manifest->release_seq},
+                           {"sha256", vr.manifest->sha256},
+                           {"size", vr.manifest->size},
+                           {"key_id", vr.manifest->key_id},
+                       }
+                           .dump(2)
+                    << '\n';
+        } else {
+          std::cout << "verified ok version=" << vr.manifest->version
+                    << " seq=" << vr.manifest->release_seq
+                    << " sha256=" << vr.manifest->sha256
+                    << " key_id=" << vr.manifest->key_id << '\n';
+        }
+        return 0;
+      }
+      usage();
+    }
+    if (cmd == "config") {
+      if (i >= argc)
+        usage();
+      std::string sub = argv[i++];
+      if (sub == "sign") {
+        std::string ns, data_path, key_path, key_id, parent_sha, publisher,
+            out_path;
+        uint64_t rev = 0;
+        bool has_rev = false;
+        uint64_t ttl_ms = 30ULL * 86400ULL * 1000ULL;
+        uint64_t issued_at = 0;
+        uint64_t expires_at = 0;
+        bool has_issued = false;
+        bool has_expires = false;
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--key" && i < argc)
+            key_path = argv[i++];
+          else if (a == "--key-id" && i < argc)
+            key_id = argv[i++];
+          else if (a == "--rev" && i < argc) {
+            rev = std::stoull(argv[i++]);
+            has_rev = true;
+          } else if (a == "--parent" && i < argc)
+            parent_sha = argv[i++];
+          else if (a == "--publisher" && i < argc)
+            publisher = argv[i++];
+          else if (a == "--ttl" && i < argc)
+            ttl_ms = parse_ttl_ms(argv[i++]);
+          else if (a == "--issued-at-ms" && i < argc) {
+            issued_at = std::stoull(argv[i++]);
+            has_issued = true;
+          } else if (a == "--expires-at-ms" && i < argc) {
+            expires_at = std::stoull(argv[i++]);
+            has_expires = true;
+          } else if (a == "--out" && i < argc)
+            out_path = argv[i++];
+          else if (a == "--json")
+            json_out = true;
+          else if (!a.starts_with("-") && ns.empty())
+            ns = std::move(a);
+          else if (!a.starts_with("-") && data_path.empty())
+            data_path = std::move(a);
+          else
+            throw std::runtime_error("unknown config sign option: " + a);
+        }
+        if (ns.empty() || data_path.empty() || key_path.empty() ||
+            key_id.empty() || !has_rev) {
+          throw std::runtime_error(
+              "config sign requires <namespace> <data.json> --key <priv> "
+              "--key-id <id> --rev <u64>");
+        }
+        if (publisher.empty()) {
+          char hbuf[256]{};
+          if (gethostname(hbuf, sizeof(hbuf) - 1) == 0 && hbuf[0] != '\0')
+            publisher = hbuf;
+          else
+            publisher = "operator";
+        }
+        uint64_t wall =
+            uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count());
+        if (!has_issued)
+          issued_at = wall;
+        if (!has_expires)
+          expires_at = issued_at + ttl_ms;
+
+        std::ifstream data_in(data_path, std::ios::binary);
+        if (!data_in)
+          throw std::runtime_error("cannot open config data file: " + data_path);
+        std::string data_raw((std::istreambuf_iterator<char>(data_in)), {});
+        auto parsed = parse_json_strict(data_raw);
+        if (!parsed.ok)
+          throw std::runtime_error("invalid config data JSON: " + parsed.error);
+
+        std::ifstream key_in(key_path, std::ios::binary);
+        if (!key_in)
+          throw std::runtime_error("cannot open signing key: " + key_path);
+        std::string priv_pem((std::istreambuf_iterator<char>(key_in)), {});
+
+        MeshConfigBundle bundle;
+        bundle.ns = ns;
+        bundle.revision = rev;
+        bundle.parent_sha256 = parent_sha;
+        bundle.issued_at_ms = issued_at;
+        bundle.expires_at_ms = expires_at;
+        bundle.publisher = publisher;
+        bundle.data = std::move(parsed.value);
+        sign_config_bundle(bundle, priv_pem, key_id);
+
+        std::string out_json = bundle_to_json(bundle).dump(2) + "\n";
+        if (!out_path.empty()) {
+          std::filesystem::path p(out_path);
+          if (p.has_parent_path())
+            std::filesystem::create_directories(p.parent_path());
+          std::string tmp = out_path + ".tmp." + std::to_string(getpid());
+          {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            out.write(out_json.data(), std::streamsize(out_json.size()));
+            if (!out)
+              throw std::runtime_error("failed writing bundle: " + out_path);
+          }
+          std::filesystem::rename(tmp, out_path);
+          if (json_out) {
+            std::cout << nlohmann::json{
+                             {"ok", true},
+                             {"bundle_path", out_path},
+                             {"namespace", bundle.ns},
+                             {"revision", bundle.revision},
+                             {"sha256", bundle.sha256},
+                             {"key_id", bundle.key_id},
+                         }
+                             .dump(2)
+                      << '\n';
+          } else {
+            std::cout << "signed config=" << out_path << " ns=" << bundle.ns
+                      << " rev=" << bundle.revision
+                      << " sha256=" << bundle.sha256 << '\n';
+          }
+        } else {
+          std::cout << out_json;
+        }
+        return 0;
+      }
+      usage();
+    }
     if (cmd == "token") {
       if (i >= argc)
         usage();
@@ -1231,6 +1632,280 @@ int main(int argc, char **argv) {
         else
           std::cout << "pong peer_id=" << res.value("peer_id", "")
                     << " fingerprint=" << res.value("fingerprint", "") << '\n';
+        return 0;
+      }
+      if (sub == "publish-release") {
+        std::string binary_path, manifest_path;
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--json")
+            json_out = true;
+          else if (a == "--ws-socket" && i < argc)
+            ws_sock = argv[i++];
+          else if (!a.starts_with("-") && binary_path.empty())
+            binary_path = std::move(a);
+          else if (!a.starts_with("-") && manifest_path.empty())
+            manifest_path = std::move(a);
+          else
+            throw std::runtime_error("unknown mesh publish-release option: " +
+                                     a);
+        }
+        if (binary_path.empty() || manifest_path.empty())
+          throw std::runtime_error(
+              "mesh publish-release requires <binary_path> <manifest_path>");
+        auto abs_bin = std::filesystem::absolute(binary_path).string();
+        auto abs_man = std::filesystem::absolute(manifest_path).string();
+        auto res = ws_v2_call(ws_sock, "mesh.publish_release",
+                              nlohmann::json{{"binary_path", abs_bin},
+                                             {"manifest_path", abs_man}},
+                              60);
+        if (json_out) {
+          std::cout << res.dump(2) << '\n';
+        } else {
+          const auto &m = res["manifest"];
+          std::cout << "published version=" << m.value("version", "")
+                    << " seq=" << m.value("release_seq", uint64_t{0})
+                    << " sha256=" << m.value("sha256", "")
+                    << " notified_peers=" << res.value("notified_peers", size_t{0})
+                    << '\n';
+        }
+        return 0;
+      }
+      if (sub == "sync-release") {
+        std::string peer_addr, fp, peer_id, channel;
+        bool apply = false;
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if ((a == "--peer" || a == "--addr") && i < argc)
+            peer_addr = argv[i++];
+          else if ((a == "--fp" || a == "--fingerprint") && i < argc)
+            fp = argv[i++];
+          else if (a == "--peer-id" && i < argc)
+            peer_id = argv[i++];
+          else if (a == "--channel" && i < argc)
+            channel = argv[i++];
+          else if (a == "--apply")
+            apply = true;
+          else if (a == "--json")
+            json_out = true;
+          else if (a == "--ws-socket" && i < argc)
+            ws_sock = argv[i++];
+          else
+            throw std::runtime_error("unknown mesh sync-release option: " + a);
+        }
+        nlohmann::json params = nlohmann::json::object();
+        if (!peer_addr.empty())
+          params["peer_addr"] = peer_addr;
+        if (!fp.empty())
+          params["peer_fingerprint"] = fp;
+        if (!peer_id.empty())
+          params["peer_id"] = peer_id;
+        if (!channel.empty())
+          params["channel"] = channel;
+        if (apply)
+          params["apply"] = true;
+        auto res = ws_v2_call(ws_sock, "mesh.sync_release", params, 60);
+        if (json_out) {
+          std::cout << res.dump(2) << '\n';
+        } else {
+          std::cout << "status=" << res.value("status", "")
+                    << " mode=" << res.value("auto_update_mode", "");
+          if (res.contains("manifest") && res["manifest"].is_object()) {
+            std::cout << " seq="
+                      << res["manifest"].value("release_seq", uint64_t{0})
+                      << " version=" << res["manifest"].value("version", "")
+                      << " sha256=" << res["manifest"].value("sha256", "");
+          }
+          std::cout << '\n';
+        }
+        return 0;
+      }
+      if (sub == "update-status") {
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--json")
+            json_out = true;
+          else if (a == "--ws-socket" && i < argc)
+            ws_sock = argv[i++];
+          else
+            throw std::runtime_error("unknown mesh update-status option: " + a);
+        }
+        auto res =
+            ws_v2_call(ws_sock, "mesh.update_status", nlohmann::json::object());
+        if (json_out) {
+          std::cout << res.dump(2) << '\n';
+        } else {
+          std::cout << "auto_update_mode=" << res.value("auto_update_mode", "")
+                    << '\n'
+                    << "channel=" << res.value("channel", "") << '\n'
+                    << "current_version=" << res.value("current_version", "")
+                    << '\n'
+                    << "current_sha256=" << res.value("current_sha256", "")
+                    << '\n'
+                    << "release_root=" << res.value("release_root", "") << '\n';
+          if (res.contains("staged_latest") &&
+              res["staged_latest"].is_object()) {
+            const auto &m = res["staged_latest"]["manifest"];
+            std::cout << "staged_latest=seq:"
+                      << m.value("release_seq", uint64_t{0})
+                      << " version:" << m.value("version", "")
+                      << " sha256:" << m.value("sha256", "") << '\n';
+          }
+        }
+        return 0;
+      }
+      if (sub == "config-publish") {
+        std::string bundle_path;
+        bool force = false;
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--force" || a == "--force-resolve")
+            force = true;
+          else if (a == "--json")
+            json_out = true;
+          else if (a == "--ws-socket" && i < argc)
+            ws_sock = argv[i++];
+          else if (!a.starts_with("-") && bundle_path.empty())
+            bundle_path = std::move(a);
+          else
+            throw std::runtime_error("unknown mesh config-publish option: " +
+                                     a);
+        }
+        if (bundle_path.empty())
+          throw std::runtime_error(
+              "mesh config-publish requires <bundle.json>");
+        std::ifstream in(bundle_path, std::ios::binary);
+        if (!in)
+          throw std::runtime_error("cannot open bundle file: " + bundle_path);
+        std::string raw((std::istreambuf_iterator<char>(in)), {});
+        auto res = ws_v2_call(ws_sock, "mesh.config_publish",
+                              nlohmann::json{{"bundle_json", std::move(raw)},
+                                             {"force_resolve", force}});
+        if (json_out) {
+          std::cout << res.dump(2) << '\n';
+        } else {
+          std::cout << "status=" << res.value("status", "")
+                    << " applied=" << (res.value("applied", false) ? "true" : "false");
+          if (res.contains("namespace"))
+            std::cout << " ns=" << res.value("namespace", "")
+                      << " rev=" << res.value("revision", uint64_t{0});
+          std::cout << '\n';
+        }
+        return 0;
+      }
+      if (sub == "config-sync") {
+        std::string peer_addr, fp, peer_id, ns;
+        bool force = false;
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if ((a == "--peer" || a == "--addr") && i < argc)
+            peer_addr = argv[i++];
+          else if ((a == "--fp" || a == "--fingerprint") && i < argc)
+            fp = argv[i++];
+          else if (a == "--peer-id" && i < argc)
+            peer_id = argv[i++];
+          else if ((a == "--ns" || a == "--namespace") && i < argc)
+            ns = argv[i++];
+          else if (a == "--force" || a == "--force-resolve")
+            force = true;
+          else if (a == "--json")
+            json_out = true;
+          else if (a == "--ws-socket" && i < argc)
+            ws_sock = argv[i++];
+          else
+            throw std::runtime_error("unknown mesh config-sync option: " + a);
+        }
+        nlohmann::json params = nlohmann::json::object();
+        if (!peer_addr.empty())
+          params["peer_addr"] = peer_addr;
+        if (!fp.empty())
+          params["peer_fingerprint"] = fp;
+        if (!peer_id.empty())
+          params["peer_id"] = peer_id;
+        if (!ns.empty())
+          params["namespace"] = ns;
+        if (force)
+          params["force_resolve"] = true;
+        auto res = ws_v2_call(ws_sock, "mesh.config_sync", params);
+        if (json_out) {
+          std::cout << res.dump(2) << '\n';
+        } else {
+          if (res.contains("results") && res["results"].is_array()) {
+            for (const auto &it : res["results"]) {
+              std::cout << it.value("namespace", "")
+                        << "\tstatus=" << it.value("status", "")
+                        << "\tapplied="
+                        << (it.value("applied", false) ? "true" : "false")
+                        << '\n';
+            }
+          } else {
+            std::cout << res.dump() << '\n';
+          }
+        }
+        return 0;
+      }
+      if (sub == "config-status") {
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--json")
+            json_out = true;
+          else if (a == "--ws-socket" && i < argc)
+            ws_sock = argv[i++];
+          else
+            throw std::runtime_error("unknown mesh config-status option: " + a);
+        }
+        auto res =
+            ws_v2_call(ws_sock, "mesh.config_status", nlohmann::json::object());
+        if (json_out) {
+          std::cout << res.dump(2) << '\n';
+        } else {
+          std::cout << "sync_enabled="
+                    << (res.value("sync_enabled", true) ? "true" : "false")
+                    << '\n';
+          if (res.contains("namespaces") && res["namespaces"].is_object()) {
+            for (const auto &[ns, info] : res["namespaces"].items()) {
+              std::cout << ns << "\tactive="
+                        << (info.value("active", false) ? "true" : "false")
+                        << "\trev=" << info.value("revision", uint64_t{0})
+                        << '\n';
+            }
+          }
+        }
+        return 0;
+      }
+      if (sub == "config-rollback") {
+        std::string ns;
+        bool json_out = false;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--json")
+            json_out = true;
+          else if (a == "--ws-socket" && i < argc)
+            ws_sock = argv[i++];
+          else if (!a.starts_with("-") && ns.empty())
+            ns = std::move(a);
+          else
+            throw std::runtime_error("unknown mesh config-rollback option: " +
+                                     a);
+        }
+        if (ns.empty())
+          throw std::runtime_error("mesh config-rollback requires <namespace>");
+        auto res = ws_v2_call(ws_sock, "mesh.config_rollback",
+                              nlohmann::json{{"namespace", ns}});
+        if (json_out) {
+          std::cout << res.dump(2) << '\n';
+        } else {
+          std::cout << "rolled_back="
+                    << (res.value("rolled_back", false) ? "true" : "false")
+                    << " ns=" << ns
+                    << " rev=" << res.value("revision", uint64_t{0}) << '\n';
+        }
         return 0;
       }
       usage();
