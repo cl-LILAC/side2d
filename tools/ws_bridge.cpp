@@ -1,7 +1,9 @@
 // `side2ctl ws-serve` — Phone Protocol v1 bridge. See docs/PHONE_PROTOCOL.md.
 #include "tools/ws_bridge.hpp"
 #include "daemon/config_store.hpp"
+#include "shared/fleet_config.hpp"
 #include "shared/io.hpp"
+#include "shared/workspace_util.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
@@ -15,7 +17,6 @@
 #include <ghostty/vt.h>
 #include <iostream>
 #include <limits.h>
-#include <lua.hpp>
 #include <map>
 #include <memory>
 #include <netdb.h>
@@ -544,10 +545,18 @@ json space_json(const SpaceState &s) {
 }
 
 json tab_json(const TabState &t) {
+  TabState flat = t;
+  flatten_tab_nodes(flat);
   json panes = json::array();
-  for (const auto &n : t.nodes) {
-    if (n.is_split)
-      continue;
+  uint32_t active_idx =
+      flat.nodes.empty()
+          ? 0
+          : std::min<uint32_t>(flat.active_leaf, uint32_t(flat.nodes.size() - 1));
+  std::optional<uint64_t> active_sid;
+  for (uint32_t i = 0; i < flat.nodes.size(); ++i) {
+    const auto &n = flat.nodes[i];
+    if (i == active_idx && n.kind == PaneKind::Terminal && n.session_id.value)
+      active_sid = n.session_id.value;
     json p{{"kind", n.kind == PaneKind::Editor   ? "editor"
                     : n.kind == PaneKind::Custom ? "custom"
                                                  : "terminal"}};
@@ -563,9 +572,17 @@ json tab_json(const TabState &t) {
       p["cwd"] = n.keep.cwd;
     panes.push_back(std::move(p));
   }
-  return {{"tab_id", t.tab_id.value}, {"space_id", t.space_id.value},
-          {"title", t.title}, {"pinned", t.pinned}, {"panes", std::move(panes)},
-          {"labels", labels_json(t.labels)}};
+  return {{"tab_id", flat.tab_id.value},
+          {"space_id", flat.space_id.value},
+          {"title", flat.title},
+          {"pinned", flat.pinned},
+          {"active_leaf", active_idx},
+          {"active_shell_index", active_idx},
+          {"active_session_id",
+           active_sid ? json(*active_sid) : json(nullptr)},
+          {"shells", panes},
+          {"panes", std::move(panes)},
+          {"labels", labels_json(flat.labels)}};
 }
 
 json workspace_json(const WorkspaceState &ws) {
@@ -798,11 +815,7 @@ std::string classify_peer_transport(const std::string &target) {
   return "custom";
 }
 
-void fleet_lua_budget_hook(lua_State *L, lua_Debug *) {
-  luaL_error(L, "fleet config budget exceeded");
-}
-
-struct LuaHostEntry {
+struct HostConfigEntry {
   std::string id, label, hostname, ssh, tailscale, color;
   std::vector<std::string> ssh_fallbacks;
   bool auto_connect{true};
@@ -810,99 +823,40 @@ struct LuaHostEntry {
   bool no_tailscale_fallback{};
 };
 
-void read_lua_hosts_file(const std::filesystem::path &path,
-                         std::map<std::string, LuaHostEntry> &out,
-                         std::vector<std::string> &order) {
-  std::error_code ec;
-  if (!std::filesystem::is_regular_file(path, ec))
-    return;
-  lua_State *L = luaL_newstate();
-  if (!L)
-    return;
-  lua_sethook(L, fleet_lua_budget_hook, LUA_MASKCOUNT, 50000);
-  if (luaL_loadfile(L, path.c_str()) != 0 || lua_pcall(L, 0, 1, 0) != 0) {
-    lua_close(L);
-    return;
+void read_hosts_config_file(const std::filesystem::path &path,
+                            std::map<std::string, HostConfigEntry> &out,
+                            std::vector<std::string> &order) {
+  for (const auto &raw : side2::read_fleet_config_file(path)) {
+    HostConfigEntry e;
+    e.id = raw.id;
+    e.label = raw.label;
+    e.hostname = !raw.hostname.empty() ? raw.hostname : raw.expected_hostname;
+    e.ssh = raw.ssh;
+    e.tailscale = raw.tailscale;
+    e.color = raw.color;
+    e.ssh_fallbacks = raw.ssh_fallbacks;
+    e.auto_connect = raw.auto_connect;
+    e.disabled = raw.disabled;
+    e.no_tailscale_fallback = raw.no_tailscale_fallback;
+    std::string key = !e.id.empty()
+                          ? e.id
+                          : (!e.label.empty() ? e.label : ssh_host_part(e.ssh));
+    if (key.empty())
+      continue;
+    if (!out.contains(key))
+      order.push_back(key);
+    auto &dst = out[key];
+    if (!e.id.empty()) dst.id = e.id;
+    if (!e.label.empty()) dst.label = e.label;
+    if (!e.hostname.empty()) dst.hostname = e.hostname;
+    if (!e.ssh.empty()) dst.ssh = e.ssh;
+    if (!e.tailscale.empty()) dst.tailscale = e.tailscale;
+    if (!e.color.empty()) dst.color = e.color;
+    if (!e.ssh_fallbacks.empty()) dst.ssh_fallbacks = e.ssh_fallbacks;
+    dst.auto_connect = e.auto_connect;
+    dst.disabled = e.disabled;
+    dst.no_tailscale_fallback = e.no_tailscale_fallback;
   }
-  if (!lua_istable(L, -1)) {
-    lua_close(L);
-    return;
-  }
-  // Support either { hosts = { ... } } or a plain list { { id = ... }, ... }.
-  lua_getfield(L, -1, "hosts");
-  if (lua_istable(L, -1)) {
-    lua_remove(L, -2);
-  } else {
-    lua_pop(L, 1);
-  }
-  auto get_str = [&](int idx, const char *k) -> std::string {
-    lua_getfield(L, idx, k);
-    std::string v;
-    if (lua_isstring(L, -1))
-      v = lua_tostring(L, -1);
-    lua_pop(L, 1);
-    return v;
-  };
-  auto get_opt_bool = [&](int idx, const char *k, bool def) -> bool {
-    lua_getfield(L, idx, k);
-    bool v = lua_isboolean(L, -1) ? (lua_toboolean(L, -1) != 0) : def;
-    lua_pop(L, 1);
-    return v;
-  };
-  int n = int(lua_objlen(L, -1));
-  for (int i = 1; i <= n; ++i) {
-    lua_rawgeti(L, -1, i);
-    if (lua_istable(L, -1)) {
-      int t = lua_gettop(L);
-      LuaHostEntry e;
-      e.id = trim(get_str(t, "id"));
-      e.label = trim(get_str(t, "label"));
-      e.hostname = trim(get_str(t, "hostname"));
-      if (e.hostname.empty())
-        e.hostname = trim(get_str(t, "expected_hostname"));
-      e.ssh = trim(get_str(t, "ssh"));
-      e.tailscale = trim(get_str(t, "tailscale"));
-      e.color = trim(get_str(t, "color"));
-      e.auto_connect = get_opt_bool(t, "auto_connect", true);
-      e.disabled = get_opt_bool(t, "disabled", false);
-      e.no_tailscale_fallback = get_opt_bool(t, "no_tailscale_fallback", false);
-      std::string fb = trim(get_str(t, "ssh_fallback"));
-      if (!fb.empty())
-        e.ssh_fallbacks.push_back(fb);
-      lua_getfield(L, t, "ssh_fallbacks");
-      if (lua_istable(L, -1)) {
-        int m = int(lua_objlen(L, -1));
-        for (int j = 1; j <= m; ++j) {
-          lua_rawgeti(L, -1, j);
-          if (lua_isstring(L, -1)) {
-            std::string v = trim(lua_tostring(L, -1));
-            if (!v.empty())
-              e.ssh_fallbacks.push_back(v);
-          }
-          lua_pop(L, 1);
-        }
-      }
-      lua_pop(L, 1);
-      std::string key = !e.id.empty() ? e.id : (!e.label.empty() ? e.label : ssh_host_part(e.ssh));
-      if (!key.empty()) {
-        if (!out.contains(key))
-          order.push_back(key);
-        auto &dst = out[key];
-        if (!e.id.empty()) dst.id = e.id;
-        if (!e.label.empty()) dst.label = e.label;
-        if (!e.hostname.empty()) dst.hostname = e.hostname;
-        if (!e.ssh.empty()) dst.ssh = e.ssh;
-        if (!e.tailscale.empty()) dst.tailscale = e.tailscale;
-        if (!e.color.empty()) dst.color = e.color;
-        if (!e.ssh_fallbacks.empty()) dst.ssh_fallbacks = e.ssh_fallbacks;
-        dst.auto_connect = e.auto_connect;
-        dst.disabled = e.disabled;
-        dst.no_tailscale_fallback = e.no_tailscale_fallback;
-      }
-    }
-    lua_pop(L, 1);
-  }
-  lua_close(L);
 }
 
 std::filesystem::path side2_config_dir() {
@@ -924,14 +878,14 @@ std::vector<PeerSpec> load_fleet_specs(const std::string &self_host,
   specs.push_back(local);
 
   if (load_config_files) {
-    std::map<std::string, LuaHostEntry> entries;
+    std::map<std::string, HostConfigEntry> entries;
     std::vector<std::string> order;
     auto cfg = side2_config_dir();
     if (const char *ff = getenv("SIDE2_FLEET_FILE"); ff && *ff)
-      read_lua_hosts_file(ff, entries, order);
+      read_hosts_config_file(ff, entries, order);
     else
-      read_lua_hosts_file(cfg / "fleet.lua", entries, order);
-    read_lua_hosts_file(cfg / "hosts.lua", entries, order);
+      read_hosts_config_file(cfg / "fleet.lua", entries, order);
+    read_hosts_config_file(cfg / "hosts.lua", entries, order);
 
     std::string me = short_host_key(self_host);
     for (const auto &k : order) {
@@ -1121,7 +1075,8 @@ struct Conn {
 };
 
 bool is_create_request(std::string_view type) {
-  return type == "space.create" || type == "tab.create";
+  return type == "space.create" || type == "tab.create" ||
+         type == "tab.add_shell";
 }
 
 // State carried between the daemon replies for one phone creation request.
@@ -1131,6 +1086,9 @@ struct PhoneCreate {
   std::string type;
   json id;
   SpaceId space_id;
+  TabId tab_id;
+  std::optional<TabState> existing_tab;
+  uint16_t cols{80}, rows{24};
   std::string title;
   SplitNode pane;
   json result;
@@ -1746,7 +1704,8 @@ void Server::handle_ws(Conn &c) {
 
 void Server::create_item(Conn &c, Upstream *u, const std::string &type,
                          const json &id, const json &j) {
-  bool space = type == "space.create";
+  const bool space = (type == "space.create");
+  const bool add_shell = (type == "tab.add_shell");
   auto op = std::make_shared<PhoneCreate>();
   op->cid = c.cid;
   op->upstream = u;
@@ -1756,6 +1715,42 @@ void Server::create_item(Conn &c, Upstream *u, const std::string &type,
   keep.cwd = j.value("cwd", std::string{});
   if (keep.cwd.size() > 4096 || keep.cwd.find('\0') != std::string::npos)
     throw std::invalid_argument("invalid cwd (maximum 4096 bytes)");
+  if (add_shell) {
+    if (!j.contains("tab_id") || !j.at("tab_id").is_number_unsigned() ||
+        j.at("tab_id").get<uint64_t>() == 0)
+      throw std::invalid_argument("tab_id must be a positive unsigned integer");
+    op->tab_id = {j.at("tab_id").get<uint64_t>()};
+    auto name = trim(j.value("name", std::string{}), " \t\r\n\v\f");
+    if (name.size() > 256 || !valid_utf8(name))
+      throw std::invalid_argument("name exceeds 256 bytes or invalid UTF-8");
+    op->pane.pane_name = std::move(name);
+    if (j.contains("cols") && j["cols"].is_number_unsigned())
+      op->cols = uint16_t(std::clamp<uint64_t>(j["cols"].get<uint64_t>(), 1, 1000));
+    if (j.contains("rows") && j["rows"].is_number_unsigned())
+      op->rows = uint16_t(std::clamp<uint64_t>(j["rows"].get<uint64_t>(), 1, 500));
+    std::string cmd = j.value("command", std::string{});
+    if (cmd.size() > 8192 || cmd.find('\0') != std::string::npos ||
+        !valid_utf8(cmd))
+      throw std::invalid_argument("invalid command");
+    if (!cmd.empty()) {
+      const char *sh = ::access("/bin/bash", X_OK) == 0 ? "/bin/bash" : "/bin/sh";
+      keep.argv = {sh, "-lc", std::move(cmd)};
+      keep.enabled = false;
+    } else {
+      keep.template_name = j.value("template", std::string("shell"));
+      static const std::map<std::string, std::string> titles{
+          {"shell", "Shell"}, {"claude", "Claude"}, {"codex", "Codex"}, {"agy", "Antigravity"}};
+      if (titles.find(keep.template_name) == titles.end())
+        throw std::invalid_argument("unknown terminal template");
+      keep.enabled = true;
+      if (keep.template_name != "shell") {
+        keep.harness = keep.template_name;
+        keep.argv = {keep.harness};
+      }
+    }
+    create_rpc(op, {WorkspaceGet{}});
+    return;
+  }
   keep.template_name = j.value("template", std::string(space ? "none" : "shell"));
   static const std::map<std::string, std::string> titles{
       {"shell", "Shell"}, {"claude", "Claude"}, {"codex", "Codex"}, {"agy", "Antigravity"}};
@@ -1817,6 +1812,34 @@ void Server::create_rpc(const std::shared_ptr<PhoneCreate> &op, std::vector<Mess
       op->space_id = space->space_id;
       op->result["space"] = tagged(space_json(*space));
     } else if (auto *ws = std::get_if<WorkspaceState>(&reply)) {
+      if (op->type == "tab.add_shell") {
+        auto tit = std::find_if(ws->tabs.begin(), ws->tabs.end(),
+                                [&](const auto &t) { return t.tab_id == op->tab_id; });
+        if (tit == ws->tabs.end()) {
+          if (c)
+            fail(*c, op->type, op->id, "not_found", "unknown tab");
+          return;
+        }
+        TabState flat = *tit;
+        flatten_tab_nodes(flat);
+        if (flat.nodes.size() >= 64) {
+          if (c)
+            fail(*c, op->type, op->id, "limit", "tab shell limit reached");
+          return;
+        }
+        op->space_id = flat.space_id;
+        op->existing_tab = std::move(flat);
+        if (keep.cwd.empty()) {
+          for (const auto &s : ws->spaces) {
+            if (s.space_id == op->space_id && !s.cwd.empty()) {
+              keep.cwd = s.cwd;
+              break;
+            }
+          }
+        }
+        create_rpc(op, {TerminalCreate{op->cols, op->rows, keep.cwd, keep.argv}});
+        return;
+      }
       auto target = std::find_if(ws->spaces.begin(), ws->spaces.end(),
                                  [&](const auto &s) { return s.space_id == op->space_id; });
       if (target == ws->spaces.end()) {
@@ -1844,6 +1867,14 @@ void Server::create_rpc(const std::shared_ptr<PhoneCreate> &op, std::vector<Mess
       bool subscribed = u ? u->attached_phones.contains(sid.value) : c->policy.contains(sid.value);
       if (!attaching && !subscribed)
         internal(TerminalDetach{sid});
+      if (op->type == "tab.add_shell") {
+        TabState &tab = *op->existing_tab;
+        tab.nodes.push_back(op->pane);
+        uint32_t new_active = uint32_t(tab.nodes.size() - 1);
+        create_rpc(op, {TabUpdate{tab.tab_id, tab.title, tab.pinned, new_active,
+                                  tab.nodes, tab.labels, tab.meta_json}});
+        return;
+      }
       std::vector<Message> next{TabCreate{op->space_id, op->title, false, {op->pane},
                                           {{"template", keep.template_name}}, ""}};
       if (op->type == "space.create")
@@ -1854,7 +1885,14 @@ void Server::create_rpc(const std::shared_ptr<PhoneCreate> &op, std::vector<Mess
       const auto &tab = std::get<TabState>(reply);
       op->result["tab"] = tagged(tab_json(tab));
       op->result["session_id"] = op->pane.session_id.value;
-      if (op->type == "space.create") {
+      if (op->type == "tab.add_shell") {
+        op->result["tab_id"] = tab.tab_id.value;
+        op->result["pane_name"] = op->pane.pane_name;
+        op->result["active_leaf"] = tab.active_leaf;
+        op->result["active_shell_index"] = tab.active_leaf;
+        if (u)
+          op->result["host"] = u->spec.name;
+      } else if (op->type == "space.create") {
         if (jb.failed[1]) {
           if (c)
             fail(*c, op->type, op->id, jb.err_code, jb.err_msg, op->result);

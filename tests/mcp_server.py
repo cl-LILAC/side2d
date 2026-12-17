@@ -15,7 +15,7 @@ def run(daemon):
             "side2_navigate","side2_ask_user","side2_annotate",
             "side2_terminal_read","side2_list_terminals","side2_terminal_send",
             "side2_register_session","side2_list_spaces","side2_create_space",
-            "side2_create_tab","side2_split_pane","side2_close_tab",
+            "side2_create_tab","side2_add_shell","side2_split_pane","side2_close_tab",
             "side2_close_pane","side2_rename_terminal","side2_fleet_status","list_buffers"
         },names
         path=root/"source.txt"
@@ -32,24 +32,11 @@ def run(daemon):
         assert m.tool("side2_annotate",buffer_id=bid,line=2,text="Review")["structuredContent"]["count"]==1
         assert m.tool("side2_terminal_read",session_id=1)["structuredContent"]["error"]=="permission_denied"
         resource=m.request("resources/list",{})["resources"][0]["uri"]
+        assert resource=="side2://workspace/buffers",resource
         assert str(path) in m.request("resources/read",{"uri":resource})["contents"][0]["text"]
-        old=script.read_text()
-        script.write_text(old+'\nside2.mcp.register_tool({name="echo"},function(a) return {echo=a.value} end)\n')
         n.call("DaemonReload")
-        assert m.tool("echo",value="yes")["structuredContent"]["echo"]=="yes"
+        m.request("ping",{})
         assert any(p["method"]=="notifications/tools/list_changed" for p in m.notifications)
-        script.write_text("return {")
-        n.call("DaemonReload",expect="ErrorResponse")
-        assert m.tool("echo",value="still live")["structuredContent"]["echo"]=="still live"
-        # Finding #14: LuaJIT must not bypass the 2M instruction budget on tight loops.
-        script.write_text(old+'\nside2.mcp.register_tool({name="spin"},function() local s=0 for i=1,20000000 do s=s+i end return {s=s} end)\n')
-        n.call("DaemonReload")
-        spun=m.tool("spin")
-        assert spun["isError"] and "budget" in spun["structuredContent"]["message"].lower(),spun
-        script.write_text(old+'\nlocal s=0 for i=1,20000000 do s=s+i end\n')
-        n.call("DaemonReload",expect="ErrorResponse")
-        script.write_text(old+'\nside2.mcp.register_tool({name="echo"},function(a) return {echo=a.value} end)\n')
-        n.call("DaemonReload")
         seq=m.ask()
         stamp=n.prompt()
         assert n.answer(stamp,"stale",1,stamp[3]+1)[0]=="already_resolved"
@@ -147,7 +134,22 @@ def run(daemon):
         finally:
             caller_p.stdin.close(); caller_p.wait(timeout=5); caller_p.stdout.close()
 
-        # Split pane (background keeps original active leaf, focus=true moves active leaf)
+        # First-class flat shell addition via side2_add_shell
+        sh_added=m.tool("side2_add_shell",tab_id=tab_bg["tab_id"],name="WorkerShell",cwd=str(root),command="printf 'ADD_SHELL_OK\\n'; sleep 5")["structuredContent"]
+        assert sh_added["tab_id"]==tab_bg["tab_id"] and sh_added["pane_name"]=="WorkerShell" and sh_added["leaf_index"]==1 and sh_added["active_leaf"]==1,sh_added
+        for _ in range(60):
+            r=m.tool("side2_terminal_read",session_id=sh_added["session_id"],max_rows=5)["structuredContent"]
+            if any("ADD_SHELL_OK" in line for line in r["visible_lines"]): break
+            time.sleep(.02)
+        assert any("ADD_SHELL_OK" in line for line in r["visible_lines"]),r
+        ws_sh=m.tool("side2_list_spaces")["structuredContent"]
+        bg_tab_sh=[t for s in ws_sh["spaces"] for t in s["tabs"] if t["tab_id"]==tab_bg["tab_id"]][0]
+        assert len(bg_tab_sh["shells"])==2 and bg_tab_sh["shells"][1]["pane_name"]=="WorkerShell",bg_tab_sh
+        # Close WorkerShell so subsequent split_pane alias checks start from 1-shell tab
+        cp_sh=m.tool("side2_close_pane",session_id=sh_added["session_id"])["structuredContent"]
+        assert not cp_sh["closed_tab"] and cp_sh["remaining_leaves"]==1,cp_sh
+
+        # Split pane alias (background keeps original active leaf, focus=true moves active leaf)
         sp_right=m.tool("side2_split_pane",session_id=tab_bg["session_id"],direction="right",ratio=0.4,command="printf 'SPLIT_RIGHT\\n'; sleep 5")["structuredContent"]
         assert sp_right["tab_id"]==tab_bg["tab_id"] and sp_right["direction"]=="right" and not sp_right["focused"],sp_right
         ws_sp=m.tool("side2_list_spaces")["structuredContent"]
@@ -202,7 +204,11 @@ def run(daemon):
                 time.sleep(.02)
             assert rr["host"]=="peer1" and any("FLEET_MCP_OK" in line for line in rr["visible_lines"]),rr
 
-            # Split, rename, list, close pane, close tab remotely
+            # Add shell + split alias, rename, list, close pane, close tab remotely
+            rsh=m.tool("side2_add_shell",host="peer1",tab_id=rtab["tab_id"],name="RemoteWorker",command="printf 'RADD\\n'; sleep 5")["structuredContent"]
+            assert rsh["host"]=="peer1" and rsh["tab_id"]==rtab["tab_id"] and rsh["pane_name"]=="RemoteWorker",rsh
+            rcp_sh=m.tool("side2_close_pane",host="peer1",session_id=rsh["session_id"])["structuredContent"]
+            assert rcp_sh["host"]=="peer1" and not rcp_sh["closed_tab"] and rcp_sh["remaining_leaves"]==1,rcp_sh
             rsplit=m.tool("side2_split_pane",host="peer1",session_id=rtab["session_id"],direction="down",command="printf 'RSPLIT\\n'; sleep 5")["structuredContent"]
             assert rsplit["host"]=="peer1" and rsplit["tab_id"]==rtab["tab_id"],rsplit
             rren=m.tool("side2_rename_terminal",host="peer1",session_id=rsplit["session_id"],name="Logs Pane")["structuredContent"]
@@ -233,11 +239,9 @@ def run(daemon):
     ctl_path=daemon_path.with_name("side2ctl")
     with tempfile.TemporaryDirectory(dir=".",prefix=".s2-mcp-restart-") as tmp:
         rroot=Path(tmp).resolve()
-        rscript=rroot/"init.lua"
-        rscript.write_text((Path(__file__).resolve().parents[1]/"lua/daemon/init.lua").read_text())
         rsock=rroot/"run/s"
         def spawn_daemon():
-            p=subprocess.Popen([daemon_path,"--socket",rsock,"--state-dir",rroot/"state","--daemon-lua",rscript,"--allow-mcp-terminal-read"],cwd=rroot)
+            p=subprocess.Popen([daemon_path,"--socket",rsock,"--state-dir",rroot/"state","--allow-mcp-terminal-read"],cwd=rroot)
             for _ in range(200):
                 if rsock.exists(): return p
                 time.sleep(.01)

@@ -407,10 +407,51 @@ def test_full_lifecycle_and_s2f2(c: UnixWsClient, tmpdir: str):
     found_pane = False
     for t in ws_get["payload"]["tabs"]:
         if t["tab_id"] == tab_id:
+            assert t["active_shell_index"] == 0, t
+            assert t["active_session_id"] == sid, t
+            assert isinstance(t["shells"], list) and len(t["shells"]) == 1, t
+            assert t["shells"] == t["panes"], t
+            assert t["shells"][0]["session_id"] == sid and t["shells"][0]["pane_name"] == "my-shell", t
             for n in t["nodes"]:
                 if n["session_id"] == sid and n["pane_name"] == "my-shell":
                     found_pane = True
     assert found_pane, ws_get
+
+    # First-class flat shell APIs: tab.add_shell + tab.select_shell
+    add_sh = c.call(
+        "tab.add_shell",
+        {
+            "tab_id": tab_id,
+            "name": "worker-2",
+            "cwd": tmpdir,
+            "command": "printf 'FLAT_SHELL_OK\\n'; sleep 30",
+        },
+    )
+    assert add_sh["ok"] is True, add_sh
+    sid2 = add_sh["payload"]["session_id"]
+    assert isinstance(sid2, str) and sid2.isdigit() and sid2 != sid, add_sh
+    assert add_sh["payload"]["tab_id"] == tab_id, add_sh
+    assert add_sh["payload"]["pane_name"] == "worker-2", add_sh
+    assert add_sh["payload"]["active_leaf"] == 1, add_sh
+
+    # Verify workspace.get reflects 2 flat shells with active_shell_index=1
+    ws_two = c.call("workspace.get")
+    assert ws_two["ok"] is True, ws_two
+    tab_two = next(t for t in ws_two["payload"]["tabs"] if t["tab_id"] == tab_id)
+    assert len(tab_two["shells"]) == 2 and tab_two["shells"] == tab_two["panes"], tab_two
+    assert tab_two["active_shell_index"] == 1 and tab_two["active_session_id"] == sid2, tab_two
+    assert tab_two["shells"][1]["session_id"] == sid2 and tab_two["shells"][1]["pane_name"] == "worker-2", tab_two
+
+    # Select first shell by session_id
+    sel1 = c.call("tab.select_shell", {"tab_id": tab_id, "session_id": sid})
+    assert sel1["ok"] is True and sel1["payload"]["active_leaf"] == 0 and sel1["payload"]["session_id"] == sid, sel1
+
+    # Select second shell by flat index
+    sel2 = c.call("tab.select_shell", {"tab_id": tab_id, "index": 1})
+    assert sel2["ok"] is True and sel2["payload"]["active_leaf"] == 1 and sel2["payload"]["session_id"] == sid2, sel2
+
+    # Clean up extra shell terminal before proceeding
+    assert c.call("terminal.close", {"session_id": sid2, "signal": "SIGKILL"})["ok"] is True
 
     # Attach with binary_frames: true -> S2F2 snapshot & live PTY diff
     att = c.call("terminal.attach", {"session_id": sid, "binary_frames": True})

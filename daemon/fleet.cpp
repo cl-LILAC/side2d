@@ -1,5 +1,6 @@
 #include "daemon/fleet.hpp"
 #include "daemon/log.hpp"
+#include "shared/fleet_config.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
@@ -107,260 +108,14 @@ void set_nonblock(int fd) {
     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-// --- Lightweight, safe Lua table literal parser for fleet.lua (no Lua VM) ---
-struct LuaTable;
-struct LuaVal {
-  std::variant<std::monostate, bool, std::string, std::shared_ptr<LuaTable>> data;
-};
-struct LuaTable {
-  std::vector<std::pair<std::string, LuaVal>> entries;
-};
-
-struct LuaParser {
-  std::string_view src;
-  size_t pos{};
-
-  void skip_ws() {
-    while (pos < src.size()) {
-      unsigned char c = static_cast<unsigned char>(src[pos]);
-      if (std::isspace(c)) {
-        ++pos;
-        continue;
-      }
-      if (pos + 1 < src.size() && src[pos] == '-' && src[pos + 1] == '-') {
-        pos += 2;
-        if (pos + 1 < src.size() && src[pos] == '[' && src[pos + 1] == '[') {
-          pos += 2;
-          auto end = src.find("]]", pos);
-          pos = (end == src.npos) ? src.size() : end + 2;
-        } else {
-          while (pos < src.size() && src[pos] != '\n')
-            ++pos;
-        }
-        continue;
-      }
-      break;
-    }
-  }
-
-  bool consume(std::string_view kw) {
-    skip_ws();
-    if (src.substr(pos, kw.size()) != kw)
-      return false;
-    size_t after = pos + kw.size();
-    if (!kw.empty() &&
-        (std::isalnum(static_cast<unsigned char>(kw.back())) ||
-         kw.back() == '_')) {
-      if (after < src.size() &&
-          (std::isalnum(static_cast<unsigned char>(src[after])) ||
-           src[after] == '_'))
-        return false;
-    }
-    pos = after;
-    return true;
-  }
-
-  bool parse_string(std::string &out) {
-    skip_ws();
-    if (pos >= src.size())
-      return false;
-    char quote = src[pos];
-    if (quote != '"' && quote != '\'')
-      return false;
-    ++pos;
-    out.clear();
-    while (pos < src.size()) {
-      char c = src[pos++];
-      if (c == quote)
-        return true;
-      if (c == '\\' && pos < src.size()) {
-        char e = src[pos++];
-        switch (e) {
-        case 'n':
-          out.push_back('\n');
-          break;
-        case 'r':
-          out.push_back('\r');
-          break;
-        case 't':
-          out.push_back('\t');
-          break;
-        case '\\':
-          out.push_back('\\');
-          break;
-        case '"':
-          out.push_back('"');
-          break;
-        case '\'':
-          out.push_back('\'');
-          break;
-        default:
-          if (e >= '0' && e <= '9') {
-            int val = e - '0';
-            for (int k = 0; k < 2 && pos < src.size() && src[pos] >= '0' &&
-                            src[pos] <= '9';
-                 ++k)
-              val = val * 10 + (src[pos++] - '0');
-            out.push_back(char(val & 0xFF));
-          } else {
-            out.push_back(e);
-          }
-          break;
-        }
-      } else {
-        out.push_back(c);
-      }
-    }
-    return false;
-  }
-
-  bool parse_ident(std::string &out) {
-    skip_ws();
-    if (pos >= src.size())
-      return false;
-    unsigned char first = static_cast<unsigned char>(src[pos]);
-    if (!std::isalpha(first) && first != '_')
-      return false;
-    size_t start = pos++;
-    while (pos < src.size() &&
-           (std::isalnum(static_cast<unsigned char>(src[pos])) ||
-            src[pos] == '_'))
-      ++pos;
-    out.assign(src.substr(start, pos - start));
-    return true;
-  }
-
-  bool parse_value(LuaVal &val, int depth = 0) {
-    if (depth > 16)
-      return false;
-    skip_ws();
-    if (pos >= src.size())
-      return false;
-    if (src[pos] == '{') {
-      auto tbl = std::make_shared<LuaTable>();
-      if (!parse_table(*tbl, depth + 1))
-        return false;
-      val.data = std::move(tbl);
-      return true;
-    }
-    if (src[pos] == '"' || src[pos] == '\'') {
-      std::string s;
-      if (!parse_string(s))
-        return false;
-      val.data = std::move(s);
-      return true;
-    }
-    if (consume("true")) {
-      val.data = true;
-      return true;
-    }
-    if (consume("false")) {
-      val.data = false;
-      return true;
-    }
-    if (consume("nil")) {
-      val.data = std::monostate{};
-      return true;
-    }
-    // Numbers (ignored / stored as string if ever encountered)
-    if (src[pos] == '-' || std::isdigit(static_cast<unsigned char>(src[pos]))) {
-      size_t start = pos++;
-      while (pos < src.size() &&
-             (std::isalnum(static_cast<unsigned char>(src[pos])) ||
-              src[pos] == '.' || src[pos] == '+' || src[pos] == '-'))
-        ++pos;
-      val.data = std::string(src.substr(start, pos - start));
-      return true;
-    }
-    return false;
-  }
-
-  bool parse_table(LuaTable &out, int depth = 0) {
-    skip_ws();
-    if (pos >= src.size() || src[pos] != '{')
-      return false;
-    ++pos;
-    out.entries.clear();
-    while (true) {
-      skip_ws();
-      if (pos >= src.size())
-        return false;
-      if (src[pos] == '}') {
-        ++pos;
-        return true;
-      }
-      if (src[pos] == ',' || src[pos] == ';') {
-        ++pos;
-        continue;
-      }
-      size_t saved = pos;
-      std::string key;
-      bool has_key = false;
-      if (src[pos] == '[') {
-        ++pos;
-        skip_ws();
-        if (parse_string(key)) {
-          skip_ws();
-          if (pos < src.size() && src[pos] == ']') {
-            ++pos;
-            skip_ws();
-            if (pos < src.size() && src[pos] == '=') {
-              ++pos;
-              has_key = true;
-            }
-          }
-        }
-        if (!has_key)
-          pos = saved;
-      } else if (parse_ident(key)) {
-        skip_ws();
-        if (pos < src.size() && src[pos] == '=') {
-          ++pos;
-          has_key = true;
-        } else {
-          key.clear();
-          pos = saved;
-        }
-      }
-      LuaVal v;
-      if (!parse_value(v, depth + 1))
-        return false;
-      out.entries.emplace_back(has_key ? std::move(key) : std::string{}, std::move(v));
-      skip_ws();
-      if (pos < src.size() && (src[pos] == ',' || src[pos] == ';'))
-        ++pos;
-    }
-  }
-};
-
-const LuaVal *table_get(const LuaTable &t, std::string_view key) {
-  for (const auto &[k, v] : t.entries)
-    if (k == key)
-      return &v;
-  return nullptr;
-}
-
-std::string table_str(const LuaTable &t, std::string_view key) {
-  if (const auto *v = table_get(t, key))
-    if (const auto *s = std::get_if<std::string>(&v->data))
-      return *s;
-  return {};
-}
-
-std::optional<bool> table_bool(const LuaTable &t, std::string_view key) {
-  if (const auto *v = table_get(t, key))
-    if (const auto *b = std::get_if<bool>(&v->data))
-      return *b;
-  return std::nullopt;
-}
-
-bool is_self_entry(const LuaTable &entry, const std::vector<std::string> &self_names) {
+bool is_self_entry(const FleetConfigEntry &entry,
+                   const std::vector<std::string> &self_names) {
   if (self_names.empty())
     return false;
-  static constexpr const char *kKeys[] = {"id", "hostname", "expected_hostname",
-                                          "label", "ssh"};
-  for (const char *k : kKeys) {
-    auto s = short_host(table_str(entry, k));
+  for (const std::string &raw : {entry.id, entry.hostname,
+                                 entry.expected_hostname, entry.label,
+                                 entry.ssh}) {
+    auto s = short_host(raw);
     if (s.empty())
       continue;
     for (const auto &me : self_names)
@@ -373,41 +128,19 @@ bool is_self_entry(const LuaTable &entry, const std::vector<std::string> &self_n
 std::vector<FleetPeerSpec>
 parse_fleet_lua(std::string_view src, const std::vector<std::string> &self_names) {
   std::vector<FleetPeerSpec> out;
-  LuaParser p{src, 0};
-  p.consume("return");
-  LuaTable root;
-  if (!p.parse_table(root))
-    return out;
-
-  const LuaTable *list = &root;
-  if (const auto *hosts_v = table_get(root, "hosts")) {
-    if (const auto *hosts_t = std::get_if<std::shared_ptr<LuaTable>>(&hosts_v->data);
-        hosts_t && *hosts_t)
-      list = hosts_t->get();
-  }
-
-  for (const auto &[k, v] : list->entries) {
-    if (!k.empty())
+  for (const auto &entry : parse_fleet_config_entries(src)) {
+    if (entry.disabled)
       continue;
-    const auto *entry_p = std::get_if<std::shared_ptr<LuaTable>>(&v.data);
-    if (!entry_p || !*entry_p)
+    if (entry.id.empty() || entry.id == "local")
       continue;
-    const LuaTable *entry = entry_p->get();
-    if (table_bool(*entry, "disabled").value_or(false))
-      continue;
-    std::string id = trim(table_str(*entry, "id"));
-    if (id.empty() || id == "local")
-      continue;
-    if (is_self_entry(*entry, self_names))
+    if (is_self_entry(entry, self_names))
       continue;
 
     FleetPeerSpec spec;
-    spec.id = id;
-    spec.label = trim(table_str(*entry, "label"));
-    if (spec.label.empty())
-      spec.label = spec.id;
-    spec.ssh = trim(table_str(*entry, "ssh"));
-    spec.auto_connect = table_bool(*entry, "auto_connect").value_or(true);
+    spec.id = entry.id;
+    spec.label = entry.label.empty() ? spec.id : entry.label;
+    spec.ssh = entry.ssh;
+    spec.auto_connect = entry.auto_connect;
 
     std::string user = ssh_user(spec.ssh);
     auto add_fb = [&](std::string t, bool prepend_user) {
@@ -423,22 +156,13 @@ parse_fleet_lua(std::string_view src, const std::vector<std::string> &self_names
         spec.ssh_fallbacks.push_back(std::move(t));
     };
 
-    if (const auto *fbs = table_get(*entry, "ssh_fallbacks")) {
-      if (const auto *fbt = std::get_if<std::shared_ptr<LuaTable>>(&fbs->data);
-          fbt && *fbt) {
-        for (const auto &[fk, fv] : (*fbt)->entries) {
-          if (const auto *s = std::get_if<std::string>(&fv.data))
-            add_fb(*s, false);
-        }
-      } else if (const auto *s = std::get_if<std::string>(&fbs->data)) {
-        add_fb(*s, false);
-      }
-    }
-    add_fb(table_str(*entry, "ssh_fallback"), false);
-    if (!table_bool(*entry, "no_tailscale_fallback").value_or(false)) {
-      add_fb(table_str(*entry, "tailscale"), true);
-      add_fb(table_str(*entry, "tailscale_host"), true);
-      add_fb(table_str(*entry, "tailscale_ip"), true);
+    for (const auto &fb : entry.ssh_fallbacks)
+      add_fb(fb, false);
+
+    if (!entry.no_tailscale_fallback) {
+      add_fb(entry.tailscale, true);
+      add_fb(entry.tailscale_host, true);
+      add_fb(entry.tailscale_ip, true);
       bool has_ts = false;
       for (const auto &fb : spec.ssh_fallbacks) {
         if (FleetMesh::classify_transport(fb) == "tailscale") {
@@ -452,8 +176,7 @@ parse_fleet_lua(std::string_view src, const std::vector<std::string> &self_names
         if (auto at = primary_host.rfind('@'); at != primary_host.npos)
           primary_host = primary_host.substr(at + 1);
         for (const std::string &cand :
-             {table_str(*entry, "hostname"),
-              table_str(*entry, "expected_hostname"), spec.id}) {
+             {entry.hostname, entry.expected_hostname, spec.id}) {
           std::string n = lower(trim(cand));
           if (n.empty() || n == "local" || n == "localhost" || n == primary_host)
             continue;

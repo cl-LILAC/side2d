@@ -1,6 +1,7 @@
 #include "tools/tui.hpp"
 #include "daemon/agent_status.hpp"
 #include "shared/io.hpp"
+#include "shared/workspace_util.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -385,11 +386,11 @@ struct TuiClient {
   bool running{true};
 
   struct SidebarRow {
-    enum class Kind { Space, Tab, Pane } kind{Kind::Space};
+    enum class Kind { Space, Tab, Shell } kind{Kind::Space};
     SpaceId space_id;
     TabId tab_id;
     SessionId session_id;
-    uint32_t leaf_index{};
+    uint32_t shell_index{};
     std::string label;
     bool expanded{};
     bool active{};
@@ -798,19 +799,21 @@ struct TuiClient {
       if (!exp)
         continue;
       std::set<TabId> seen;
-      auto push_tab = [&](const TabState &t) {
-        std::vector<std::pair<uint32_t, SessionId>> term_leaves;
+      auto push_tab = [&](const TabState &orig_t) {
+        TabState t = orig_t;
+        flatten_tab_nodes(t);
+        std::vector<std::pair<uint32_t, SessionId>> term_shells;
         for (uint32_t i = 0; i < t.nodes.size(); ++i) {
           const auto &n = t.nodes[i];
-          if (!n.is_split && n.kind == PaneKind::Terminal && n.session_id.value)
-            term_leaves.emplace_back(i, n.session_id);
+          if (n.kind == PaneKind::Terminal && n.session_id.value)
+            term_shells.emplace_back(i, n.session_id);
         }
         SessionId primary_sid{};
-        if (t.active_leaf < t.nodes.size() && !t.nodes[t.active_leaf].is_split &&
+        if (t.active_leaf < t.nodes.size() &&
             t.nodes[t.active_leaf].kind == PaneKind::Terminal)
           primary_sid = t.nodes[t.active_leaf].session_id;
-        else if (!term_leaves.empty())
-          primary_sid = term_leaves.front().second;
+        else if (!term_shells.empty())
+          primary_sid = term_shells.front().second;
 
         auto ind = tab_indicator(t);
         SidebarRow trow;
@@ -824,24 +827,28 @@ struct TuiClient {
         trow.status_color = ind.second;
         sb_rows.push_back(std::move(trow));
 
-        if (term_leaves.size() > 1) {
-          for (size_t k = 0; k < term_leaves.size(); ++k) {
-            auto [li, lsid] = term_leaves[k];
+        if (term_shells.size() > 1) {
+          for (size_t k = 0; k < term_shells.size(); ++k) {
+            auto [si, lsid] = term_shells[k];
             auto lind = session_indicator(lsid);
-            SidebarRow prow;
-            prow.kind = SidebarRow::Kind::Pane;
-            prow.space_id = sp.space_id;
-            prow.tab_id = t.tab_id;
-            prow.session_id = lsid;
-            prow.leaf_index = li;
-            std::string h = t.nodes[li].keep.harness;
-            prow.label =
-                "pane " + std::to_string(k + 1) +
-                (h.empty() ? "" : (" (" + h + ")"));
-            prow.active = (lsid == attached_sid);
-            prow.status_ch = lind.first;
-            prow.status_color = lind.second;
-            sb_rows.push_back(std::move(prow));
+            SidebarRow srow_item;
+            srow_item.kind = SidebarRow::Kind::Shell;
+            srow_item.space_id = sp.space_id;
+            srow_item.tab_id = t.tab_id;
+            srow_item.session_id = lsid;
+            srow_item.shell_index = si;
+            const auto &node = t.nodes[si];
+            if (!node.pane_name.empty()) {
+              srow_item.label = node.pane_name;
+            } else {
+              std::string h = node.keep.harness;
+              srow_item.label = "shell " + std::to_string(k + 1) +
+                                (h.empty() ? "" : (" (" + h + ")"));
+            }
+            srow_item.active = (lsid == attached_sid);
+            srow_item.status_ch = lind.first;
+            srow_item.status_color = lind.second;
+            sb_rows.push_back(std::move(srow_item));
           }
         }
       };
@@ -1655,6 +1662,22 @@ struct TuiClient {
           rebuild_sidebar_rows();
           dirty_render = true;
         } else if (item.session_id.value) {
+          if (item.kind == SidebarRow::Kind::Shell && !opts.readonly &&
+              item.tab_id.value) {
+            for (const auto &t : ws.tabs) {
+              if (t.tab_id == item.tab_id) {
+                TabState flat = t;
+                flatten_tab_nodes(flat);
+                if (item.shell_index < flat.nodes.size() &&
+                    flat.active_leaf != item.shell_index) {
+                  send_async(TabUpdate{flat.tab_id, flat.title, flat.pinned,
+                                       item.shell_index, flat.nodes,
+                                       flat.labels, flat.meta_json});
+                }
+                break;
+              }
+            }
+          }
           attach_session(item.session_id, item.space_id, item.tab_id);
           focus = Focus::Pty;
         } else {

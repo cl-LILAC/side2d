@@ -3,6 +3,7 @@
 #include "daemon/mesh_config.hpp"
 #include "daemon/release.hpp"
 #include "shared/io.hpp"
+#include "shared/workspace_util.hpp"
 #include "tools/updater.hpp"
 #include "tools/ws_bridge.hpp"
 #include <algorithm>
@@ -151,6 +152,8 @@ void usage() {
       "  space ls | space new <name> [--cwd DIR] | space rm <id>\n"
       "  tab ls [--space ID] | tab new [--space ID] [--title T] [--cwd DIR] "
       "[--cmd ...] | tab close <id>\n"
+      "  shell add --tab ID [--name NAME] [--cwd DIR] [--cmd ...] | "
+      "shell ls [--tab ID] | shell rename <id> [name] | shell close <id>\n"
       "  run [--space ID] [--cwd DIR] [--title T] [--label k=v] [--keep] "
       "[--bg] <cmd...>\n"
       "  read <session_id> [--lines N]\n"
@@ -2151,6 +2154,178 @@ int main(int argc, char **argv) {
         if (i >= argc)
           throw std::runtime_error("tab close requires <id>");
         call(TabClose{{std::stoull(argv[i++])}});
+      } else {
+        usage();
+      }
+    } else if (cmd == "shell") {
+      if (i >= argc)
+        usage();
+      std::string sub = argv[i++];
+      if (sub == "add") {
+        TabId tid{};
+        std::string name, cwd;
+        std::vector<std::string> cmd_argv;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--tab" && i < argc)
+            tid.value = std::stoull(argv[i++]);
+          else if ((a == "--name" || a == "--title") && i < argc)
+            name = argv[i++];
+          else if (a == "--cwd" && i < argc)
+            cwd = argv[i++];
+          else if (a == "--cmd") {
+            while (i < argc)
+              cmd_argv.emplace_back(argv[i++]);
+          } else
+            throw std::runtime_error("unknown option: " + a);
+        }
+        auto ws = std::get<WorkspaceState>(call(WorkspaceGet{}));
+        const TabState *target = nullptr;
+        if (tid.value) {
+          for (const auto &t : ws.tabs)
+            if (t.tab_id == tid) {
+              target = &t;
+              break;
+            }
+          if (!target)
+            throw std::runtime_error("unknown tab: " +
+                                     std::to_string(tid.value));
+        } else {
+          const SpaceState *sp = nullptr;
+          for (const auto &s : ws.spaces)
+            if (s.space_id == ws.active_space_id) {
+              sp = &s;
+              break;
+            }
+          if (!sp && !ws.spaces.empty())
+            sp = &ws.spaces.front();
+          if (sp && sp->active_tab_id.value) {
+            for (const auto &t : ws.tabs)
+              if (t.tab_id == sp->active_tab_id) {
+                target = &t;
+                break;
+              }
+          }
+          if (!target && !ws.tabs.empty())
+            target = &ws.tabs.front();
+          if (!target)
+            throw std::runtime_error("shell add requires --tab <id>");
+        }
+        if (cwd.empty()) {
+          for (const auto &s : ws.spaces) {
+            if (s.space_id == target->space_id && !s.cwd.empty()) {
+              cwd = s.cwd;
+              break;
+            }
+          }
+        }
+        if (cwd.empty())
+          cwd = std::filesystem::current_path().string();
+        auto term_id =
+            std::get<TerminalCreated>(call(TerminalCreate{80, 24, cwd, cmd_argv}))
+                .session_id;
+        TabState flat = *target;
+        flatten_tab_nodes(flat);
+        SplitNode leaf;
+        leaf.is_split = false;
+        leaf.kind = PaneKind::Terminal;
+        leaf.session_id = term_id;
+        leaf.pane_name = name;
+        leaf.keep = KeepSpec{cmd_argv.empty(), cmd_argv.empty() ? "shell" : "",
+                             cwd, cmd_argv, "", ""};
+        flat.nodes.push_back(std::move(leaf));
+        uint32_t new_active = uint32_t(flat.nodes.size() - 1);
+        try {
+          call(TabUpdate{flat.tab_id, flat.title, flat.pinned, new_active,
+                         std::move(flat.nodes), flat.labels, flat.meta_json});
+        } catch (...) {
+          try {
+            call(TerminalClose{term_id, SIGHUP});
+          } catch (...) {
+          }
+          throw;
+        }
+        std::cout << term_id.value << '\n';
+      } else if (sub == "ls") {
+        uint64_t filter_tab = 0;
+        while (i < argc) {
+          std::string a = argv[i++];
+          if (a == "--tab" && i < argc)
+            filter_tab = std::stoull(argv[i++]);
+          else
+            throw std::runtime_error("unknown option: " + a);
+        }
+        auto ws = std::get<WorkspaceState>(call(WorkspaceGet{}));
+        auto terms = std::get<TerminalListing>(call(TerminalList{}));
+        std::map<SessionId, bool> alive_map;
+        for (const auto &t : terms.terminals)
+          alive_map[t.session_id] = t.alive;
+        for (const auto &t : ws.tabs) {
+          if (filter_tab && t.tab_id.value != filter_tab)
+            continue;
+          TabState flat = t;
+          flatten_tab_nodes(flat);
+          for (uint32_t idx = 0; idx < flat.nodes.size(); ++idx) {
+            const auto &n = flat.nodes[idx];
+            if (n.kind != PaneKind::Terminal)
+              continue;
+            bool alive = alive_map.contains(n.session_id) &&
+                         alive_map[n.session_id];
+            std::string label =
+                !n.pane_name.empty() ? n.pane_name : flat.title;
+            std::cout << n.session_id.value << "\ttab=" << flat.tab_id.value
+                      << "\tindex=" << idx
+                      << "\tactive=" << (idx == flat.active_leaf ? 1 : 0)
+                      << "\talive=" << (alive ? 1 : 0) << '\t' << label << '\n';
+          }
+        }
+      } else if (sub == "rename") {
+        if (i >= argc)
+          throw std::runtime_error("shell rename requires <id> [name]");
+        SessionId sid{std::stoull(argv[i++])};
+        std::string name;
+        while (i < argc) {
+          if (!name.empty())
+            name.push_back(' ');
+          name += argv[i++];
+        }
+        call(TerminalRename{sid, name});
+      } else if (sub == "close") {
+        if (i >= argc)
+          throw std::runtime_error("shell close requires <id>");
+        SessionId sid{std::stoull(argv[i++])};
+        auto ws = std::get<WorkspaceState>(call(WorkspaceGet{}));
+        for (const auto &t : ws.tabs) {
+          TabState flat = t;
+          flatten_tab_nodes(flat);
+          uint32_t found = UINT32_MAX;
+          for (uint32_t idx = 0; idx < flat.nodes.size(); ++idx) {
+            if (flat.nodes[idx].kind == PaneKind::Terminal &&
+                flat.nodes[idx].session_id == sid) {
+              found = idx;
+              break;
+            }
+          }
+          if (found == UINT32_MAX)
+            continue;
+          flat.nodes.erase(flat.nodes.begin() + ptrdiff_t(found));
+          if (flat.nodes.empty()) {
+            call(TabClose{flat.tab_id});
+          } else {
+            uint32_t next_active = flat.active_leaf;
+            if (next_active > found)
+              --next_active;
+            else if (next_active >= flat.nodes.size())
+              next_active = uint32_t(flat.nodes.size() - 1);
+            call(TabUpdate{flat.tab_id, flat.title, flat.pinned, next_active,
+                           std::move(flat.nodes), flat.labels, flat.meta_json});
+          }
+          break;
+        }
+        try {
+          call(TerminalClose{sid, SIGHUP});
+        } catch (...) {
+        }
       } else {
         usage();
       }

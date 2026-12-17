@@ -1,5 +1,6 @@
 #include "daemon/log.hpp"
 #include "daemon/store.hpp"
+#include "shared/workspace_util.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -239,6 +240,9 @@ WorkspaceState workspace_from_json(const nlohmann::json &j) {
         t.nodes.push_back(std::move(leaf));
       }
       check_nodes(t.nodes);
+      flatten_tab_nodes(t);
+      if (t.nodes.empty())
+        throw Problem(ErrorCode::Invalid, "tab has no leaf shells");
       if (t.active_leaf >= t.nodes.size())
         t.active_leaf = 0;
       t.labels = dec_labels(jt);
@@ -361,6 +365,7 @@ void Store::load_workspace(
       }
     }
   }
+  const bool flattened_on_load = flatten_workspace_tabs(workspace_);
   for (const auto &s : workspace_.spaces)
     next_space = std::max(next_space, s.space_id.value + 1);
   for (const auto &t : workspace_.tabs) {
@@ -369,10 +374,12 @@ void Store::load_workspace(
       if (!n.is_split && n.kind == PaneKind::Terminal && n.session_id.value)
         next_session_ = std::max(next_session_, n.session_id.value + 1);
   }
-  if (ws_loaded_from_json) {
+  if (ws_loaded_from_json || flattened_on_load) {
     try {
       auto bytes = encode({{}, workspace_});
       atomic_file(dir + "/workspace", [&](int fd) { write_all(fd, bytes); });
+      if (flattened_on_load && !workspace_.spaces.empty())
+        write_json_mirror(fs::path(dir) / "workspace.json", workspace_);
     } catch (const std::exception &e) {
       SIDE2_LOG_WARN("workspace", "side2d: failed to re-sync binary workspace: "
                                       << e.what());
@@ -510,6 +517,9 @@ TabState Store::tab_create(const TabCreate &req, bool focus) {
     }
   TabState t{{next_tab}, req.space_id, req.title, req.pinned, leaf,
              req.nodes,  req.labels,   req.meta_json};
+  flatten_tab_nodes(t);
+  if (t.nodes.empty())
+    throw Problem(ErrorCode::Invalid, "tab must contain at least 1 leaf shell");
   next.tabs.push_back(t);
   space->tab_order.push_back(t.tab_id);
   if (focus || !space->active_tab_id.value)
@@ -540,9 +550,13 @@ TabState Store::tab_update(const TabUpdate &req) {
           existing_keep[old.session_id] = old.keep;
       }
       auto merged_nodes = req.nodes;
+      uint32_t active_leaf = req.active_leaf;
+      flatten_split_nodes(merged_nodes, active_leaf);
+      if (merged_nodes.empty())
+        throw Problem(ErrorCode::Invalid, "tab must contain at least 1 leaf shell");
       for (size_t i = 0; i < merged_nodes.size(); ++i) {
         auto &n = merged_nodes[i];
-        if (n.is_split || n.kind != PaneKind::Terminal)
+        if (n.kind != PaneKind::Terminal)
           continue;
         const KeepSpec *prev = nullptr;
         if (auto it = existing_keep.find(n.session_id);
@@ -573,7 +587,7 @@ TabState Store::tab_update(const TabUpdate &req) {
       t.title = req.title;
       t.pinned = req.pinned;
       t.active_leaf =
-          req.active_leaf < merged_nodes.size() ? req.active_leaf : 0;
+          active_leaf < merged_nodes.size() ? active_leaf : 0;
       t.nodes = std::move(merged_nodes);
       t.labels = req.labels;
       t.meta_json = req.meta_json;
@@ -771,7 +785,6 @@ bool Store::close_terminal_pane(SessionId sid) {
   for (;;) {
     const WorkspaceState &cur = next ? *next : workspace_;
     size_t found_tab = cur.tabs.size();
-    uint32_t found_leaf = UINT32_MAX;
     for (size_t ti = 0; ti < cur.tabs.size() && found_tab == cur.tabs.size();
          ++ti) {
       const auto &tab = cur.tabs[ti];
@@ -780,7 +793,6 @@ bool Store::close_terminal_pane(SessionId sid) {
         if (!n.is_split && n.kind == PaneKind::Terminal &&
             n.session_id == sid) {
           found_tab = ti;
-          found_leaf = ni;
           break;
         }
       }
@@ -790,74 +802,29 @@ bool Store::close_terminal_pane(SessionId sid) {
 
     auto &ws = ws_ptr();
     auto &tab = ws.tabs[found_tab];
-    if (tab.nodes.size() <= 1) {
+    flatten_tab_nodes(tab);
+    uint32_t erase_idx = UINT32_MAX;
+    for (uint32_t ni = 0; ni < tab.nodes.size(); ++ni) {
+      if (tab.nodes[ni].kind == PaneKind::Terminal &&
+          tab.nodes[ni].session_id == sid) {
+        erase_idx = ni;
+        break;
+      }
+    }
+    if (erase_idx == UINT32_MAX)
+      continue;
+    tab.nodes.erase(tab.nodes.begin() + ptrdiff_t(erase_idx));
+    if (tab.nodes.empty()) {
       SpaceId spid = tab.space_id;
       TabId tid = tab.tab_id;
       ws.tabs.erase(ws.tabs.begin() + ptrdiff_t(found_tab));
       remove_tab_from_space(ws, spid, tid);
       continue;
     }
-
-    auto nodes = tab.nodes;
-    uint32_t parent_idx = UINT32_MAX, sibling_idx = UINT32_MAX;
-    for (uint32_t i = 0; i < nodes.size(); ++i) {
-      if (nodes[i].is_split) {
-        if (nodes[i].first == found_leaf) {
-          parent_idx = i;
-          sibling_idx = nodes[i].second;
-          break;
-        }
-        if (nodes[i].second == found_leaf) {
-          parent_idx = i;
-          sibling_idx = nodes[i].first;
-          break;
-        }
-      }
-    }
-    if (parent_idx == UINT32_MAX) {
-      // Malformed split tree fallback: close tab cleanly rather than spinning.
-      SpaceId spid = tab.space_id;
-      TabId tid = tab.tab_id;
-      ws.tabs.erase(ws.tabs.begin() + ptrdiff_t(found_tab));
-      remove_tab_from_space(ws, spid, tid);
-      continue;
-    }
-
-    nodes[parent_idx] = nodes[sibling_idx];
-    std::vector<SplitNode> compacted;
-    std::map<uint32_t, uint32_t> remap;
-    auto clone_sub = [&](auto &self, uint32_t old_i) -> uint32_t {
-      const SplitNode cur_node = nodes[old_i];
-      uint32_t new_i = uint32_t(compacted.size());
-      remap[old_i] = new_i;
-      compacted.push_back(SplitNode{});
-      if (cur_node.is_split) {
-        uint32_t f = self(self, cur_node.first);
-        uint32_t s = self(self, cur_node.second);
-        SplitNode sp = cur_node;
-        sp.first = f;
-        sp.second = s;
-        compacted[new_i] = sp;
-      } else {
-        compacted[new_i] = cur_node;
-      }
-      return new_i;
-    };
-    clone_sub(clone_sub, 0);
-    uint32_t mapped_sibling = remap[parent_idx];
-    remap[sibling_idx] = mapped_sibling;
-    remap.erase(parent_idx);
-    uint32_t next_leaf = mapped_sibling;
-    if (auto it = remap.find(tab.active_leaf);
-        it != remap.end() && it->second < compacted.size() &&
-        !compacted[it->second].is_split) {
-      next_leaf = it->second;
-    } else {
-      while (next_leaf < compacted.size() && compacted[next_leaf].is_split)
-        next_leaf = compacted[next_leaf].first;
-    }
-    tab.active_leaf = next_leaf < compacted.size() ? next_leaf : 0;
-    tab.nodes = std::move(compacted);
+    if (tab.active_leaf > erase_idx)
+      --tab.active_leaf;
+    else if (tab.active_leaf >= tab.nodes.size())
+      tab.active_leaf = uint32_t(tab.nodes.size() - 1);
   }
 
   if (next)

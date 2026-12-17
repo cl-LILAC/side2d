@@ -119,7 +119,7 @@ def clean_env(extra=None):
     return env
 
 
-def spawn_daemon(daemon_path, root, sock, script, allow_read=False, extra_env=None):
+def spawn_daemon(daemon_path, root, sock, script=None, allow_read=False, extra_env=None):
     env = clean_env(extra_env)
     cmd = [
         str(daemon_path),
@@ -127,8 +127,6 @@ def spawn_daemon(daemon_path, root, sock, script, allow_read=False, extra_env=No
         str(sock),
         "--state-dir",
         str(root / "state"),
-        "--daemon-lua",
-        str(script),
     ]
     if allow_read:
         cmd.append("--allow-mcp-terminal-read")
@@ -157,12 +155,9 @@ def stop_daemon(proc):
 def run(daemon_arg):
     daemon_path = Path(daemon_arg).resolve()
     ctl_path = daemon_path.with_name("side2ctl")
-    lua_src = (Path(__file__).resolve().parents[1] / "lua/daemon/init.lua").read_text()
-
     with tempfile.TemporaryDirectory(dir=".", prefix=".s2-p3-mcp-") as tmp:
         root = Path(tmp).resolve()
-        script = root / "init.lua"
-        script.write_text(lua_src)
+        script = None
         state_home = root / "xdg_state"
         state_home.mkdir()
 
@@ -469,7 +464,9 @@ def run(daemon_arg):
             assert dir_sc is not None, "peer-b did not reach connected state in side2_fleet_status"
             assert dir_sc["local_host"] and dir_sc["daemon_id"], dir_sc
             assert dir_sc["allow_terminal_read"] is True, dir_sc
-            assert "list_buffers" in dir_sc["custom_lua_tools"], dir_sc
+            assert "custom_lua_tools" not in dir_sc, dir_sc
+            lb_pkt = failover_bridge.call_raw("tools/call", {"name": "list_buffers", "arguments": {}})
+            assert "result" in lb_pkt and not lb_pkt["result"]["isError"] and "buffers" in lb_pkt["result"]["structuredContent"], lb_pkt
             p_entry = [p for p in dir_sc["peers"] if p["id"] == "peer-b"][0]
             for field in (
                 "id",

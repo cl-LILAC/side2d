@@ -357,8 +357,28 @@ def check_creation(port, ws, root, host=None):
     ws_renamed = request(263, "workspace.get")
     renamed_tab = next(t for t in ws_renamed["tabs"] if t["tab_id"] == custom["tab"]["tab_id"])
     assert renamed_tab["title"] == "glish" and renamed_tab["panes"][0]["session_id"] == custom["session_id"], renamed_tab
+    assert renamed_tab["shells"] == renamed_tab["panes"] and renamed_tab["active_shell_index"] == 0, renamed_tab
     renamed_space = next(s for s in ws_renamed["spaces"] if s["space_id"] == space["space_id"])
     assert renamed_space["name"] == "Renamed Space" and renamed_space["cwd"] == str(root), renamed_space
+
+    # Add a second flat shell to the tab via tab.add_shell (both single-daemon and fleet)
+    bad_add = ws.request(264, "tab.add_shell", **route)
+    assert not bad_add["ok"] and bad_add["error"]["code"] == "bad_request", bad_add
+    added_sh = request(
+        265,
+        "tab.add_shell",
+        tab_id=custom["tab"]["tab_id"],
+        name="AuxShell",
+        cwd=str(root),
+        command="printf 'V1_SHELL_OK\\n'; sleep 30",
+    )
+    assert added_sh["tab_id"] == custom["tab"]["tab_id"], added_sh
+    assert added_sh["session_id"] and added_sh["session_id"] != custom["session_id"], added_sh
+    assert added_sh["pane_name"] == "AuxShell" and added_sh["active_leaf"] == 1, added_sh
+    assert len(added_sh["tab"]["shells"]) == 2 and added_sh["tab"]["shells"][1]["pane_name"] == "AuxShell", added_sh
+    if host:
+        assert added_sh["host"] == host, added_sh
+    assert request(266, "terminal.close", session_id=added_sh["session_id"])["session_id"] == added_sh["session_id"]
 
     # Close terminal, close tab, and delete space over side2.phone.v1 (and reject bad/missing IDs)
     for rid, method, fields in [

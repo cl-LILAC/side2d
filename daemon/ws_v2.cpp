@@ -3,6 +3,7 @@
 #include "daemon/mesh_server.hpp"
 #include "daemon/transcript_parser.hpp"
 #include "daemon/transcript_watch.hpp"
+#include "shared/workspace_util.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -764,18 +765,42 @@ Json json_space(const SpaceState &s) {
 }
 
 Json json_tab(const TabState &t) {
+  TabState flat = t;
+  flatten_tab_nodes(flat);
   Json nodes = Json::array();
-  for (const auto &n : t.nodes)
+  Json shells = Json::array();
+  uint32_t active_idx =
+      flat.nodes.empty()
+          ? 0
+          : std::min<uint32_t>(flat.active_leaf, uint32_t(flat.nodes.size() - 1));
+  std::optional<uint64_t> active_sid;
+  for (uint32_t i = 0; i < flat.nodes.size(); ++i) {
+    const auto &n = flat.nodes[i];
     nodes.push_back(json_split_node(n));
+    if (i == active_idx && n.kind == PaneKind::Terminal && n.session_id.value)
+      active_sid = n.session_id.value;
+    shells.push_back({
+        {"session_id", u64_str(n.session_id.value)},
+        {"pane_name", n.pane_name},
+        {"kind", pane_kind_str(n.kind)},
+        {"buffer_id", u64_str(n.buffer_id.value)},
+        {"keep", json_keep(n.keep)},
+    });
+  }
   return {
-      {"tab_id", u64_str(t.tab_id.value)},
-      {"space_id", u64_str(t.space_id.value)},
-      {"title", t.title},
-      {"pinned", t.pinned},
-      {"active_leaf", t.active_leaf},
+      {"tab_id", u64_str(flat.tab_id.value)},
+      {"space_id", u64_str(flat.space_id.value)},
+      {"title", flat.title},
+      {"pinned", flat.pinned},
+      {"active_leaf", active_idx},
+      {"active_shell_index", active_idx},
+      {"active_session_id",
+       active_sid ? Json(u64_str(*active_sid)) : Json(nullptr)},
       {"nodes", std::move(nodes)},
-      {"labels", json_labels(t.labels)},
-      {"meta_json", t.meta_json},
+      {"shells", shells},
+      {"panes", std::move(shells)},
+      {"labels", json_labels(flat.labels)},
+      {"meta_json", flat.meta_json},
   };
 }
 
@@ -2342,6 +2367,389 @@ struct WsV2Server::Impl {
         dispatch_msg(TabClose{tid}, [tid](const Message &) -> Json {
           return {{"closed", true}, {"tab_id", u64_str(tid.value)}};
         });
+        return;
+      }
+
+      if (method == "tab.add_shell") {
+        TabId tid{req_u64(req, "tab_id")};
+        if (!call_ctx.allowed_session_ids.empty()) {
+          throw PermissionDenied(
+              "permission_denied: session-constrained token cannot create shells");
+        }
+        std::string pane_name = req_str(req, "name", "");
+        if (pane_name.empty())
+          pane_name = req_str(req, "pane_name", "");
+        if (pane_name.size() > 256 || !valid_utf8(pane_name))
+          throw Problem(ErrorCode::Invalid, "invalid shell name");
+        std::string req_cwd = req_str(req, "cwd", "");
+        if (req_cwd.size() > 4096 || req_cwd.find('\0') != std::string::npos ||
+            !valid_utf8(req_cwd))
+          throw Problem(ErrorCode::Invalid, "invalid cwd");
+        std::string cmd_str = req_str(req, "command", "");
+        if (cmd_str.size() > 8192 || cmd_str.find('\0') != std::string::npos ||
+            !valid_utf8(cmd_str))
+          throw Problem(ErrorCode::Invalid, "invalid command");
+        std::vector<std::string> argv;
+        if (const Json *av = lookup_param(req, "argv"); av && av->is_array()) {
+          if (!cmd_str.empty())
+            throw Problem(ErrorCode::Invalid,
+                          "argv and command are mutually exclusive");
+          for (const auto &el : *av) {
+            if (!el.is_string())
+              throw Problem(ErrorCode::Invalid, "argv entries must be strings");
+            argv.push_back(el.get<std::string>());
+          }
+        } else if (!cmd_str.empty()) {
+          const char *sh =
+              ::access("/bin/bash", X_OK) == 0 ? "/bin/bash" : "/bin/sh";
+          argv = {sh, "-lc", cmd_str};
+        }
+        uint16_t cols =
+            uint16_t(std::clamp<uint64_t>(req_u64(req, "cols", 80), 1, 1000));
+        uint16_t rows =
+            uint16_t(std::clamp<uint64_t>(req_u64(req, "rows", 24), 1, 500));
+        audit_target = "tab:" + u64_str(tid.value);
+
+        auto run_on_workspace = [this, cfd, cookie, req_id, call_ctx, eff_host,
+                                 target_host, remote_host, method, scope_text,
+                                 should_audit, audit_target, tid, pane_name,
+                                 req_cwd, argv, cols,
+                                 rows](const WorkspaceState &ws) mutable {
+          const TabState *existing = nullptr;
+          for (const auto &t : ws.tabs) {
+            if (t.tab_id == tid) {
+              existing = &t;
+              break;
+            }
+          }
+          if (!existing) {
+            if (!call_ctx.allowed_space_ids.empty()) {
+              audit(call_ctx, eff_host, method, scope_text, audit_target,
+                    "deny", "permission_denied");
+              reply_by_cookie(cfd, cookie,
+                              make_err_response(
+                                  req_id, "permission_denied",
+                                  "permission_denied: tab not permitted"));
+              return;
+            }
+            reply_by_cookie(cfd, cookie,
+                            make_err_response(req_id, "missing", "unknown tab"));
+            return;
+          }
+          try {
+            enforce_resource(call_ctx, eff_host, existing->space_id.value,
+                             std::nullopt);
+          } catch (const PermissionDenied &e) {
+            audit(call_ctx, eff_host, method, scope_text, audit_target, "deny",
+                  "permission_denied");
+            reply_by_cookie(cfd, cookie,
+                            make_err_response(req_id, "permission_denied",
+                                              e.what()));
+            return;
+          }
+          TabState flat = *existing;
+          flatten_tab_nodes(flat);
+          if (flat.nodes.size() >= 64) {
+            reply_by_cookie(cfd, cookie,
+                            make_err_response(req_id, "limit",
+                                              "tab shell limit reached"));
+            return;
+          }
+          std::string cwd = req_cwd;
+          if (cwd.empty()) {
+            for (const auto &sp : ws.spaces) {
+              if (sp.space_id == flat.space_id && !sp.cwd.empty()) {
+                cwd = sp.cwd;
+                break;
+              }
+            }
+          }
+          if (cwd.empty()) {
+            if (const char *home = std::getenv("HOME"); home && *home)
+              cwd = home;
+            else
+              cwd = "/";
+          }
+          auto send_step = [this, remote_host, target_host,
+                            call_ctx](Message m,
+                                      std::function<void(Message)> cb) {
+            if (remote_host)
+              host.dispatch_fleet(target_host, call_ctx, std::move(m),
+                                  std::move(cb));
+            else
+              host.dispatch_local(call_ctx, std::move(m), std::move(cb));
+          };
+          send_step(
+              TerminalCreate{cols, rows, cwd, argv},
+              [this, cfd, cookie, req_id, call_ctx, eff_host, method,
+               scope_text, should_audit, audit_target, flat = std::move(flat),
+               pane_name, cwd, argv, send_step](Message reply) mutable {
+                if (const auto *err = std::get_if<ErrorResponse>(&reply)) {
+                  std::string ec = map_error_code(err->code, err->message);
+                  if (should_audit)
+                    audit(call_ctx, eff_host, method, scope_text, audit_target,
+                          "allow", ec);
+                  reply_by_cookie(cfd, cookie,
+                                  make_err_response(req_id, ec, err->message));
+                  return;
+                }
+                const auto *cr = std::get_if<TerminalCreated>(&reply);
+                if (!cr) {
+                  reply_by_cookie(
+                      cfd, cookie,
+                      make_err_response(req_id, "io",
+                                        "unexpected reply for terminal.create"));
+                  return;
+                }
+                SessionId sid = cr->session_id;
+                SplitNode leaf{};
+                leaf.is_split = false;
+                leaf.kind = PaneKind::Terminal;
+                leaf.session_id = sid;
+                leaf.pane_name = pane_name;
+                leaf.keep.enabled = argv.empty();
+                leaf.keep.template_name = argv.empty() ? "shell" : "";
+                leaf.keep.cwd = cwd;
+                leaf.keep.argv = argv;
+                flat.nodes.push_back(std::move(leaf));
+                uint32_t new_active = uint32_t(flat.nodes.size() - 1);
+                TabUpdate tu{flat.tab_id, flat.title, flat.pinned, new_active,
+                             std::move(flat.nodes), flat.labels,
+                             flat.meta_json};
+                send_step(
+                    std::move(tu),
+                    [this, cfd, cookie, req_id, call_ctx, eff_host, method,
+                     scope_text, should_audit, audit_target, sid, pane_name,
+                     send_step](Message reply2) mutable {
+                      if (const auto *err =
+                              std::get_if<ErrorResponse>(&reply2)) {
+                        send_step(TerminalClose{sid, SIGHUP}, [](Message) {});
+                        std::string ec =
+                            map_error_code(err->code, err->message);
+                        if (should_audit)
+                          audit(call_ctx, eff_host, method, scope_text,
+                                audit_target, "allow", ec);
+                        reply_by_cookie(
+                            cfd, cookie,
+                            make_err_response(req_id, ec, err->message));
+                        return;
+                      }
+                      const auto *updated = std::get_if<TabState>(&reply2);
+                      if (!updated) {
+                        send_step(TerminalClose{sid, SIGHUP}, [](Message) {});
+                        reply_by_cookie(
+                            cfd, cookie,
+                            make_err_response(req_id, "io",
+                                              "unexpected reply for tab.update"));
+                        return;
+                      }
+                      if (should_audit)
+                        audit(call_ctx, eff_host, method, scope_text,
+                              audit_target, "allow", "ok");
+                      reply_by_cookie(
+                          cfd, cookie,
+                          make_ok_response(
+                              req_id,
+                              {{"tab_id", u64_str(updated->tab_id.value)},
+                               {"session_id", u64_str(sid.value)},
+                               {"pane_name", pane_name},
+                               {"active_leaf", updated->active_leaf},
+                               {"active_shell_index", updated->active_leaf}}));
+                    });
+              });
+        };
+
+        if (remote_host) {
+          if (!host.dispatch_fleet)
+            throw Problem(ErrorCode::Io, "fleet routing unavailable");
+          host.dispatch_fleet(
+              target_host, call_ctx, WorkspaceGet{},
+              [this, cfd, cookie, req_id,
+               run_on_workspace = std::move(run_on_workspace)](
+                  Message reply) mutable {
+                if (const auto *err = std::get_if<ErrorResponse>(&reply)) {
+                  reply_by_cookie(
+                      cfd, cookie,
+                      make_err_response(req_id,
+                                        map_error_code(err->code, err->message),
+                                        err->message));
+                  return;
+                }
+                if (const auto *ws = std::get_if<WorkspaceState>(&reply)) {
+                  run_on_workspace(*ws);
+                  return;
+                }
+                reply_by_cookie(
+                    cfd, cookie,
+                    make_err_response(req_id, "io",
+                                      "unexpected reply for workspace.get"));
+              });
+        } else {
+          run_on_workspace(host.workspace());
+        }
+        return;
+      }
+
+      if (method == "tab.select_shell") {
+        TabId tid{req_u64(req, "tab_id")};
+        std::optional<uint64_t> req_sid;
+        std::optional<uint32_t> req_idx;
+        if (const Json *sv = lookup_param(req, "session_id");
+            sv && !sv->is_null()) {
+          auto parsed = parse_u64_val(*sv);
+          if (!parsed || !*parsed)
+            throw Problem(ErrorCode::Invalid, "invalid session_id");
+          req_sid = *parsed;
+        }
+        if (const Json *iv = lookup_param(req, "index");
+            iv && !iv->is_null()) {
+          if (!iv->is_number_unsigned())
+            throw Problem(ErrorCode::Invalid, "index must be an unsigned integer");
+          uint64_t raw_i = iv->get<uint64_t>();
+          if (raw_i > 64)
+            throw Problem(ErrorCode::Invalid, "shell index out of range");
+          req_idx = uint32_t(raw_i);
+        }
+        if (!req_sid && !req_idx)
+          throw Problem(ErrorCode::Invalid,
+                        "tab.select_shell requires session_id or index");
+        audit_target = "tab:" + u64_str(tid.value);
+
+        auto run_select = [this, cfd, cookie, req_id, call_ctx, eff_host,
+                           target_host, remote_host, method, scope_text,
+                           should_audit, audit_target, tid, req_sid,
+                           req_idx](const WorkspaceState &ws) mutable {
+          const TabState *existing = nullptr;
+          for (const auto &t : ws.tabs) {
+            if (t.tab_id == tid) {
+              existing = &t;
+              break;
+            }
+          }
+          if (!existing) {
+            if (!call_ctx.allowed_space_ids.empty()) {
+              audit(call_ctx, eff_host, method, scope_text, audit_target,
+                    "deny", "permission_denied");
+              reply_by_cookie(cfd, cookie,
+                              make_err_response(
+                                  req_id, "permission_denied",
+                                  "permission_denied: tab not permitted"));
+              return;
+            }
+            reply_by_cookie(cfd, cookie,
+                            make_err_response(req_id, "missing", "unknown tab"));
+            return;
+          }
+          TabState flat = *existing;
+          flatten_tab_nodes(flat);
+          uint32_t target_idx = UINT32_MAX;
+          if (req_sid) {
+            for (uint32_t i = 0; i < flat.nodes.size(); ++i) {
+              if (flat.nodes[i].kind == PaneKind::Terminal &&
+                  flat.nodes[i].session_id.value == *req_sid) {
+                target_idx = i;
+                break;
+              }
+            }
+            if (target_idx == UINT32_MAX) {
+              reply_by_cookie(
+                  cfd, cookie,
+                  make_err_response(req_id, "missing", "session not in tab"));
+              return;
+            }
+          } else {
+            if (*req_idx >= flat.nodes.size()) {
+              reply_by_cookie(
+                  cfd, cookie,
+                  make_err_response(req_id, "invalid",
+                                    "shell index out of range"));
+              return;
+            }
+            target_idx = *req_idx;
+          }
+          std::optional<uint64_t> sel_sid;
+          if (flat.nodes[target_idx].kind == PaneKind::Terminal &&
+              flat.nodes[target_idx].session_id.value)
+            sel_sid = flat.nodes[target_idx].session_id.value;
+          try {
+            enforce_resource(call_ctx, eff_host, flat.space_id.value, sel_sid);
+          } catch (const PermissionDenied &e) {
+            audit(call_ctx, eff_host, method, scope_text, audit_target, "deny",
+                  "permission_denied");
+            reply_by_cookie(cfd, cookie,
+                            make_err_response(req_id, "permission_denied",
+                                              e.what()));
+            return;
+          }
+          TabUpdate tu{flat.tab_id, flat.title, flat.pinned, target_idx,
+                       std::move(flat.nodes), flat.labels, flat.meta_json};
+          auto cb = [this, cfd, cookie, req_id, call_ctx, eff_host, method,
+                     scope_text, should_audit, audit_target,
+                     sel_sid](Message reply) mutable {
+            if (const auto *err = std::get_if<ErrorResponse>(&reply)) {
+              std::string ec = map_error_code(err->code, err->message);
+              if (should_audit)
+                audit(call_ctx, eff_host, method, scope_text, audit_target,
+                      "allow", ec);
+              reply_by_cookie(cfd, cookie,
+                              make_err_response(req_id, ec, err->message));
+              return;
+            }
+            const auto *updated = std::get_if<TabState>(&reply);
+            if (!updated) {
+              reply_by_cookie(
+                  cfd, cookie,
+                  make_err_response(req_id, "io",
+                                    "unexpected reply for tab.select_shell"));
+              return;
+            }
+            if (should_audit)
+              audit(call_ctx, eff_host, method, scope_text, audit_target,
+                    "allow", "ok");
+            reply_by_cookie(
+                cfd, cookie,
+                make_ok_response(
+                    req_id,
+                    {{"tab_id", u64_str(updated->tab_id.value)},
+                     {"active_leaf", updated->active_leaf},
+                     {"active_shell_index", updated->active_leaf},
+                     {"session_id",
+                      sel_sid ? Json(u64_str(*sel_sid)) : Json(nullptr)}}));
+          };
+          if (remote_host)
+            host.dispatch_fleet(target_host, call_ctx, std::move(tu),
+                                std::move(cb));
+          else
+            host.dispatch_local(call_ctx, std::move(tu), std::move(cb));
+        };
+
+        if (remote_host) {
+          if (!host.dispatch_fleet)
+            throw Problem(ErrorCode::Io, "fleet routing unavailable");
+          host.dispatch_fleet(
+              target_host, call_ctx, WorkspaceGet{},
+              [this, cfd, cookie, req_id,
+               run_select = std::move(run_select)](Message reply) mutable {
+                if (const auto *err = std::get_if<ErrorResponse>(&reply)) {
+                  reply_by_cookie(
+                      cfd, cookie,
+                      make_err_response(req_id,
+                                        map_error_code(err->code, err->message),
+                                        err->message));
+                  return;
+                }
+                if (const auto *ws = std::get_if<WorkspaceState>(&reply)) {
+                  run_select(*ws);
+                  return;
+                }
+                reply_by_cookie(
+                    cfd, cookie,
+                    make_err_response(req_id, "io",
+                                      "unexpected reply for workspace.get"));
+              });
+        } else {
+          run_select(host.workspace());
+        }
         return;
       }
 

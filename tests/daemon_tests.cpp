@@ -35,7 +35,6 @@ void check(bool b, const char *msg) {
 }
 struct Fixture {
   std::string root, socket, daemon;
-  std::string script;
   bool use_holders{false};
   bool isolate_home{false};
   std::vector<std::string> extra_args;
@@ -70,7 +69,6 @@ struct Fixture {
         setenv("HOME", root.c_str(), 1);
         unsetenv("XDG_CONFIG_HOME");
       }
-      if (!script.empty()) setenv("SIDE2_DAEMON_LUA", script.c_str(), 1);
       std::string state_dir = root + "/state";
       std::vector<const char *> argv_exec{
           daemon.c_str(), "--socket", socket.c_str(), "--state-dir",
@@ -1319,30 +1317,6 @@ void syntax(Fixture &f) {
     src = b.text;
     verify(b.buffer_rev, "three");
   }
-  // Restart only this fixture with a user script. Reload the same open buffer.
-  f.stop();
-  const auto script = f.root + "/syntax.lua";
-  auto write_plugin = [&](std::string kind) {
-    std::ofstream(script) << "side2.syntax.register_highlighter({extensions={'demo'}}, "
-                             "function(text) return {{1,#text,'" << kind << "'}} end)";
-  };
-  write_plugin("number");
-  f.script = script;
-  f.start();
-  Client plugin(f.socket);
-  auto path = f.root + "/value.demo";
-  std::ofstream(path) << "42";
-  auto id = plugin.call<BufferSnapshot>(BufferOpen{path}).buffer_id;
-  auto style = [&] {
-    return plugin.call<BufferHighlights>(BufferHighlightsRead{id, 0, 1}).spans.at(0).kind;
-  };
-  check(style() == K::Number, "custom extension");
-  write_plugin("property");
-  plugin.call<Ack>(DaemonReload{});
-  check(style() == K::Property, "daemon reload replaces highlighter for open buffer");
-  std::ofstream(script) << "!";
-  check(std::holds_alternative<ErrorResponse>(plugin.request(DaemonReload{})) &&
-        style() == K::Property, "failed reload preserves highlighter");
 }
 void undo_redo(Fixture &f) {
   BufferId id;
@@ -1814,10 +1788,12 @@ void spaces(Fixture &f) {
     SplitNode leaf1;
     leaf1.kind = PaneKind::Terminal;
     leaf1.session_id = term1;
+    leaf1.pane_name = "ClaudeMain";
     leaf1.keep = KeepSpec{true, "claude", f.root, {"claude"}, "claude", ""};
     SplitNode leaf2;
     leaf2.kind = PaneKind::Terminal;
     leaf2.session_id = term2;
+    leaf2.pane_name = "AuxShell";
 
     auto t1 = c.call<TabState>(TabCreate{
         s1.space_id, "Agent Split", true, {root_split, leaf1, leaf2}, {{"role", "agent"}}, ""});
@@ -1825,8 +1801,19 @@ void spaces(Fixture &f) {
         TabCreate{s1.space_id, "Shell", false, {leaf2}, {}, ""});
     t1_id = t1.tab_id;
     t2_id = t2.tab_id;
-    check(t1.nodes.size() == 3 && t2.tab_id.value != t1.tab_id.value,
-          "tabs created with split tree");
+    check(t1.nodes.size() == 2 && !t1.nodes[0].is_split && !t1.nodes[1].is_split &&
+              t1.nodes[0].session_id == term1 && t1.nodes[1].session_id == term2 &&
+              t1.nodes[0].pane_name == "ClaudeMain" && t1.nodes[1].pane_name == "AuxShell" &&
+              t2.tab_id.value != t1.tab_id.value,
+          "legacy split tree auto-flattened on TabCreate");
+
+    // Verify TabUpdate with legacy split tree auto-flattens and remaps active_leaf (2 -> 1).
+    auto t1_upd = c.call<TabState>(TabUpdate{
+        t1.tab_id, t1.title, t1.pinned, 2, {root_split, leaf1, leaf2}, t1.labels, t1.meta_json});
+    check(t1_upd.nodes.size() == 2 && !t1_upd.nodes[0].is_split && !t1_upd.nodes[1].is_split &&
+              t1_upd.active_leaf == 1 && t1_upd.nodes[t1_upd.active_leaf].session_id == term2 &&
+              t1_upd.nodes[0].pane_name == "ClaudeMain",
+          "legacy split tree auto-flattened on TabUpdate with active_leaf remapped");
 
     c.call<SpaceState>(TabReorder{s1.space_id, {t2.tab_id, t1.tab_id}});
     c.call<SpaceState>(TabSelect{s1.space_id, t1.tab_id});
@@ -1871,12 +1858,13 @@ void spaces(Fixture &f) {
   bool found_keep = false;
   for (const auto &t : ws_after.tabs) {
     if (t.tab_id == t1_id) {
-      check(t.nodes.size() == 3 && t.nodes[0].is_split &&
-                t.nodes[0].ratio_milli == 550,
-            "split tree survived SIGKILL");
-      check(t.nodes[1].keep.harness == "claude" &&
-                t.nodes[1].keep.external_session_id == "sess-abc-123" &&
-                t.nodes[1].keep.cwd == f.root,
+      check(t.nodes.size() == 2 && !t.nodes[0].is_split && !t.nodes[1].is_split &&
+                t.active_leaf == 1 && t.nodes[0].pane_name == "ClaudeMain" &&
+                t.nodes[1].pane_name == "AuxShell",
+            "flattened shells survived SIGKILL");
+      check(t.nodes[0].keep.harness == "claude" &&
+                t.nodes[0].keep.external_session_id == "sess-abc-123" &&
+                t.nodes[0].keep.cwd == f.root,
             "KeepSpec harness resume ID survived SIGKILL");
       found_keep = true;
     }
@@ -1911,11 +1899,12 @@ void spaces(Fixture &f) {
           "recovered workspace from workspace.json when binary blob corrupted");
     bool rec_keep = false;
     for (const auto &t : ws_rec.tabs) {
-      if (t.tab_id == t1_id && t.nodes.size() == 3 &&
-          t.nodes[1].keep.external_session_id == "sess-abc-123")
+      if (t.tab_id == t1_id && t.nodes.size() == 2 && !t.nodes[0].is_split &&
+          !t.nodes[1].is_split &&
+          t.nodes[0].keep.external_session_id == "sess-abc-123")
         rec_keep = true;
     }
-    check(rec_keep, "split tree and KeepSpec recovered from workspace.json");
+    check(rec_keep, "flattened shells and KeepSpec recovered from workspace.json");
   }
 
   // Corrupt BOTH binary workspace and workspace.json -> fall back to workspace.json.bak
@@ -1934,6 +1923,55 @@ void spaces(Fixture &f) {
           "recovered workspace from workspace.json.bak when both primary files corrupted");
   }
 
+  // Legacy binary workspace checkpoint with 5-node binary split tree must auto-flatten on load,
+  // preserving active_leaf (4 -> 2), session_id, pane_name, and KeepSpec.
+  {
+    WorkspaceState legacy_ws = ws_after;
+    for (auto &t : legacy_ws.tabs) {
+      if (t.tab_id == t1_id) {
+        SplitNode sp0{true, true, 500, 1, 2, PaneKind::Terminal, {}, {}, "", {}};
+        SplitNode la = t.nodes[0];
+        SplitNode sp2{true, false, 600, 3, 4, PaneKind::Terminal, {}, {}, "", {}};
+        SplitNode lb = t.nodes[1];
+        SplitNode lc;
+        lc.is_split = false;
+        lc.kind = PaneKind::Terminal;
+        lc.session_id = SessionId{999};
+        lc.pane_name = "ThirdShell";
+        lc.keep = KeepSpec{true, "codex", f.root, {"codex"}, "codex", "sess-legacy-3"};
+        t.nodes = {sp0, la, sp2, lb, lc};
+        t.active_leaf = 4; // points to lc
+      }
+    }
+    f.stop(SIGKILL);
+    auto encoded = encode({{}, legacy_ws});
+    std::ofstream wf(state_dir + "/workspace", std::ios::binary | std::ios::trunc);
+    wf.write(reinterpret_cast<const char *>(encoded.data()), encoded.size());
+    wf.close();
+    f.start();
+    Client c_leg(f.socket);
+    auto ws_flat = c_leg.call<WorkspaceState>(WorkspaceGet{});
+    bool checked_leg = false;
+    for (const auto &t : ws_flat.tabs) {
+      if (t.tab_id == t1_id) {
+        check(t.nodes.size() == 3 && !t.nodes[0].is_split &&
+                  !t.nodes[1].is_split && !t.nodes[2].is_split,
+              "legacy binary checkpoint auto-flattened to 3 flat shells");
+        check(t.active_leaf == 2 && t.nodes[2].session_id.value == 999 &&
+                  t.nodes[2].pane_name == "ThirdShell" &&
+                  t.nodes[2].keep.harness == "codex" &&
+                  t.nodes[2].keep.external_session_id == "sess-legacy-3",
+              "legacy binary checkpoint preserved active_leaf and metadata");
+        check(t.nodes[0].keep.harness == "claude" &&
+                  t.nodes[0].keep.external_session_id == "sess-abc-123" &&
+                  t.nodes[0].pane_name == "ClaudeMain",
+              "legacy binary checkpoint preserved first leaf metadata");
+        checked_leg = true;
+      }
+    }
+    check(checked_leg, "verified legacy binary checkpoint auto-flattening");
+  }
+
   // Test TabClose & SpaceDelete
   Client c5(f.socket);
   c5.call<Ack>(TabClose{t2_id});
@@ -1941,6 +1979,42 @@ void spaces(Fixture &f) {
   auto ws_closed = c5.call<WorkspaceState>(WorkspaceGet{});
   check(ws_closed.spaces.size() == 1 && ws_closed.tabs.size() == 1,
         "tab close and space delete");
+
+  // Legacy workspace.json checkpoint with is_split=true nodes must also auto-flatten on load.
+  {
+    f.stop(SIGKILL);
+    fs::remove(state_dir + "/workspace");
+    std::ofstream jf(state_dir + "/workspace.json", std::ios::trunc);
+    jf << R"({
+      "version": 1,
+      "workspace_rev": 99,
+      "active_space_id": 1,
+      "spaces": [{"space_id": 1, "name": "LegacyJson", "cwd": "/tmp", "active_tab_id": 10, "tab_order": [10]}],
+      "tabs": [{
+        "tab_id": 10, "space_id": 1, "title": "LegacySplitJson", "pinned": false, "active_leaf": 2,
+        "nodes": [
+          {"is_split": true, "vertical": true, "ratio_milli": 500, "first": 1, "second": 2},
+          {"is_split": false, "kind": "terminal", "session_id": 41, "buffer_id": 0, "pane_name": "JsonA",
+           "keep": {"enabled": true, "template_name": "shell", "cwd": "/tmp", "argv": [], "harness": "", "external_session_id": ""}},
+          {"is_split": false, "kind": "terminal", "session_id": 42, "buffer_id": 0, "pane_name": "JsonB",
+           "keep": {"enabled": true, "template_name": "claude", "cwd": "/tmp", "argv": ["claude"], "harness": "claude", "external_session_id": "ext-json-42"}}
+        ]
+      }]
+    })";
+    jf.close();
+    f.start();
+    Client c_jleg(f.socket);
+    auto ws_jflat = c_jleg.call<WorkspaceState>(WorkspaceGet{});
+    check(ws_jflat.tabs.size() == 1 && ws_jflat.tabs[0].nodes.size() == 2 &&
+              !ws_jflat.tabs[0].nodes[0].is_split &&
+              !ws_jflat.tabs[0].nodes[1].is_split &&
+              ws_jflat.tabs[0].active_leaf == 1 &&
+              ws_jflat.tabs[0].nodes[0].pane_name == "JsonA" &&
+              ws_jflat.tabs[0].nodes[1].session_id.value == 42 &&
+              ws_jflat.tabs[0].nodes[1].pane_name == "JsonB" &&
+              ws_jflat.tabs[0].nodes[1].keep.external_session_id == "ext-json-42",
+          "legacy workspace.json split tree auto-flattened on load");
+  }
 }
 void pass_a(Fixture &f) {
   // 1. Codex's acceptance test: agent reads a buffer, user moves cursor 50 times,
@@ -3502,8 +3576,9 @@ void dead_terminal_reap(const std::string &daemon_exe) {
     auto tab_crash = c.call<TabState>(
         TabCreate{sp.space_id, "CrashTab", false, {crash_leaf}, {}, ""});
 
-    // 4d. 3-pane split tree: live A, clean-exit B, live C (active_leaf = 4 = C)
-    //     When B exits cleanly, tree compacts to [Split, A, C] and focus stays on C!
+    // 4d. 3-shell tab (submitted via legacy 5-node split tree, auto-flattened to [A, B, C]
+    //     with active_leaf remapped from 4 -> 2 = C).
+    //     When B exits cleanly, flat shell reap erases B leaving [A, C] and focus stays on C!
     auto sid_a = c.call<TerminalCreated>(
                       TerminalCreate{80, 24, "/tmp", {"/bin/cat"}})
                      .session_id;
@@ -3534,16 +3609,23 @@ void dead_terminal_reap(const std::string &daemon_exe) {
     SplitNode leaf_c;
     leaf_c.kind = PaneKind::Terminal;
     leaf_c.session_id = sid_c;
+    std::vector<SplitNode> legacy_tree{sp_root, leaf_a, sp_right, leaf_b, leaf_c};
     auto tab_split = c.call<TabState>(TabCreate{
         sp.space_id,
         "SplitTab",
         false,
-        {sp_root, leaf_a, sp_right, leaf_b, leaf_c},
+        legacy_tree,
         {},
         ""});
+    check(tab_split.nodes.size() == 3 && !tab_split.nodes[0].is_split &&
+              !tab_split.nodes[1].is_split && !tab_split.nodes[2].is_split,
+          "legacy split tree flattened on TabCreate");
     tab_split = c.call<TabState>(
-        TabUpdate{tab_split.tab_id, tab_split.title, false, 4, tab_split.nodes,
+        TabUpdate{tab_split.tab_id, tab_split.title, false, 4, legacy_tree,
                   tab_split.labels, tab_split.meta_json});
+    check(tab_split.nodes.size() == 3 && tab_split.active_leaf == 2 &&
+              tab_split.nodes[2].session_id == sid_c,
+          "legacy split tree TabUpdate remapped active_leaf 4 -> 2");
 
     wait_exited(c, sid_ok);
     wait_exited(c, sid_hup);
@@ -3572,11 +3654,11 @@ void dead_terminal_reap(const std::string &daemon_exe) {
           "non-zero exit 1 terminal should remain inspectable under clean mode");
 
     const TabState *st = find_tab(tab_split.tab_id);
-    check(st != nullptr && st->nodes.size() == 3,
-          "3-pane split tab should compact to 3 nodes (1 split + 2 leaves)");
-    check(!st->nodes[st->active_leaf].is_split &&
-              st->nodes[st->active_leaf].session_id == sid_c,
-          "active_leaf focus should stay on surviving pane C after compaction");
+    check(st != nullptr && st->nodes.size() == 2 && !st->nodes[0].is_split &&
+              !st->nodes[1].is_split,
+          "3-shell tab should reap dead shell cleanly to 2 flat shells");
+    check(st->active_leaf == 1 && st->nodes[st->active_leaf].session_id == sid_c,
+          "active_leaf focus should stay on surviving shell C after flat reap");
   }
 
   // 5. --auto-close-exited=all closes non-zero crashes after grace too, and
@@ -3713,19 +3795,13 @@ void log_structured_tests(const std::string &daemon_exe) {
   check(side2::log::enabled(side2::log::Level::Error), "error enabled");
   side2::log::configure(saved_level, saved_fmt);
 
-  // 4. Live daemon startup logs effective Lua script origin & SHA-256 in JSON.
+  // 4. Live daemon startup logs structured JSON info on stderr.
   std::string tmp = fs::absolute(".side2-logtest-XXXXXX");
   check(mkdtemp(tmp.data()), "mkdtemp logtest");
   struct Cleanup {
     std::string dir;
     ~Cleanup() { fs::remove_all(dir); }
   } cleanup{tmp};
-  std::string lua_path = tmp + "/custom.lua";
-  {
-    std::ofstream out(lua_path, std::ios::binary);
-    out << "-- side2 log test\n";
-  }
-  // SHA-256("-- side2 log test\n"): verify 64-hex digest + explicit origin.
   std::string sock = tmp + "/run/side2.sock";
   std::string state = tmp + "/state";
   std::string stderr_file = tmp + "/stderr.log";
@@ -3743,8 +3819,6 @@ void log_structured_tests(const std::string &daemon_exe) {
                                    "--state-dir",
                                    state.c_str(),
                                    "--no-holders",
-                                   "--daemon-lua",
-                                   lua_path.c_str(),
                                    "--log-format=json",
                                    "--log-level=info",
                                    nullptr};
@@ -3770,11 +3844,8 @@ void log_structured_tests(const std::string &daemon_exe) {
         "daemon json info log emitted");
   check(log_out.find("\"component\":\"server\"") != std::string::npos,
         "daemon json server component");
-  check(log_out.find("daemon lua script origin=explicit") != std::string::npos,
-        "daemon lua explicit origin logged");
-  check(log_out.find("sha256=") != std::string::npos &&
-            log_out.find("sha256=none") == std::string::npos,
-        "daemon lua sha256 digest logged");
+  check(log_out.find("side2d starting") != std::string::npos,
+        "daemon startup info logged");
 }
 
 } // namespace

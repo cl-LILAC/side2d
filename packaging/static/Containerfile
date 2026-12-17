@@ -1,6 +1,6 @@
-# Cached Fedora 41 headless build image with static LuaJIT 2.1 and static
-# OpenSSL 3.x in /opt/side2-static so dist/side2d is a single standalone
-# mostly-static binary (zero graphics or dynamic OpenSSL deps).
+# Cached Fedora 41 headless build image with static OpenSSL 3.x in
+# /opt/side2-static so dist/side2d is a single standalone mostly-static binary
+# (zero graphics or dynamic OpenSSL deps).
 # Runtime dynamic deps are reduced to core system ABI only (libc, libm, libdl,
 # libpthread, libstdc++, libgcc_s, libutil).
 FROM registry.fedoraproject.org/fedora:41
@@ -12,13 +12,6 @@ RUN dnf -y -q install \
 
 ENV PREFIX=/opt/side2-static
 ENV CC=clang CXX=clang++
-
-# Static LuaJIT 2.1
-RUN git clone --depth 1 https://github.com/LuaJIT/LuaJIT.git /tmp/luajit \
-    && make -C /tmp/luajit -j$(nproc) BUILDMODE=static PREFIX=$PREFIX CC=gcc \
-    && make -C /tmp/luajit install BUILDMODE=static PREFIX=$PREFIX \
-    && ([ -e "$PREFIX/include/luajit-2.1" ] || ln -sf "$PREFIX"/include/luajit-* "$PREFIX/include/luajit-2.1") \
-    && rm -rf /tmp/luajit
 
 # Static OpenSSL 3.x (Ed25519 + TLS 1.3 mTLS mesh transport)
 ARG OPENSSL_VERSION=3.4.1

@@ -323,7 +323,7 @@ static_assert(std::variant_size_v<Message> == 133,
               "update daemon/ops.cpp message classification table when adding "
               "new Message alternatives");
 
-constexpr std::array<OpSpec, 45> kWsV2Methods{{
+constexpr std::array<OpSpec, 47> kWsV2Methods{{
     {"ping", OpKind::Read, Scope::None, true},
     {"resume", OpKind::Read, Scope::None, true},
     {"workspace.get", OpKind::Read, Scope::WorkspaceRead, true},
@@ -335,6 +335,9 @@ constexpr std::array<OpSpec, 45> kWsV2Methods{{
     {"tab.create", OpKind::Lifecycle, Scope::WorkspaceWrite, true},
     {"tab.rename", OpKind::IdempotentWrite, Scope::WorkspaceWrite, true},
     {"tab.close", OpKind::Lifecycle, Scope::WorkspaceWrite, true},
+    {"tab.add_shell", OpKind::Lifecycle,
+     Scope::WorkspaceWrite | Scope::TermLifecycle, true},
+    {"tab.select_shell", OpKind::IdempotentWrite, Scope::WorkspaceWrite, true},
     {"terminal.list", OpKind::Read, Scope::TermMeta, true},
     {"terminal.create", OpKind::Lifecycle, Scope::TermLifecycle, true},
     {"terminal.attach", OpKind::Read, Scope::TermRead, true},

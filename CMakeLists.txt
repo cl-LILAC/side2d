@@ -33,19 +33,7 @@ side2_source(jsonlib nlohmann/json v3.11.3 0d8ef5af7f9794e3263480193c491549b2ba6
 add_library(side2_json INTERFACE)
 target_include_directories(side2_json SYSTEM INTERFACE "${jsonlib_SOURCE_DIR}/single_include")
 
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
-file(GLOB_RECURSE side2_asset_files CONFIGURE_DEPENDS
-  "${PROJECT_SOURCE_DIR}/lua/daemon/*.lua")
-set(EMBEDDED_ASSETS_CPP "${PROJECT_BINARY_DIR}/embedded_assets.cpp")
-add_custom_command(
-  OUTPUT "${EMBEDDED_ASSETS_CPP}"
-  COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/embed_assets.py"
-          "${PROJECT_SOURCE_DIR}" "${EMBEDDED_ASSETS_CPP}"
-  DEPENDS "${PROJECT_SOURCE_DIR}/tools/embed_assets.py" ${side2_asset_files}
-  COMMENT "Embedding default daemon Lua assets into side2d"
-  VERBATIM)
-
-add_library(side2_shared STATIC shared/protocol.cpp shared/io.cpp "${EMBEDDED_ASSETS_CPP}")
+add_library(side2_shared STATIC shared/protocol.cpp shared/io.cpp shared/fleet_config.cpp)
 target_include_directories(side2_shared PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${ghostty_SOURCE_DIR}/include")
 
 add_executable(side2d
@@ -56,7 +44,7 @@ add_executable(side2d
   daemon/terminal.cpp daemon/agent_status.cpp
   daemon/holder.cpp daemon/syntax.cpp daemon/search.cpp daemon/watcher.cpp
   daemon/transcript_watch.cpp daemon/transcript_parser.cpp daemon/fleet.cpp daemon/activity.cpp
-  daemon/lsp.cpp daemon/mcp.cpp daemon/lua_daemon.cpp
+  daemon/lsp.cpp daemon/mcp.cpp
   daemon/ops.cpp daemon/ws_v2.cpp daemon/auth.cpp daemon/audit.cpp daemon/crypto.cpp
   daemon/mesh_server.cpp daemon/mesh_config.cpp daemon/release.cpp daemon/self_check.cpp
   tools/side2ctl.cpp tools/mcp_bridge.cpp tools/ws_bridge.cpp tools/tui.cpp tools/updater.cpp)
@@ -65,22 +53,16 @@ target_compile_definitions(side2d PRIVATE SIDE2_UNIFIED_BINARY=1)
 find_package(PkgConfig REQUIRED)
 add_library(side2_openssl_deps INTERFACE)
 if(SIDE2_STATIC_DEPS)
-  target_include_directories(side2d SYSTEM PRIVATE "${SIDE2_STATIC_PREFIX}/include/luajit-2.1")
-  target_link_libraries(side2d PRIVATE "${SIDE2_STATIC_PREFIX}/lib/libluajit-5.1.a")
   target_include_directories(side2_openssl_deps SYSTEM INTERFACE "${SIDE2_STATIC_PREFIX}/include")
   target_link_libraries(side2_openssl_deps INTERFACE
     "${SIDE2_STATIC_PREFIX}/lib/libssl.a"
     "${SIDE2_STATIC_PREFIX}/lib/libcrypto.a"
     dl pthread)
 else()
-  pkg_check_modules(daemon_luajit REQUIRED IMPORTED_TARGET luajit)
-  target_link_libraries(side2d PRIVATE PkgConfig::daemon_luajit)
   pkg_check_modules(side2_openssl REQUIRED IMPORTED_TARGET openssl)
   target_link_libraries(side2_openssl_deps INTERFACE PkgConfig::side2_openssl)
 endif()
 
-file(MAKE_DIRECTORY "${PROJECT_BINARY_DIR}/lua/daemon")
-configure_file(lua/daemon/init.lua "${PROJECT_BINARY_DIR}/lua/daemon/init.lua" COPYONLY)
 target_link_libraries(side2d PRIVATE side2_shared side2_grammars side2_json side2_openssl_deps ghostty-vt-static util)
 
 # Convenience symlinks so side2ctl / side2 resolve directly to the unified side2d binary.
@@ -91,6 +73,7 @@ add_custom_command(TARGET side2d POST_BUILD
 
 include(CTest)
 if(BUILD_TESTING)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
   foreach(suite activity mcp_server mcp_benchmark mcp_failover_test cli_and_resume phone_ws_test tui_test install_release_test ws_v2_test phase3_auth_mesh_test reboot_recovery_test)
     add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:side2d>)
     set_tests_properties(${suite} PROPERTIES TIMEOUT 40 ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")

@@ -151,10 +151,38 @@ def main(daemon_path):
             )
             run_ctl(ctl, sock, "interrupt", sid)
 
-            # 3. tab ls / new / close
+            # 3. tab ls / new / close + shell add / ls / rename / close
             tid = int(run_ctl(ctl, sock, "tab", "new", "--space", sp1, "--title", "Temp", "--cwd", str(tmp), "--cmd", "/bin/sh", "-c", "sleep 30"))
             tabs_out = run_ctl(ctl, sock, "tab", "ls", "--space", sp1)
             assert "Agent" in tabs_out and "Temp" in tabs_out, tabs_out
+
+            sh_sid = int(
+                run_ctl(
+                    ctl,
+                    sock,
+                    "shell",
+                    "add",
+                    "--tab",
+                    tid,
+                    "--name",
+                    "WorkerShell",
+                    "--cwd",
+                    str(tmp),
+                    "--cmd",
+                    "/bin/sh",
+                    "-c",
+                    "printf 'CLI_SHELL_OK\\n'; sleep 30",
+                )
+            )
+            sh_ls = run_ctl(ctl, sock, "shell", "ls", "--tab", tid)
+            assert str(sh_sid) in sh_ls and "WorkerShell" in sh_ls and "index=1" in sh_ls, sh_ls
+            run_ctl(ctl, sock, "shell", "rename", sh_sid, "RenamedWorker")
+            sh_ls2 = run_ctl(ctl, sock, "shell", "ls", "--tab", tid)
+            assert "RenamedWorker" in sh_ls2, sh_ls2
+            run_ctl(ctl, sock, "shell", "close", sh_sid)
+            sh_ls3 = run_ctl(ctl, sock, "shell", "ls", "--tab", tid)
+            assert str(sh_sid) not in sh_ls3, sh_ls3
+
             run_ctl(ctl, sock, "tab", "close", tid)
             run_ctl(ctl, sock, "space", "rm", sp2)
 

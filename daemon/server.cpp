@@ -21,7 +21,7 @@
 #include "daemon/transcript_watch.hpp"
 #include "daemon/watcher.hpp"
 #include "daemon/ws_v2.hpp"
-#include "shared/embedded_assets.hpp"
+#include "shared/workspace_util.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -1662,12 +1662,15 @@ class Server {
             emit(WorkspaceStateUpdated{ws_state});
             return ws_state;
           } else if constexpr (std::is_same_v<T, TabCreate>) {
+            uint32_t dummy_active = 0;
+            flatten_split_nodes(m.nodes, dummy_active);
             seed_pane_identities(m.nodes);
             auto tab = store.tab_create(m);
             emit(WorkspaceStateUpdated{store.workspace()});
             return tab;
           } else if constexpr (std::is_same_v<T, TabUpdate>) {
             auto before = referenced_workspace_sessions();
+            flatten_split_nodes(m.nodes, m.active_leaf);
             seed_pane_identities(m.nodes);
             auto tab = store.tab_update(m);
             prune_unreferenced_pending();
@@ -2443,7 +2446,7 @@ class Server {
 public:
   Server(std::string socket_path, std::string state,
          std::map<std::string, std::string> commands, bool allow,
-         std::string script, bool holders = true, ReapConfig reap = {},
+         bool holders = true, ReapConfig reap = {},
          std::string ws_unix = {}, std::string ws_v2_listen = {},
          bool ws_v2_use_tls = false, std::string mesh_listen = {},
          UpdatePolicyConfig update_policy = {},
@@ -2546,6 +2549,8 @@ public:
     };
     host_ops.create_tab = [this](const TabCreate &req, bool focus) {
       TabCreate copy = req;
+      uint32_t dummy_active = 0;
+      flatten_split_nodes(copy.nodes, dummy_active);
       seed_pane_identities(copy.nodes);
       auto t = store.tab_create(copy, focus);
       emit(WorkspaceStateUpdated{store.workspace()});
@@ -2573,7 +2578,7 @@ public:
           local.ready = true;
           return handle(local, message);
         },
-        [this](Message message) { emit(message); }, allow, std::move(script),
+        [this](Message message) { emit(message); }, allow,
         [this](SessionId sid, std::string bytes, bool append_cr,
                uint64_t delay_ms) {
           enqueue_terminal_send(sid, std::move(bytes), append_cr, delay_ms);
@@ -3087,30 +3092,6 @@ int main(int argc, char **argv) {
     if (auto env = getenv("SIDE2_UPDATE_CHANNEL"); env && *env)
       update_policy.update_channel =
           side2::parse_update_channel(env, "SIDE2_UPDATE_CHANNEL");
-    std::string script = "lua/daemon/init.lua";
-    std::string script_origin = "none";
-    if (auto env = getenv("SIDE2_DAEMON_LUA")) {
-      script = env;
-      script_origin = script.empty() ? "none" : "explicit";
-    } else if (std::filesystem::exists(script)) {
-      script_origin = "cwd";
-    } else {
-      auto exe_rel =
-          std::filesystem::read_symlink("/proc/self/exe").parent_path() /
-          script;
-      if (std::filesystem::exists(exe_rel)) {
-        script = exe_rel.string();
-        script_origin = "exe-relative";
-      } else {
-        auto emb = side2::materialize_embedded_assets();
-        if (!emb.empty()) {
-          auto emb_path = std::filesystem::path(emb) / script;
-          script = emb_path.string();
-          if (std::filesystem::exists(emb_path))
-            script_origin = "embedded";
-        }
-      }
-    }
     auto log_level = side2::log::current_level();
     auto log_format = side2::log::current_format();
     auto configure = [&](std::string value) {
@@ -3230,9 +3211,6 @@ int main(int argc, char **argv) {
         ws_v2_listen = argv[++i];
       } else if (opt == "--mesh-listen") {
         mesh_listen = argv[++i];
-      } else if (opt == "--daemon-lua") {
-        script = argv[++i];
-        script_origin = script.empty() ? "none" : "explicit";
       } else if (opt == "--log-level")
         log_level = side2::log::parse_level(argv[++i]);
       else if (opt == "--log-format")
@@ -3273,29 +3251,6 @@ int main(int argc, char **argv) {
         throw std::runtime_error("unknown option " + opt);
     }
     side2::log::configure(log_level, log_format);
-    {
-      std::string resolved_path = script.empty() ? "none" : script;
-      std::string digest = "none";
-      std::error_code ec;
-      if (!script.empty() && std::filesystem::is_regular_file(script, ec) &&
-          !ec) {
-        auto canon = std::filesystem::weakly_canonical(script, ec);
-        if (!ec)
-          resolved_path = canon.string();
-        std::ifstream in(script, std::ios::binary);
-        if (in) {
-          std::string content((std::istreambuf_iterator<char>(in)), {});
-          if (!in.bad())
-            digest = side2::sha256_hex(content);
-        }
-      } else if (script_origin != "explicit") {
-        script_origin = "none";
-      }
-      SIDE2_LOG_INFO("server", "daemon lua script origin="
-                                   << script_origin
-                                   << " path=" << resolved_path
-                                   << " sha256=" << digest);
-    }
     sigset_t boot_mask;
     sigemptyset(&boot_mask);
     for (int sig : {SIGTERM, SIGINT, SIGCHLD, SIGPIPE})
@@ -3303,6 +3258,10 @@ int main(int argc, char **argv) {
     side2::sys_check(sigprocmask(SIG_BLOCK, &boot_mask, nullptr) == 0,
                      "mask signals");
     auto abs_socket = std::filesystem::absolute(path);
+    auto abs_state = std::filesystem::absolute(state);
+    SIDE2_LOG_INFO("server", "side2d starting socket=" << abs_socket.string()
+                                                       << " state_dir="
+                                                       << abs_state.string());
     std::string resolved_ws_unix;
     if (!disable_ws_unix) {
       if (ws_unix_explicit && !ws_unix.empty())
@@ -3310,9 +3269,8 @@ int main(int argc, char **argv) {
       else if (!ws_unix_explicit)
         resolved_ws_unix = (abs_socket.parent_path() / "ws.sock").string();
     }
-    side2::Server server(abs_socket.string(),
-                         std::filesystem::absolute(state).string(),
-                         std::move(commands), allow, script, holders, reap,
+    side2::Server server(abs_socket.string(), abs_state.string(),
+                         std::move(commands), allow, holders, reap,
                          std::move(resolved_ws_unix), std::move(ws_v2_listen),
                          ws_v2_tls, std::move(mesh_listen),
                          std::move(update_policy), recovery);

@@ -1,6 +1,5 @@
 #include "daemon/syntax.hpp"
 #include "daemon/log.hpp"
-#include "daemon/lua_daemon.hpp"
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -261,14 +260,130 @@ BufferFolds Syntax::folds(const BufferSnapshot &b) const {
     out.ranges.resize(1'000'000);
   return out;
 }
+void color_markdown_inline(std::string_view text, size_t base_offset,
+                           std::vector<HighlightSpan> &spans) {
+  auto mark = [&](size_t a, size_t b, HighlightKind k) {
+    if (b > a && spans.size() < 100000)
+      spans.push_back(
+          {uint32_t(base_offset + a), uint32_t(base_offset + b), k});
+  };
+  size_t start = 0;
+  while (start < text.size() && spans.size() < 100000) {
+    size_t stop = text.find('\n', start);
+    if (stop == text.npos)
+      stop = text.size();
+    std::string_view line = text.substr(start, stop - start);
+    size_t pos = 0;
+    // Blockquote prefix: ^\s*>[>\s]*
+    {
+      size_t q = pos;
+      while (q < line.size() &&
+             std::isspace(static_cast<unsigned char>(line[q])))
+        ++q;
+      if (q < line.size() && line[q] == '>') {
+        size_t qend = q + 1;
+        while (qend < line.size() &&
+               (line[qend] == '>' ||
+                std::isspace(static_cast<unsigned char>(line[qend]))))
+          ++qend;
+        mark(start, start + qend, HighlightKind::Comment);
+        pos = qend;
+      }
+    }
+    // List bullet: ^\s*([-*+]|\d+[.)])\s+
+    {
+      size_t a = pos;
+      while (a < line.size() &&
+             std::isspace(static_cast<unsigned char>(line[a])))
+        ++a;
+      size_t b = a;
+      if (b < line.size() &&
+          (line[b] == '-' || line[b] == '*' || line[b] == '+')) {
+        ++b;
+      } else if (b < line.size() &&
+                 std::isdigit(static_cast<unsigned char>(line[b]))) {
+        while (b < line.size() &&
+               std::isdigit(static_cast<unsigned char>(line[b])))
+          ++b;
+        if (b < line.size() && (line[b] == '.' || line[b] == ')'))
+          ++b;
+        else
+          b = a;
+      }
+      if (b > a && b < line.size() &&
+          std::isspace(static_cast<unsigned char>(line[b]))) {
+        while (b < line.size() &&
+               std::isspace(static_cast<unsigned char>(line[b])))
+          ++b;
+        mark(start + pos, start + b, HighlightKind::Operator);
+        pos = b;
+      }
+    }
+    // Inline code, emphasis, bold, links
+    while (pos < line.size() && spans.size() < 100000) {
+      size_t i = line.find_first_of("`[*_\\", pos);
+      if (i == line.npos)
+        break;
+      char ch = line[i];
+      if (ch == '\\') {
+        pos = std::min(line.size(), i + 2);
+        continue;
+      }
+      if (ch == '[') {
+        size_t rb = line.find(']', i + 1);
+        if (rb != line.npos && rb + 1 < line.size() && line[rb + 1] == '(') {
+          size_t rp = line.find(')', rb + 2);
+          if (rp != line.npos) {
+            mark(start + i, start + rp + 1, HighlightKind::Property);
+            pos = rp + 1;
+            continue;
+          }
+        }
+        pos = i + 1;
+        continue;
+      }
+      size_t j = i;
+      while (j + 1 < line.size() && line[j + 1] == ch)
+        ++j;
+      size_t dlen = j - i + 1;
+      std::string_view delim = line.substr(i, dlen);
+      bool opening =
+          ch == '`' ||
+          (j + 1 < line.size() &&
+           !std::isspace(static_cast<unsigned char>(line[j + 1])) &&
+           (ch != '_' || i == 0 ||
+            !std::isalnum(static_cast<unsigned char>(line[i - 1]))));
+      size_t finish = line.npos;
+      if (opening && j + 1 < line.size()) {
+        size_t close = line.find(delim, j + 1);
+        if (close != line.npos && close > j + 1)
+          finish = close + dlen;
+      }
+      if (finish != line.npos) {
+        HighlightKind k =
+            ch == '`' ? HighlightKind::String
+                      : (dlen >= 2 ? HighlightKind::Keyword
+                                   : HighlightKind::Type);
+        mark(start + i, start + finish, k);
+        pos = finish;
+      } else {
+        pos = j + 1;
+      }
+    }
+    start = stop + 1;
+  }
+}
+
 BufferHighlights Syntax::highlights(const BufferSnapshot &b, uint32_t first,
                                     uint32_t count) const {
   BufferHighlights out{b.buffer_id, b.buffer_rev, {}};
   if (!count)
     return out;
   auto extension = std::filesystem::path(b.path).extension().string();
-  if (!extension.empty()) extension.erase(0, 1);
-  if (auto nodes = DaemonLua::syntax_nodes(extension)) {
+  for (auto &c : extension)
+    c = char(std::tolower(static_cast<unsigned char>(c)));
+  if (tree &&
+      (extension == ".md" || extension == ".markdown" || extension == ".mdown")) {
     auto text = std::string_view(b.text);
     auto after_lines = [&](size_t pos, uint32_t lines) {
       while (lines-- && pos < text.size()) {
@@ -278,35 +393,36 @@ BufferHighlights Syntax::highlights(const BufferSnapshot &b, uint32_t first,
       return pos;
     };
     size_t pos = after_lines(0, first), end = after_lines(pos, count);
-    if (pos == end) return out;
-    // Oversized noninteractive requests use the bounded native lexer below.
+    if (pos == end)
+      return out;
     if (end - pos <= 256 * 1024) {
-      // Tree-sitter supplies multiline structure even when a viewport begins
-      // halfway through a block. Lua colors the intervening text.
       std::vector<HighlightSpan> blocks;
-      if (tree && !nodes->empty()) {
-        walk(ts_tree_root_node(tree), [&](TSNode n) {
-          auto a = ts_node_start_byte(n), b = ts_node_end_byte(n);
-          if (a >= end || b <= pos || a == b) return false;
-          auto it = nodes->find(ts_node_type(n));
-          if (it == nodes->end()) return true;
-          blocks.push_back({std::max(a, uint32_t(pos)), std::min(b, uint32_t(end)), it->second});
+      walk(ts_tree_root_node(tree), [&](TSNode n) {
+        auto a = ts_node_start_byte(n), e = ts_node_end_byte(n);
+        if (a >= end || e <= pos || a == e)
           return false;
-        });
+        std::string_view nt = ts_node_type(n);
+        std::optional<HighlightKind> k;
+        if (nt == "atx_heading" || nt == "setext_heading")
+          k = HighlightKind::Function;
+        else if (nt == "fenced_code_block" || nt == "indented_code_block")
+          k = HighlightKind::String;
+        if (!k)
+          return true;
+        blocks.push_back(
+            {std::max(a, uint32_t(pos)), std::min(e, uint32_t(end)), *k});
+        return false;
+      });
+      for (const auto &block : blocks) {
+        if (block.start_byte > pos)
+          color_markdown_inline(text.substr(pos, block.start_byte - pos), pos,
+                                out.spans);
+        out.spans.push_back(block);
+        pos = block.end_byte;
       }
-      try {
-        for (const auto &block : blocks) {
-          DaemonLua::color_text(extension, text.substr(pos, block.start_byte-pos), pos, out.spans);
-          out.spans.push_back(block);
-          pos = block.end_byte;
-        }
-        DaemonLua::color_text(extension, text.substr(pos, end-pos), pos, out.spans);
-        return out;
-      } catch (const std::exception &e) {
-        SIDE2_LOG_WARN("syntax",
-                       "syntax highlighter ." << extension << ": " << e.what());
-        out.spans.clear();
-      }
+      if (end > pos)
+        color_markdown_inline(text.substr(pos, end - pos), pos, out.spans);
+      return out;
     }
   }
   if (!tree) {

@@ -63,7 +63,9 @@ class Native:
 
 class Bridge:
     def __init__(self,ctl,sock):
-        self.p=subprocess.Popen([ctl,"--socket",sock,"mcp"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,bufsize=0)
+        env=dict(os.environ)
+        env.pop("SIDE2_SESSION_ID",None)
+        self.p=subprocess.Popen([ctl,"--socket",sock,"mcp"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,bufsize=0,env=env)
         self.seq=0
         self.buffer=b""
         self.notifications=[]
@@ -122,10 +124,8 @@ def instance(daemon,allow=False):
     daemon=Path(daemon).resolve()
     with tempfile.TemporaryDirectory(dir=".",prefix=".s2-mcp-") as tmp:
         root=Path(tmp).resolve()
-        script=root/"init.lua"
-        script.write_text((Path(__file__).resolve().parents[1]/"lua/daemon/init.lua").read_text())
         sock=root/"run/s"
-        cmd=[daemon,"--socket",sock,"--state-dir",root/"state","--daemon-lua",script]
+        cmd=[daemon,"--socket",sock,"--state-dir",root/"state"]
         if allow: cmd+=["--allow-mcp-terminal-read"]
         proc=subprocess.Popen(cmd,cwd=root)
         try:
@@ -137,7 +137,7 @@ def instance(daemon,allow=False):
             n=Native(sock)
             try:
                 m.initialize()
-                yield root,sock,ctl,m,n,script
+                yield root,sock,ctl,m,n,None
             finally:
                 n.sock.close()
                 m.close()

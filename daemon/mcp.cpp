@@ -2,6 +2,7 @@
 #include "daemon/agent_status.hpp"
 #include "daemon/log.hpp"
 #include "daemon/search.hpp"
+#include "shared/workspace_util.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -95,11 +96,12 @@ std::string fleet_state_name(FleetPeerState s) {
 }
 bool is_fleet_routable(std::string_view name) {
   return name == "side2_list_spaces" || name == "side2_create_space" ||
-         name == "side2_create_tab" || name == "side2_split_pane" ||
-         name == "side2_close_tab" || name == "side2_close_pane" ||
-         name == "side2_list_terminals" || name == "side2_terminal_read" ||
-         name == "side2_terminal_send" || name == "side2_register_session" ||
-         name == "side2_rename_terminal" || name == "side2_fleet_status";
+         name == "side2_create_tab" || name == "side2_add_shell" ||
+         name == "side2_split_pane" || name == "side2_close_tab" ||
+         name == "side2_close_pane" || name == "side2_list_terminals" ||
+         name == "side2_terminal_read" || name == "side2_terminal_send" ||
+         name == "side2_register_session" || name == "side2_rename_terminal" ||
+         name == "side2_fleet_status";
 }
 
 void require_scope(const CallerContext &caller, uint64_t required,
@@ -257,9 +259,9 @@ uint64_t required_scope_for_routed_tool(std::string_view name) {
   if (name == "side2_fleet_status")
     return Scope::FleetRead;
   if (name == "side2_create_space" || name == "side2_create_tab" ||
-      name == "side2_split_pane" || name == "side2_close_tab" ||
-      name == "side2_close_pane" || name == "side2_rename_terminal" ||
-      name == "side2_register_session")
+      name == "side2_add_shell" || name == "side2_split_pane" ||
+      name == "side2_close_tab" || name == "side2_close_pane" ||
+      name == "side2_rename_terminal" || name == "side2_register_session")
     return Scope::WorkspaceWrite;
   return Scope::All;
 }
@@ -609,15 +611,31 @@ Json builtin_specs() {
                {"keep", flag},
                {"focus", flag},
                {"host", str}}),
+       schema("side2_add_shell",
+              "Append a new flat terminal shell to an existing SIDE2 tab. "
+              "Defaults to the calling agent's tab. Optional host routes via "
+              "the Fleet peer mesh.",
+              {{"tab_id", num},
+               {"session_id", num},
+               {"name", str},
+               {"title", str},
+               {"cwd", str},
+               {"command", str},
+               {"argv", str_arr},
+               {"template", str},
+               {"keep", flag},
+               {"focus", flag},
+               {"host", str}}),
        schema("side2_split_pane",
-              "Split an existing pane in a SIDE2 tab with a new terminal or "
-              "editor pane. direction is \"right\"/\"vertical\" (side-by-side, "
-              "default) or \"down\"/\"horizontal\" (stacked). Defaults to the "
-              "calling agent's tab/pane and focus=false. Optional host routes "
-              "via the Fleet peer mesh.",
+              "Backwards-compatible alias for side2_add_shell: appends a flat "
+              "terminal or editor entry to a SIDE2 tab (direction/ratio are "
+              "ignored). Defaults to the calling agent's tab and focus=false. "
+              "Optional host routes via the Fleet peer mesh.",
               {{"tab_id", num},
                {"session_id", num},
                {"leaf_index", num},
+               {"name", str},
+               {"title", str},
                {"direction", str},
                {"ratio", ratio_num},
                {"kind", str},
@@ -638,9 +656,9 @@ Json builtin_specs() {
                {"host", str}},
               {"tab_id"}),
        schema("side2_close_pane",
-              "Close one leaf pane (identified by session_id or "
-              "tab_id+leaf_index), compacting the split tree (or closing the "
-              "tab if it is the last pane) and terminating its terminal "
+              "Close one shell/pane (identified by session_id or "
+              "tab_id+leaf_index), removing it from the tab (or closing the "
+              "tab if it is the last entry) and terminating its terminal "
               "(unless terminate_terminal=false). Optional host routes via the "
               "Fleet peer mesh.",
               {{"tab_id", num},
@@ -649,7 +667,7 @@ Json builtin_specs() {
                {"terminate_terminal", flag},
                {"host", str}}),
        schema("side2_rename_terminal",
-              "Assign a persistent custom name to a terminal pane (or pass an "
+              "Assign a persistent custom name to a terminal shell (or pass an "
               "empty name to clear it). Optional host routes via the Fleet "
               "peer mesh.",
               {{"session_id", num},
@@ -658,62 +676,46 @@ Json builtin_specs() {
               {"session_id"}),
        schema("side2_fleet_status",
               "Return the live SIDE2 mesh MCP directory: local host, daemon "
-              "ID, capabilities, custom Lua tools, and Fleet peer summaries. "
+              "ID, capabilities, and Fleet peer summaries. "
               "Optional host routes via the Fleet peer mesh.",
-              {{"host", str}})});
+              {{"host", str}}),
+       schema("list_buffers",
+              "List the open SIDE2 buffers and their revisions.",
+              object())});
 }
 } // namespace
-Mcp::Mcp(DaemonId id, Call call, Emit emit, bool allow, std::string file,
-         Send send_input, McpHostOps host_ops)
+Mcp::Mcp(DaemonId id, Call call, Emit emit, bool allow, Send send_input,
+         McpHostOps host_ops)
     : daemon(id), call(std::move(call)), emit(std::move(emit)),
       send_input(std::move(send_input)), host_ops(std::move(host_ops)),
-      allow_terminal(allow),
-      lua(std::move(file),
-          [this](auto op, auto &args) { return access(op, args); }) {
+      allow_terminal(allow) {
   uint32_t nonce;
   sys_check(getrandom(&nonce, sizeof nonce, 0) == sizeof nonce, "prompt epoch");
   epoch = nonce;
-  try {
-    lua.reload();
-  } catch (const std::exception &e) {
-    SIDE2_LOG_WARN("mcp", "daemon Lua: " << e.what());
-  }
 }
 void Mcp::reload() {
-  lua.reload();
   emit(McpNotification{
       R"({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})"});
 }
-Json Mcp::tools() const {
-  auto out = builtin_specs();
-  for (auto &spec : lua.list(false))
-    out.push_back(spec);
-  return out;
-}
+Json Mcp::tools() const { return builtin_specs(); }
 Json Mcp::resources() const {
-  auto out = lua.list(true);
-  out.push_back(
+  return Json::array({
+      {{"uri", "side2://workspace/buffers"},
+       {"name", "Open buffers"},
+       {"mimeType", "application/json"}},
       {{"uri", "side2://fleet/mcp-directory"},
        {"name", "Fleet MCP Directory"},
        {"description",
-        "Live SIDE2 mesh MCP directory: local host, capabilities, custom Lua "
-        "tools, and Fleet peers."},
-       {"mimeType", "application/json"}});
-  return out;
+        "Live SIDE2 mesh MCP directory: local host, capabilities, and Fleet "
+        "peers."},
+       {"mimeType", "application/json"}},
+  });
 }
 Json Mcp::fleet_directory_json(const CallerContext &caller,
                                const McpConstraints &constraints) const {
   require_scope(caller, Scope::FleetRead, "side2_fleet_status");
   std::string local_label =
       host_ops.local_host_label ? host_ops.local_host_label() : "local";
-  Json custom_tools = array();
-  for (const auto &spec : lua.list(false)) {
-    if (spec.is_object() && spec.contains("name") && spec["name"].is_string()) {
-      auto tname = spec["name"].get<std::string>();
-      if (!tname.empty())
-        custom_tools.push_back(std::move(tname));
-    }
-  }
   Json peers = array();
   if (host_ops.list_fleet_peers) {
     for (const auto &fp : host_ops.list_fleet_peers().peers) {
@@ -733,7 +735,6 @@ Json Mcp::fleet_directory_json(const CallerContext &caller,
   return {{"local_host", std::move(local_label)},
           {"daemon_id", std::to_string(daemon.value)},
           {"allow_terminal_read", allow_terminal},
-          {"custom_lua_tools", std::move(custom_tools)},
           {"peers", std::move(peers)}};
 }
 PromptListing Mcp::prompts() const {
@@ -811,6 +812,10 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
   BufferId id{a.value("buffer_id", context.buffer_id.value)};
   if (name == "side2_fleet_status") {
     return fleet_directory_json(caller, constraints);
+  }
+  if (name == "list_buffers") {
+    require_scope(caller, Scope::BufferRead, name);
+    return {{"buffers", access("buffers", nullptr)}};
   }
   if (name == "side2_read_buffer") {
     require_scope(caller, Scope::BufferRead, name);
@@ -1183,6 +1188,8 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
                              {"title", t.title},
                              {"pinned", t.pinned},
                              {"active_leaf", t.active_leaf},
+                             {"active_shell_index", t.active_leaf},
+                             {"shells", panes_json},
                              {"panes", std::move(panes_json)}});
       };
       for (const auto &tid : sp.tab_order) {
@@ -1389,11 +1396,15 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
       throw;
     }
   }
-  if (name == "side2_split_pane") {
+  if (name == "side2_add_shell" || name == "side2_split_pane") {
+    const bool is_split_alias = (name == "side2_split_pane");
     require_scope(caller, Scope::WorkspaceWrite, name);
     bool req_path = a.contains("path") && !a["path"].is_null() &&
                     !a["path"].get<std::string>().empty();
-    std::string req_kind = a.value("kind", std::string(req_path ? "editor" : "terminal"));
+    std::string req_kind =
+        is_split_alias
+            ? a.value("kind", std::string(req_path ? "editor" : "terminal"))
+            : "terminal";
     if (req_kind == "editor")
       require_scope(caller, Scope::BufferWrite, name);
     else
@@ -1402,9 +1413,17 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
     bool focus = a.value("focus", false);
     const TabState *tab = nullptr;
     uint32_t target_idx = 0;
-    bool idx_explicit = false;
 
-    if (a.contains("session_id") && !a["session_id"].is_null()) {
+    if (a.contains("tab_id") && !a["tab_id"].is_null()) {
+      TabId tid{a.at("tab_id").get<uint64_t>()};
+      tab = find_tab(ws, tid);
+      if (!tab)
+        throw Problem(ErrorCode::Missing, "unknown tab_id");
+      if (a.contains("leaf_index") && !a["leaf_index"].is_null())
+        target_idx = a.at("leaf_index").get<uint32_t>();
+      else
+        target_idx = tab->active_leaf;
+    } else if (a.contains("session_id") && !a["session_id"].is_null()) {
       SessionId sid{a.at("session_id").get<uint64_t>()};
       if (!is_session_allowed(caller, constraints, sid.value))
         throw PermissionDenied("permission_denied: session_id not allowed");
@@ -1413,22 +1432,9 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
         throw Problem(ErrorCode::Missing, "unknown terminal session_id in tabs");
       tab = loc->tab;
       target_idx = loc->leaf_index;
-      idx_explicit = true;
-    } else if (a.contains("tab_id") && !a["tab_id"].is_null()) {
-      TabId tid{a.at("tab_id").get<uint64_t>()};
-      tab = find_tab(ws, tid);
-      if (!tab)
-        throw Problem(ErrorCode::Missing, "unknown tab_id");
-      if (a.contains("leaf_index") && !a["leaf_index"].is_null()) {
-        target_idx = a.at("leaf_index").get<uint32_t>();
-        idx_explicit = true;
-      } else {
-        target_idx = tab->active_leaf;
-      }
     } else if (auto loc = find_session_loc(ws, caller_sid)) {
       tab = loc->tab;
       target_idx = loc->leaf_index;
-      idx_explicit = true;
     } else {
       const SpaceState *sp = find_space(ws, ws.active_space_id);
       if (!sp && !ws.spaces.empty())
@@ -1442,84 +1448,63 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
       if (!tab && !ws.tabs.empty())
         tab = &ws.tabs.front();
       if (!tab)
-        throw Problem(ErrorCode::Missing, "no tab available to split");
+        throw Problem(ErrorCode::Missing, "no tab available to add shell");
       target_idx = tab->active_leaf;
     }
 
     if (!is_space_allowed(caller, constraints, tab->space_id.value))
       throw PermissionDenied("permission_denied: target tab space not allowed");
 
-    if (tab->nodes.empty())
-      throw Problem(ErrorCode::Invalid, "tab has no layout nodes");
-    if (target_idx >= tab->nodes.size() || tab->nodes[target_idx].is_split) {
-      if (idx_explicit)
-        throw Problem(ErrorCode::Invalid,
-                      "leaf_index does not refer to a leaf pane");
-      target_idx = first_leaf_in(tab->nodes);
-    }
-    if (tab->nodes.size() + 2 > 64)
-      throw Problem(ErrorCode::Limit, "tab pane limit reached");
+    TabState flat = *tab;
+    flatten_tab_nodes(flat);
+    if (flat.nodes.size() >= 64)
+      throw Problem(ErrorCode::Limit, "tab shell limit reached");
 
-    std::string dir = lower_str(a.value("direction", std::string("right")));
-    bool vertical = true;
-    if (dir == "right" || dir == "vertical")
-      vertical = true;
-    else if (dir == "down" || dir == "horizontal")
-      vertical = false;
-    else
-      throw Problem(ErrorCode::Invalid,
-                    "direction must be right, down, vertical, or horizontal");
-
-    double ratio = a.value("ratio", 0.5);
-    if (!std::isfinite(ratio) || ratio < 0.1 || ratio > 0.9)
-      throw Problem(ErrorCode::Invalid, "ratio must be between 0.1 and 0.9");
-    uint32_t ratio_milli = uint32_t(std::lround(ratio * 1000.0));
-
-    std::string fallback_cwd = tab->nodes[target_idx].keep.cwd;
+    std::string fallback_cwd;
+    if (target_idx < flat.nodes.size())
+      fallback_cwd = flat.nodes[target_idx].keep.cwd;
+    else if (!flat.nodes.empty())
+      fallback_cwd = flat.nodes[flat.active_leaf].keep.cwd;
     if (fallback_cwd.empty()) {
-      if (const auto *sp = find_space(ws, tab->space_id))
+      if (const auto *sp = find_space(ws, flat.space_id))
         fallback_cwd = sp->cwd;
     }
 
+    std::string pane_name = trim_str(a.value("name", std::string()));
+    if (pane_name.empty())
+      pane_name = trim_str(a.value("title", std::string()));
+    if (pane_name.size() > 256 || !valid_utf8(pane_name))
+      throw Problem(ErrorCode::Invalid, "invalid shell name");
+
     auto pane = prepare_pane(a, fallback_cwd, call);
+    pane.node.pane_name = pane_name;
     try {
-      auto nodes = tab->nodes;
-      SplitNode old_leaf = nodes[target_idx];
-      uint32_t first_idx = uint32_t(nodes.size());
-      uint32_t second_idx = first_idx + 1;
-      nodes.push_back(std::move(old_leaf));
-      nodes.push_back(pane.node);
-      SplitNode split;
-      split.is_split = true;
-      split.vertical = vertical;
-      split.ratio_milli = ratio_milli;
-      split.first = first_idx;
-      split.second = second_idx;
-      nodes[target_idx] = split;
-
-      uint32_t new_active = tab->active_leaf;
-      if (focus)
-        new_active = second_idx;
-      else if (new_active == target_idx)
-        new_active = first_idx;
-      else if (new_active >= nodes.size() || nodes[new_active].is_split)
-        new_active = first_idx;
-
+      flat.nodes.push_back(pane.node);
+      uint32_t new_idx = uint32_t(flat.nodes.size() - 1);
+      uint32_t new_active = is_split_alias
+                                ? (focus ? new_idx : flat.active_leaf)
+                                : new_idx;
       auto updated = std::get<TabState>(call(
-          TabUpdate{tab->tab_id, tab->title, tab->pinned, new_active,
-                    std::move(nodes), tab->labels, tab->meta_json}));
+          TabUpdate{flat.tab_id, flat.title, flat.pinned, new_active,
+                    std::move(flat.nodes), flat.labels, flat.meta_json}));
       if (focus)
         call(TabSelect{updated.space_id, updated.tab_id});
 
       Json out = {{"host", local_label()},
                   {"space_id", updated.space_id.value},
                   {"tab_id", updated.tab_id.value},
-                  {"leaf_index", second_idx},
+                  {"leaf_index", new_idx},
+                  {"shell_index", new_idx},
+                  {"active_leaf", updated.active_leaf},
+                  {"pane_name", pane_name},
                   {"kind", pane.kind_name},
                   {"cwd", pane.resolved_cwd},
-                  {"direction", vertical ? "right" : "down"},
-                  {"ratio", double(ratio_milli) / 1000.0},
                   {"focused", focus}};
+      if (is_split_alias) {
+        std::string dir = lower_str(a.value("direction", std::string("right")));
+        out["direction"] = (dir == "down" || dir == "horizontal") ? "down" : "right";
+        out["ratio"] = a.value("ratio", 0.5);
+      }
       if (pane.node.kind == PaneKind::Terminal)
         out["session_id"] = pane.node.session_id.value;
       else if (pane.node.kind == PaneKind::Editor) {
@@ -1610,7 +1595,26 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
       if (terminate)
         require_scope(caller, Scope::TermLifecycle, name);
     }
-    if (tab->nodes.size() == 1) {
+    TabState flat = *tab;
+    flatten_tab_nodes(flat);
+    uint32_t erase_idx = idx;
+    if (has_sid) {
+      erase_idx = UINT32_MAX;
+      for (uint32_t i = 0; i < flat.nodes.size(); ++i) {
+        if (flat.nodes[i].kind == PaneKind::Terminal &&
+            flat.nodes[i].session_id == closed_sid) {
+          erase_idx = i;
+          break;
+        }
+      }
+      if (erase_idx == UINT32_MAX)
+        throw Problem(ErrorCode::Missing, "unknown terminal session_id in tab");
+    } else if (erase_idx >= flat.nodes.size()) {
+      throw Problem(ErrorCode::Invalid,
+                    "target pane does not refer to a valid shell");
+    }
+    flat.nodes.erase(flat.nodes.begin() + ptrdiff_t(erase_idx));
+    if (flat.nodes.empty()) {
       call(TabClose{tab_id});
       if (terminate && closed_sid.value)
         close_terminal_quiet(call, closed_sid);
@@ -1618,74 +1622,25 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
               {"space_id", space_id.value},
               {"tab_id", tab_id.value},
               {"closed_tab", true},
-              {"closed_leaf_index", idx},
+              {"closed_leaf_index", erase_idx},
               {"closed_session_id", closed_sid.value},
               {"remaining_leaves", 0}};
     }
-    auto nodes = tab->nodes;
-    uint32_t parent_idx = UINT32_MAX, sibling_idx = UINT32_MAX;
-    for (uint32_t i = 0; i < nodes.size(); ++i) {
-      if (nodes[i].is_split) {
-        if (nodes[i].first == idx) {
-          parent_idx = i;
-          sibling_idx = nodes[i].second;
-          break;
-        }
-        if (nodes[i].second == idx) {
-          parent_idx = i;
-          sibling_idx = nodes[i].first;
-          break;
-        }
-      }
-    }
-    if (parent_idx == UINT32_MAX)
-      throw Problem(ErrorCode::Invalid, "could not locate parent split node");
-    nodes[parent_idx] = nodes[sibling_idx];
-    std::vector<SplitNode> compacted;
-    std::map<uint32_t, uint32_t> remap;
-    std::function<uint32_t(uint32_t)> clone_sub = [&](uint32_t old_i) -> uint32_t {
-      const SplitNode cur = nodes[old_i];
-      uint32_t new_i = uint32_t(compacted.size());
-      remap[old_i] = new_i;
-      compacted.push_back(SplitNode{});
-      if (cur.is_split) {
-        uint32_t f = clone_sub(cur.first);
-        uint32_t s = clone_sub(cur.second);
-        SplitNode sp = cur;
-        sp.first = f;
-        sp.second = s;
-        compacted[new_i] = sp;
-      } else {
-        compacted[new_i] = cur;
-      }
-      return new_i;
-    };
-    clone_sub(0);
-    uint32_t mapped_sibling = remap[parent_idx];
-    remap[sibling_idx] = mapped_sibling;
-    remap.erase(parent_idx);
-    uint32_t next_leaf = mapped_sibling;
-    if (auto it = remap.find(tab->active_leaf);
-        it != remap.end() && it->second < compacted.size() &&
-        !compacted[it->second].is_split) {
-      next_leaf = it->second;
-    } else {
-      while (next_leaf < compacted.size() && compacted[next_leaf].is_split)
-        next_leaf = compacted[next_leaf].first;
-    }
-    uint32_t remaining = 0;
-    for (const auto &n : compacted)
-      if (!n.is_split)
-        ++remaining;
-    call(TabUpdate{tab_id, tab->title, tab->pinned, next_leaf,
-                   std::move(compacted), tab->labels, tab->meta_json});
+    uint32_t next_leaf = flat.active_leaf;
+    if (next_leaf > erase_idx)
+      --next_leaf;
+    else if (next_leaf >= flat.nodes.size())
+      next_leaf = uint32_t(flat.nodes.size() - 1);
+    uint32_t remaining = uint32_t(flat.nodes.size());
+    call(TabUpdate{tab_id, flat.title, flat.pinned, next_leaf,
+                   std::move(flat.nodes), flat.labels, flat.meta_json});
     if (terminate && closed_sid.value)
       close_terminal_quiet(call, closed_sid);
     return {{"host", local_label()},
             {"space_id", space_id.value},
             {"tab_id", tab_id.value},
             {"closed_tab", false},
-            {"closed_leaf_index", idx},
+            {"closed_leaf_index", erase_idx},
             {"closed_session_id", closed_sid.value},
             {"remaining_leaves", remaining}};
   }
@@ -1703,13 +1658,7 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
             {"session_id", sid},
             {"name", new_name}};
   }
-  if (caller.scopes != Scope::All &&
-      (has_space_constraint(caller, constraints) ||
-       has_session_constraint(caller, constraints) ||
-       !has_scopes(caller, Scope::WorkspaceRead)))
-    throw PermissionDenied("permission_denied: custom Lua tool '" + name +
-                           "' denied for attenuated caller");
-  return lua.call(false, name, a);
+  throw Problem(ErrorCode::Missing, "unknown tool: " + name);
 }
 void Mcp::finish(uint64_t id, std::string status, int choice,
                  const std::string &request) {
@@ -1752,17 +1701,7 @@ void Mcp::disconnected(uint64_t owner) {
   for (auto id : ids)
     finish(id, "disconnected", -1, "");
 }
-void Mcp::event(const Message &m) {
-  if (auto b = std::get_if<BufferUpdated>(&m))
-    lua.event("buffer_updated", {{"buffer_id", b->buffer_id.value},
-                                 {"buffer_rev", b->buffer_rev.value}});
-  else if (auto s = std::get_if<TerminalSignal>(&m))
-    lua.event("terminal_signal", {{"session_id", s->session_id.value},
-                                  {"kind", int(s->kind)},
-                                  {"generation", s->generation.value}});
-  else if (auto p = std::get_if<PromptOpened>(&m))
-    lua.event("prompt_created", prompt_json(*p));
-}
+void Mcp::event(const Message &) {}
 void Mcp::rpc(uint64_t owner, SessionId caller_sid, const std::string &wire,
               Reply reply) {
   CallerContext default_caller;
@@ -1814,18 +1753,21 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const CallerContext &caller,
       data = {{"resources", resources()}};
     else if (method == "resources/read") {
       auto uri = params.at("uri").get<std::string>();
-      if (uri == "side2://fleet/mcp-directory") {
+      if (uri == "side2://workspace/buffers") {
+        require_scope(caller, Scope::BufferRead, uri);
+        Json body = {{"buffers", access("buffers", nullptr)}};
+        data = {{"contents",
+                 Json::array({{{"uri", uri},
+                               {"mimeType", "application/json"},
+                               {"text", body.dump()}}})}};
+      } else if (uri == "side2://fleet/mcp-directory") {
         auto dir = fleet_directory_json(caller, constraints);
         data = {{"contents",
                  Json::array({{{"uri", uri},
                                {"mimeType", "application/json"},
                                {"text", dir.dump()}}})}};
       } else {
-        auto value = lua.call(true, uri, params);
-        data = {{"contents", Json::array({{{"uri", uri},
-                                           {"text", value.is_string()
-                                                        ? value.get<std::string>()
-                                                        : value.dump()}}})}};
+        throw Problem(ErrorCode::Missing, "unknown resource: " + uri);
       }
     } else if (method == "tools/call") {
       tool_call = true;

@@ -1,12 +1,13 @@
 #pragma once
-#include "daemon/lua_daemon.hpp"
 #include "daemon/ops.hpp"
 #include "shared/io.hpp"
 #include <functional>
 #include <map>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 namespace side2 {
+using Json = nlohmann::json;
 struct McpConstraints {
   std::vector<uint64_t> allowed_space_ids;
   std::vector<uint64_t> allowed_session_ids;
@@ -44,7 +45,6 @@ class Mcp {
   McpHostOps host_ops;
   bool allow_terminal;
   EditorContext context;
-  DaemonLua lua;
   uint64_t next_prompt{}, epoch{};
   std::map<uint64_t, Pending> pending;
   std::map<uint64_t, Answered> answered;
@@ -59,7 +59,7 @@ class Mcp {
   void finish(uint64_t, std::string, int, const std::string &);
 
 public:
-  Mcp(DaemonId, Call, Emit, bool, std::string, Send = {}, McpHostOps = {});
+  Mcp(DaemonId, Call, Emit, bool, Send = {}, McpHostOps = {});
   void reload();
   void rpc(uint64_t owner, const std::string &wire, Reply reply) {
     rpc(owner, {}, wire, std::move(reply));
