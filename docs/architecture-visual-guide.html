@@ -369,10 +369,10 @@
       <p class="subtitle">Interactive architecture review covering the headless C++20 daemon rehome (<code>cl-LILAC/side2d</code>), shared pure-CL client (<code>cl-LILAC/cl-side2</code>), Generix built-in Workbench mode &amp; zero-alloc C ABI painter, scoped capability auth &amp; mTLS 1.3 mesh, and signed self-update with verified holder rollback.</p>
     </div>
     <div class="hero-badges">
-      <span class="pill mint">39/39 side2d CTests</span>
+      <span class="pill mint">40/40 side2d CTests</span>
       <span class="pill sky">557 Generix · 283 CADRLET · 476 Glish</span>
-      <span class="pill amber">Release 8e170c9478ab Live</span>
-      <span class="pill violet">0 Dropped Holders</span>
+      <span class="pill amber">Release 26fb17272e6a Live</span>
+      <span class="pill violet">3-Node mTLS 1.3 Mesh Live</span>
     </div>
   </header>
 
@@ -396,7 +396,7 @@
       <div class="card">
         <div class="stat-label">Static Binary Deps</div>
         <div class="stat-val" style="color:var(--mint)">4 DT_NEEDED</div>
-        <div class="stat-sub"><code>libstdc++</code>, <code>libm</code>, <code>libgcc_s</code>, <code>libc</code> only. Bundles static OpenSSL 3.4.1, LuaJIT 2.1, Ghostty VT, Tree-sitter (18.6 MB).</div>
+        <div class="stat-sub"><code>libstdc++</code>, <code>libm</code>, <code>libgcc_s</code>, <code>libc</code> only. Bundles static OpenSSL 3.4.1, LuaJIT 2.1, Ghostty VT, Tree-sitter (18.7 MB).</div>
       </div>
       <div class="card">
         <div class="stat-label">Generix S2F2 Paint Path</div>
@@ -405,8 +405,8 @@
       </div>
       <div class="card">
         <div class="stat-label">Automated Test Coverage</div>
-        <div class="stat-val" style="color:var(--violet)">1,365+ Checks</div>
-        <div class="stat-sub">39 CTests + 557 Generix + 283 CADRLET (x86_64 &amp; 32-bit Alpine) + 476 Glish + 10 <code>cl-side2</code> + live SBCL↔C++ E2E.</div>
+        <div class="stat-val" style="color:var(--violet)">1,366+ Checks</div>
+        <div class="stat-sub">40 CTests + 557 Generix + 283 CADRLET (x86_64 &amp; 32-bit Alpine) + 476 Glish + 10 <code>cl-side2</code> + live SBCL↔C++ E2E.</div>
       </div>
     </div>
 
@@ -473,7 +473,7 @@
           <tr><th>Repository</th><th>Local Path</th><th>Commit / State</th><th>Role</th></tr>
         </thead>
         <tbody>
-          <tr><td><code>cl-LILAC/side2d</code></td><td><code>~/Repos/lilac/side2d</code></td><td><code>49268b0</code> (tag <code>archive/legacy-gui</code> @ <code>20601ee</code>)</td><td>Headless C++20 daemon, holders, <code>ws.sock</code> v2, mTLS mesh, <code>TranscriptStream</code>, updater, CLI/TUI</td></tr>
+          <tr><td><code>cl-LILAC/side2d</code></td><td><code>~/Repos/lilac/side2d</code></td><td><code>1a5fc5c</code> (40/40 CTests · tag <code>archive/legacy-gui</code> @ <code>20601ee</code>)</td><td>Headless C++20 daemon, holders, <code>ws.sock</code> v2, mTLS mesh, <code>TranscriptStream</code>, updater, reboot recovery, CLI/TUI</td></tr>
           <tr><td><code>cl-LILAC/cl-side2</code></td><td><code>~/Repos/lilac/cl-side2</code></td><td><code>38e891c</code> (10/10 tests in 128 MB heap)</td><td>Shared zero-FFI pure-CL client library (<code>side2.v2</code> + <code>side2.phone.v1</code>, S2F2, UDS/TCP/mock)</td></tr>
           <tr><td><code>cl-LILAC/generix</code></td><td><code>~/Repos/lilac/generix</code></td><td><code>cc7a442</code> (557/557 + 9/9 wlroots)</td><td>Built-in Super-Workbench <code>:side2</code> mode + opt-in <code>:cl-side2</code> backend + 55.8 KB C ABI S2F2 painter</td></tr>
           <tr><td><code>cl-LILAC/cadrlet</code></td><td><code>~/Repos/lilac/cadrlet</code></td><td><code>f358ee6</code> (283/283 x64 · 279/279 ELF32)</td><td>32-bit Alpine Eee PC client powered by <code>cl-side2/core</code> (v1 default + <code>--protocol v2</code>)</td></tr>
@@ -783,8 +783,11 @@ TLS:        --ws-v2-tls (TLS 1.3 Ed25519)</pre>
         </table>
       </div>
       <div class="card">
-        <h2>Backlog In Progress · Reboot Session Auto-Recovery</h2>
-        <p class="muted">When a host experiences a sudden power loss or reboot (all <code>side2d hold</code> processes gone), persisted panes carrying <code>keep.harness</code> + <code>keep.external_session_id</code> auto-recover into their <strong>exact original <code>session_id</code></strong>:</p>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <h2 style="margin:0">Reboot Session Auto-Recovery</h2>
+          <span class="pill mint">Shipped · 1a5fc5c</span>
+        </div>
+        <p class="muted mt-12">When a host experiences a sudden power loss or reboot (all <code>side2d hold</code> processes gone), persisted panes carrying <code>keep.harness</code> + <code>keep.external_session_id</code> auto-recover into their <strong>exact original <code>session_id</code></strong>:</p>
         <pre>Normal restart:  recover_holders() reattaches live holders → 0 respawns
 Sudden reboot:   holders gone → scan workspace keep.{harness,external_session_id}
   ├─ SIDE2_REBOOT_RECOVERY=eager (default): staggered respawn (750ms, max 16)
@@ -798,13 +801,13 @@ Safe argv only:  claude --resume &lt;id&gt; | codex resume &lt;id&gt; | agy --re
   <!-- TAB 6: FLEET & CLI CHEAT SHEET -->
   <section id="tab-ops" class="panel">
     <div class="card">
-      <h2>Live Fleet Status (Release <code>8e170c9478ab</code>)</h2>
+      <h2>Live Fleet Status (Release <code>26fb17272e6a</code> · Full 3-Node mTLS 1.3 Mesh)</h2>
       <table class="clean">
-        <thead><tr><th>Host</th><th>Release</th><th>Holders</th><th>Auto-Update Mode</th><th>Ed25519 Peer ID / Notes</th></tr></thead>
+        <thead><tr><th>Host</th><th>Release</th><th>Holders</th><th>mTLS 1.3 Mesh</th><th>Ed25519 Peer ID / Notes</th></tr></thead>
         <tbody>
-          <tr><td><strong>steam-machine1</strong></td><td><code>8e170c9478ab</code></td><td>3 / 3 live</td><td><code>stage</code></td><td><code>peer-c33a34103b3b4274</code> · canary verified, live <code>--self-check</code> OK, Familiar <code>.activity</code> active</td></tr>
-          <tr><td><strong>chungus2</strong></td><td><code>8e170c9478ab</code></td><td>4 / 4 live</td><td><code>stage</code></td><td><code>peer-a2a8d7875a1b5a83</code> · LAN 2ms RTT, fish shell deploy verified</td></tr>
-          <tr><td><strong>pop-os</strong></td><td><code>8e170c9478ab</code></td><td>1 / 1 live</td><td><code>stage</code></td><td><code>peer-ff206f0ec3ea7631</code> · LAN 6ms RTT, static builder host</td></tr>
+          <tr><td><strong>steam-machine1</strong></td><td><code>26fb17272e6a</code></td><td>3 / 3 live</td><td><code>0.0.0.0:8784</code> · 2 peers paired</td><td><code>peer-c33a34103b3b4274</code> · live <code>--self-check</code> OK, <code>ws.sock</code> + <code>cl-side2</code> OK, Familiar active, <code>lazy</code> (18 pre-reboot pending)</td></tr>
+          <tr><td><strong>chungus2</strong></td><td><code>26fb17272e6a</code></td><td>4 / 4 live</td><td><code>0.0.0.0:8784</code> · 2 peers paired</td><td><code>peer-a2a8d7875a1b5a83</code> · LAN 6ms RTT, <code>mesh ping</code> OK, <code>eager</code> recovery</td></tr>
+          <tr><td><strong>pop-os</strong></td><td><code>26fb17272e6a</code></td><td>1 / 1 live</td><td><code>0.0.0.0:8784</code> · 2 peers paired</td><td><code>peer-ff206f0ec3ea7631</code> · LAN 7ms RTT, <code>mesh ping</code> OK, static builder host</td></tr>
           <tr><td><strong>bazzite</strong></td><td><em>deferred</em></td><td>—</td><td>—</td><td>Suspect Switchyard reservation <code>554e1252...</code> (awaiting operator attestation)</td></tr>
           <tr><td><strong>z13-lilac</strong></td><td><em>offline</em></td><td>—</td><td>—</td><td><code>192.168.1.146</code> powered off / unreachable</td></tr>
         </tbody>
