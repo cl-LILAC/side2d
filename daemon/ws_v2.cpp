@@ -961,6 +961,48 @@ Json json_workspace(const WorkspaceState &ws) {
   };
 }
 
+Json json_agent(const AgentStatusUpdate &a) {
+  return {{"session_id", u64_str(a.session_id.value)},
+          {"agent_state", agent_state_str(a.state)}, {"source", a.source},
+          {"detail", a.detail}, {"harness", a.harness},
+          {"external_session_id", a.external_session_id}, {"seq", u64_str(a.seq)}};
+}
+
+Json json_buffer_reply(const Message &m) {
+  if (auto *b = std::get_if<BufferSnapshot>(&m)) {
+    bool truncated = b->text.size() > 1024 * 1024;
+    return {{"id", u64_str(b->buffer_id.value)}, {"path", b->path},
+            {"revision", u64_str(b->buffer_rev.value)}, {"dirty", b->dirty},
+            {"cursor", b->cursor_byte_offset}, {"truncated", truncated},
+            {"text", truncated ? "" : b->text}};
+  }
+  Json items = Json::array();
+  if (auto *p = std::get_if<ProposalListing>(&m)) {
+    for (const auto &proposal : p->proposals) {
+      Json hunks = Json::array();
+      for (const auto &h : proposal.hunks)
+        hunks.push_back({{"start", h.start_byte}, {"end", h.end_byte},
+                         {"index", h.index}, {"replacement", h.replacement_utf8}});
+      items.push_back({{"proposal_id", u64_str(proposal.proposal_id)},
+                       {"label", proposal.label}, {"hunks", std::move(hunks)}});
+    }
+  } else if (auto *h = std::get_if<BufferHighlights>(&m)) {
+    for (const auto &s : h->spans)
+      items.push_back(Json::array({s.start_byte, s.end_byte, unsigned(s.kind)}));
+    return {{"revision", u64_str(h->buffer_rev.value)}, {"items", std::move(items)}};
+  } else if (auto *d = std::get_if<BufferDiagnostics>(&m)) {
+    for (const auto &v : d->items)
+      items.push_back({{"line", v.line}, {"column", v.col}, {"end_line", v.end_line},
+                       {"end_column", v.end_col}, {"severity", v.severity}, {"message", v.message}});
+  } else if (auto *a = std::get_if<AnnotationsUpdated>(&m)) {
+    for (const auto &v : a->items)
+      items.push_back({{"line", v.line}, {"text", v.text}});
+  } else {
+    throw Problem(ErrorCode::Io, "unexpected buffer reply");
+  }
+  return {{"items", std::move(items)}};
+}
+
 Json json_terminal_info(const WsV2TerminalInfo &ti) {
   return {
       {"session_id", u64_str(ti.summary.session_id.value)},
@@ -972,6 +1014,7 @@ Json json_terminal_info(const WsV2TerminalInfo &ti) {
       {"attention", ti.attention},
       {"unread", ti.unread},
       {"agent_state", agent_state_str(ti.agent.state)},
+      {"detail", ti.agent.detail},
       {"harness", ti.agent.harness},
       {"external_session_id", ti.agent.external_session_id},
   };
@@ -1526,6 +1569,7 @@ struct WsV2Server::Impl {
     bool has_lifecycle_events{false};
     std::map<SessionId, RemoteAttachedTerm> attached;
     std::map<uint64_t, SessionId> pending_attach_reqs;
+    std::map<uint64_t, std::function<void(const Message &)>> transcript_replies;
   };
 
   struct Client {
@@ -1575,6 +1619,8 @@ struct WsV2Server::Impl {
     uint64_t session_id{};
     std::string harness;
     std::string canonical_path;
+    std::string peer;
+    std::string remote_path;
   };
   TranscriptStreamManager transcript_mgr;
   uint64_t next_transcript_sub_id{1};
@@ -1788,8 +1834,15 @@ struct WsV2Server::Impl {
     if (host.list_fleet_peers) {
       auto listing = host.list_fleet_peers();
       for (const auto &p : listing.peers) {
-        if (allows_host(caller, p.id))
-          arr.push_back(json_fleet_peer(p));
+        if (allows_host(caller, p.id)) {
+          auto peer = json_fleet_peer(p);
+          if (caller.auth_kind == "uds_peercred") {
+            peer["ssh"] = p.ssh;
+            peer["protocol_version"] = p.protocol_version;
+            peer["capabilities"] = u64_str(p.capabilities);
+          }
+          arr.push_back(std::move(peer));
+        }
       }
     }
     return arr;
@@ -1821,6 +1874,7 @@ struct WsV2Server::Impl {
     return {
         {"type", "welcome"},
         {"protocol", "side2.v2"},
+        {"desktop", caller.auth_kind == "uds_peercred"},
         {"peer_id", local_id},
         {"daemon_id", u64_str(host.daemon_id().value)},
         {"boot_id", host.boot_id ? host.boot_id() : ""},
@@ -2089,6 +2143,46 @@ struct WsV2Server::Impl {
     }
   }
 
+  auto ensure_peer_binding(Client &c, const std::string &eff_host) {
+    if (!host.bind_peer_client || !host.forward_peer_packet)
+      throw Problem(ErrorCode::Io, "fleet peer streaming unavailable");
+    int cfd = c.sock.fd;
+    uint64_t cookie = c.cookie;
+    auto pit = c.peer_bindings.find(eff_host);
+    if (pit == c.peer_bindings.end()) {
+      uint64_t pcookie = next_peer_cookie++;
+      auto send_fn = [this, cfd, cookie, eff_host,
+                      pcookie](std::shared_ptr<const Bytes> blob) {
+        handle_peer_packet(cfd, cookie, eff_host, pcookie, blob);
+      };
+      auto close_fn = [this, cfd, cookie, eff_host,
+                       pcookie](std::string) {
+        handle_peer_closed(cfd, cookie, eff_host, pcookie);
+      };
+      host.bind_peer_client(pcookie, eff_host, std::move(send_fn),
+                            std::move(close_fn));
+      PeerBinding pb;
+      pb.peer_cookie = pcookie;
+      pb.peer_id = eff_host;
+      auto [inserted_it, _] =
+          c.peer_bindings.emplace(eff_host, std::move(pb));
+      uint64_t hello_rid = inserted_it->second.next_req_id++;
+      uint64_t neg_rid = inserted_it->second.next_req_id++;
+      host.forward_peer_packet(
+          pcookie, Packet{RequestId{hello_rid},
+                          Hello{lifecycle_server_revision, "side2-ws-v2"}});
+      host.forward_peer_packet(
+          pcookie,
+          Packet{RequestId{neg_rid},
+                 ClientNegotiate{WireCapLifecycleEvents | WireCapTranscriptPush, 16, 0, 0}});
+      pit = c.peer_bindings.find(eff_host);
+      if (pit == c.peer_bindings.end())
+        throw Problem(ErrorCode::Io, "peer disconnected during bind");
+    }
+
+    return pit;
+  }
+
   void handle_peer_closed(int cfd, uint64_t client_cookie,
                           const std::string &peer_id, uint64_t peer_cookie) {
     auto cit = clients.find(cfd);
@@ -2097,7 +2191,20 @@ struct WsV2Server::Impl {
     auto pit = cit->second.peer_bindings.find(peer_id);
     if (pit != cit->second.peer_bindings.end() &&
         pit->second.peer_cookie == peer_cookie) {
+      // A peer can disappear while the hub WebSocket remains connected.
+      // Retire only this binding's watches and finish both stages of any
+      // outstanding transcript.subscribe, even if no reply can arrive.
+      auto pending = std::move(pit->second.transcript_replies);
       cit->second.peer_bindings.erase(pit);
+      std::vector<uint64_t> retired;
+      for (const auto &[id, sub] : transcript_subs) {
+        if (sub.client_cookie == client_cookie && sub.peer == peer_id)
+          retired.push_back(id);
+      }
+      for (auto id : retired)
+        remove_transcript_sub(id);
+      for (auto &[id, reply] : pending)
+        reply(ErrorResponse{});
     }
   }
 
@@ -2125,6 +2232,18 @@ struct WsV2Server::Impl {
         return;
       pkt = decode(span.subspan(4, sz));
     } catch (const std::exception &) {
+      return;
+    }
+
+    if (auto pending = pb.transcript_replies.extract(pkt.request_id.value);
+        !pending.empty()) {
+      pending.mapped()(pkt.message);
+      return;
+    }
+    if (const auto *update = std::get_if<TranscriptUpdate>(&pkt.message)) {
+      if (pkt.request_id.value == 0 && allows_host(c.caller, peer_id) &&
+          has_scopes(c.caller, Scope::TranscriptRead))
+        on_transcript_update(*update, peer_id, client_cookie);
       return;
     }
 
@@ -2347,6 +2466,20 @@ struct WsV2Server::Impl {
       }
     };
 
+    FleetPeersListing peer_snapshot;
+    auto edit_workspace = [&]() -> const WorkspaceState & {
+      if (!remote_host)
+        return host.workspace();
+      if (!host.list_fleet_peers)
+        throw Problem(ErrorCode::Io, "fleet unavailable");
+      // Filled by WorkspaceGet and every peer WorkspaceUpdated.
+      peer_snapshot = host.list_fleet_peers();
+      for (const auto &peer : peer_snapshot.peers)
+        if (peer.id == eff_host && peer.state == FleetPeerState::Connected)
+          return peer.workspace;
+      throw Problem(ErrorCode::Missing, "peer is offline");
+    };
+
     auto check_session_access = [&](SessionId sid) {
       std::optional<uint64_t> owning_sp =
           (!remote_host && host.workspace)
@@ -2545,6 +2678,119 @@ struct WsV2Server::Impl {
         return;
       }
 
+      // Desktop extensions use the daemon's existing message handlers. The
+      // bridge is restricted to same-user local connections, never TCP tokens.
+      if (method == "space.select" || method == "tab.select" ||
+          method == "tab.update" || method.starts_with("buffer.") ||
+          method.starts_with("fleet.peer.") || method == "agent.list") {
+        if (c.is_network || call_ctx.auth_kind != "uds_peercred" ||
+            !call_ctx.allowed_space_ids.empty() ||
+            !call_ctx.allowed_session_ids.empty())
+          throw PermissionDenied("permission_denied: local desktop required");
+        enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
+        auto ack = [](const Message &) -> Json { return {{"applied", true}}; };
+        if (method == "space.select") {
+          dispatch_msg(SpaceSelect{SpaceId{req_u64(req, "space_id")}}, ack);
+        } else if (method == "tab.select") {
+          dispatch_msg(TabSelect{SpaceId{req_u64(req, "space_id")},
+                                 TabId{req_u64(req, "tab_id")}}, ack);
+        } else if (method == "tab.update") {
+          // Node origins let the client reorder or drop shells without
+          // copying or losing keep specs, labels or opaque restart metadata.
+          const auto tid = TabId{req_u64(req, "tab_id")};
+          const auto revision = req_u64(req, "workspace_rev");
+          const auto active = req_u64(req, "active_leaf");
+          const auto *nodes = lookup_param(req, "nodes");
+          if (!nodes || !nodes->is_array() || nodes->empty() ||
+              nodes->size() > 64 || active >= nodes->size())
+            throw Problem(ErrorCode::Invalid, "invalid flat tab");
+          const auto &ws = edit_workspace();
+          if (ws.workspace_rev != revision)
+            throw Problem(ErrorCode::RevisionConflict, "workspace changed");
+          auto it = std::find_if(ws.tabs.begin(), ws.tabs.end(),
+                                 [tid](const TabState &t){ return t.tab_id == tid; });
+          if (it == ws.tabs.end())
+            throw Problem(ErrorCode::Missing, "unknown tab");
+          TabState tab = *it;
+          flatten_tab_nodes(tab);
+          std::vector<SplitNode> next;
+          for (const auto &node : *nodes) {
+            if (node.contains("origin")) {
+              auto idx = req_u64(node, "origin");
+              if (idx >= tab.nodes.size())
+                throw Problem(ErrorCode::Invalid, "invalid shell origin");
+              next.push_back(tab.nodes[idx]);
+            } else {
+              SplitNode leaf{};
+              leaf.kind = parse_pane_kind(req_str(node, "kind", "terminal"));
+              leaf.session_id = SessionId{req_u64(node, "session_id", 0)};
+              leaf.buffer_id = BufferId{req_u64(node, "buffer_id", 0)};
+              next.push_back(std::move(leaf));
+            }
+          }
+          TabUpdate update{tid, req_str(req, "title", tab.title),
+                           req_bool(req, "pinned", tab.pinned), uint32_t(active),
+                           std::move(next), tab.labels, tab.meta_json};
+          dispatch_msg(std::move(update), [](const Message &m) {
+            return json_tab(std::get<TabState>(m));
+          });
+        } else if (method.starts_with("fleet.peer.")) {
+          if (remote_host)
+            throw PermissionDenied("permission_denied: configure local fleet only");
+          auto id = req_str(req, "peer_id");
+          if (method == "fleet.peer.upsert") {
+            FleetPeerSpec spec{};
+            spec.id = id;
+            spec.label = req_str(req, "label", id);
+            spec.ssh = req_str(req, "ssh");
+            spec.auto_connect = req_bool(req, "auto_connect", true);
+            dispatch_msg(FleetPeerUpsert{std::move(spec)}, ack);
+          } else if (method == "fleet.peer.remove")
+            dispatch_msg(FleetPeerRemove{id}, ack);
+          else
+            dispatch_msg(FleetPeerReconnect{id}, ack);
+        } else if (method == "agent.list") {
+          dispatch_msg(AgentStatusList{}, [](const Message &m) -> Json {
+            Json items = Json::array();
+            for (const auto &a : std::get<AgentStatusListing>(m).items)
+              items.push_back(json_agent(a));
+            return {{"agents", std::move(items)}};
+          });
+        } else if (method == "buffer.list") {
+          dispatch_msg(BufferList{}, [](const Message &m) -> Json {
+            Json items = Json::array();
+            for (const auto &b : std::get<BufferListing>(m).buffers)
+              items.push_back({{"id", u64_str(b.buffer_id.value)}, {"path", b.path},
+                               {"revision", u64_str(b.buffer_rev.value)}, {"dirty", b.dirty}});
+            return {{"buffers", std::move(items)}};
+          });
+        } else if (method == "buffer.open") {
+          dispatch_msg(BufferOpen{req_str(req, "path")}, json_buffer_reply);
+        } else {
+          auto id = BufferId{req_u64(req, "buffer_id")};
+          if (method == "buffer.get")
+            dispatch_msg(BufferGet{id}, json_buffer_reply);
+          else if (method == "buffer.proposals")
+            dispatch_msg(BufferListProposals{id}, json_buffer_reply);
+          else if (method == "buffer.highlights")
+            dispatch_msg(BufferHighlightsRead{id, 0, UINT32_MAX}, json_buffer_reply);
+          else if (method == "buffer.diagnostics")
+            dispatch_msg(DiagnosticsRead{id}, json_buffer_reply);
+          else if (method == "buffer.annotations")
+            dispatch_msg(AnnotationsRead{id}, json_buffer_reply);
+          else if (method == "buffer.resolve") {
+            auto index = req_u64(req, "index");
+            if (index > UINT32_MAX || !lookup_param(req, "accept") ||
+                !lookup_param(req, "accept")->is_boolean())
+              throw Problem(ErrorCode::Invalid, "invalid hunk decision");
+            dispatch_msg(BufferResolveHunk{id, req_u64(req, "proposal_id"),
+                                           uint32_t(index), req_bool(req, "accept", false)}, ack);
+          } else
+            throw Problem(ErrorCode::Invalid, "unknown buffer operation");
+        }
+        return;
+      }
+
       if (method == "space.create") {
         enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
         if (!call_ctx.allowed_space_ids.empty()) {
@@ -2570,13 +2816,7 @@ struct WsV2Server::Impl {
         enforce_resource(call_ctx, eff_host, spid.value, std::nullopt);
         audit_target = "space:" + u64_str(spid.value);
         std::string name = req_str(req, "name");
-        if (remote_host) {
-          send_json(c, make_err_response(
-                           req_id, "unsupported",
-                           "remote space.rename requires workspace snapshot"));
-          return;
-        }
-        const auto &ws = host.workspace();
+        const auto &ws = edit_workspace();
         const SpaceState *existing = nullptr;
         for (const auto &s : ws.spaces) {
           if (s.space_id == spid) {
@@ -2674,13 +2914,7 @@ struct WsV2Server::Impl {
       if (method == "tab.rename") {
         TabId tid{req_u64(req, "tab_id")};
         std::string title = req_str(req, "title");
-        if (remote_host) {
-          send_json(c, make_err_response(
-                           req_id, "unsupported",
-                           "remote tab.rename requires workspace snapshot"));
-          return;
-        }
-        const auto &ws = host.workspace();
+        const auto &ws = edit_workspace();
         const TabState *existing = nullptr;
         for (const auto &t : ws.tabs) {
           if (t.tab_id == tid) {
@@ -3212,38 +3446,7 @@ struct WsV2Server::Impl {
             cell_h = uint16_t(req_u64(req, "cell_h_px", 0));
           }
 
-          auto pit = c.peer_bindings.find(eff_host);
-          if (pit == c.peer_bindings.end()) {
-            uint64_t pcookie = next_peer_cookie++;
-            auto send_fn = [this, cfd, cookie, eff_host,
-                            pcookie](std::shared_ptr<const Bytes> blob) {
-              handle_peer_packet(cfd, cookie, eff_host, pcookie, blob);
-            };
-            auto close_fn = [this, cfd, cookie, eff_host,
-                             pcookie](std::string) {
-              handle_peer_closed(cfd, cookie, eff_host, pcookie);
-            };
-            host.bind_peer_client(pcookie, eff_host, std::move(send_fn),
-                                  std::move(close_fn));
-            PeerBinding pb;
-            pb.peer_cookie = pcookie;
-            pb.peer_id = eff_host;
-            auto [inserted_it, _] =
-                c.peer_bindings.emplace(eff_host, std::move(pb));
-            uint64_t hello_rid = inserted_it->second.next_req_id++;
-            uint64_t neg_rid = inserted_it->second.next_req_id++;
-            host.forward_peer_packet(
-                pcookie, Packet{RequestId{hello_rid},
-                                Hello{lifecycle_server_revision, "side2-ws-v2"}});
-            host.forward_peer_packet(
-                pcookie,
-                Packet{RequestId{neg_rid},
-                       ClientNegotiate{WireCapLifecycleEvents, 16, 0, 0}});
-            pit = c.peer_bindings.find(eff_host);
-            if (pit == c.peer_bindings.end())
-              throw Problem(ErrorCode::Io, "peer disconnected during bind");
-          }
-
+          auto pit = ensure_peer_binding(c, eff_host);
           uint64_t pcookie = pit->second.peer_cookie;
           uint64_t att_rid = pit->second.next_req_id++;
           pit->second.attached[sid] = RemoteAttachedTerm{binary_frames};
@@ -3583,6 +3786,59 @@ struct WsV2Server::Impl {
           }
         }
 
+        if (remote_host) {
+          if (c.is_network || call_ctx.auth_kind != "uds_peercred" ||
+              !sid || !req_path.empty())
+            throw PermissionDenied("remote transcript requires a local desktop and session");
+          auto pit = ensure_peer_binding(c, eff_host);
+          auto &pb = pit->second;
+          auto rid = pb.next_req_id++;
+          pb.transcript_replies[rid] =
+              [this, cfd, cookie, eff_host, req_id, sid, from_epoch,
+               from_cursor, limit](const Message &result) {
+            const auto *found = std::get_if<TranscriptPath>(&result);
+            if (!found || found->path.empty()) {
+              reply_by_cookie(cfd, cookie, make_err_response(
+                  req_id, "not_found", "no transcript found for peer session"));
+              return;
+            }
+            auto &peer = clients.at(cfd).peer_bindings.at(eff_host);
+            auto watch_id = peer.next_req_id++;
+            peer.transcript_replies[watch_id] =
+                [this, cfd, cookie, eff_host, req_id, sid, from_epoch,
+                 from_cursor, limit, kind = found->harness](const Message &msg) {
+              const auto *initial = std::get_if<TranscriptUpdate>(&msg);
+              if (!initial) {
+                reply_by_cookie(cfd, cookie, make_err_response(
+                    req_id, "io", "remote transcript watch failed"));
+                return;
+              }
+              auto key = peer_transcript_key(cookie, eff_host, initial->path);
+              auto id = next_transcript_sub_id++;
+              auto harness = kind.empty() ? "claude" : kind;
+              transcript_mgr.subscribe(id, harness, key, 0, 0, 0, cookie);
+              if (transcript_path_refs[key]++ == 0)
+                transcript_mgr.ingest_bytes(key, initial->data, initial->truncated);
+              transcript_subs[id] = TranscriptSubInfo{
+                  id, cookie, sid, harness, key, eff_host, initial->path};
+              auto snap = transcript_mgr.resume(id, from_epoch, from_cursor, limit);
+              auto payload = to_json(snap);
+              payload["subscription_id"] = u64_str(id);
+              payload["session_id"] = u64_str(sid);
+              payload["host"] = eff_host;
+              payload["epoch"] = u64_str(snap.epoch);
+              payload["cursor"] = u64_str(snap.watermark_cursor);
+              payload["path"] = initial->path;
+              reply_by_cookie(cfd, cookie, make_ok_response(req_id, std::move(payload)));
+            };
+            host.forward_peer_packet(peer.peer_cookie, Packet{
+                RequestId{watch_id}, TranscriptWatch{found->path, 0,
+                                                     TranscriptWatcher::max_chunk_bytes}});
+          };
+          host.forward_peer_packet(pb.peer_cookie, Packet{
+              RequestId{rid}, TranscriptFind{SessionId{sid}, harness, {}, {}}});
+          return;
+        }
         if (req_path.empty()) {
           if (!sid || !host.find_transcript) {
             send_json(c, make_err_response(
@@ -3630,7 +3886,7 @@ struct WsV2Server::Impl {
           auto snap = transcript_mgr.resume(sub_id, from_epoch, from_cursor,
                                             limit);
           transcript_subs[sub_id] =
-              TranscriptSubInfo{sub_id, c.cookie, sid, harness, canon};
+              TranscriptSubInfo{sub_id, c.cookie, sid, harness, canon, {}, {}};
           audit(call_ctx, eff_host, method, scope_text,
                 sid ? ("session:" + u64_str(sid)) : "transcript:path", "allow",
                 "ok");
@@ -3654,7 +3910,7 @@ struct WsV2Server::Impl {
                                                c.cookie);
           transcript_path_refs[canon]++;
           transcript_subs[sub_id] =
-              TranscriptSubInfo{sub_id, c.cookie, sid, harness, canon};
+              TranscriptSubInfo{sub_id, c.cookie, sid, harness, canon, {}, {}};
           audit(call_ctx, eff_host, method, scope_text,
                 sid ? ("session:" + u64_str(sid)) : "transcript:path", "allow",
                 "ok");
@@ -3682,7 +3938,8 @@ struct WsV2Server::Impl {
         std::string req_path = req_str(req, "path", "");
         std::vector<uint64_t> to_remove;
         for (const auto &[id, info] : transcript_subs) {
-          if (info.client_cookie != c.cookie)
+          if (info.client_cookie != c.cookie ||
+              info.peer != (remote_host ? eff_host : std::string{}))
             continue;
           if ((sub_id && id == sub_id) ||
               (!sub_id && sid && info.session_id == sid) ||
@@ -4902,15 +5159,28 @@ struct WsV2Server::Impl {
     auto it = transcript_subs.find(sub_id);
     if (it == transcript_subs.end())
       return;
-    std::string canon = it->second.canonical_path;
+    auto info = std::move(it->second);
+    const auto &canon = info.canonical_path;
     transcript_subs.erase(it);
     transcript_mgr.unsubscribe(sub_id);
     auto pit = transcript_path_refs.find(canon);
     if (pit != transcript_path_refs.end()) {
       if (pit->second <= 1) {
         transcript_path_refs.erase(pit);
-        if (host.unwatch_transcript)
-          host.unwatch_transcript(kWsV2TranscriptCookie, canon);
+        if (info.peer.empty()) {
+          if (host.unwatch_transcript)
+            host.unwatch_transcript(kWsV2TranscriptCookie, canon);
+        } else {
+          for (auto &[fd, c] : clients) {
+            if (c.cookie != info.client_cookie)
+              continue;
+            auto peer = c.peer_bindings.find(info.peer);
+            if (peer != c.peer_bindings.end() && host.forward_peer_packet)
+              host.forward_peer_packet(peer->second.peer_cookie, Packet{
+                  RequestId{peer->second.next_req_id++}, TranscriptUnwatch{info.remote_path}});
+            break;
+          }
+        }
       } else {
         pit->second--;
       }
@@ -4928,18 +5198,28 @@ struct WsV2Server::Impl {
     transcript_mgr.remove_client(client_cookie);
   }
 
-  void on_transcript_update(const TranscriptUpdate &upd) {
+  static std::string peer_transcript_key(uint64_t cookie, const std::string &peer,
+                                         const std::string &path) {
+    return "peer:" + u64_str(cookie) + ":" + peer + ":" + path;
+  }
+
+  void on_transcript_update(const TranscriptUpdate &upd,
+                            const std::string &peer = {}, uint64_t cookie = 0) {
     if (transcript_subs.empty())
       return;
-    std::error_code ec;
-    std::string canon =
-        std::filesystem::weakly_canonical(upd.path, ec).string();
-    if (ec || canon.empty())
-      canon = upd.path;
+    std::string canon;
+    if (peer.empty()) {
+      std::error_code ec;
+      canon = std::filesystem::weakly_canonical(upd.path, ec).string();
+      if (ec || canon.empty())
+        canon = upd.path;
+    } else {
+      canon = peer_transcript_key(cookie, peer, upd.path);
+    }
     auto deltas = transcript_mgr.ingest_bytes(canon, upd.data, upd.truncated);
     if (deltas.empty())
       return;
-    std::string local_host = host.peer_id ? host.peer_id() : "local";
+    const std::string source = peer.empty() ? local_host_id() : peer;
     for (const auto &sd : deltas) {
       auto sit = transcript_subs.find(sd.sub_id);
       if (sit == transcript_subs.end())
@@ -4952,9 +5232,9 @@ struct WsV2Server::Impl {
           break;
         if (!has_scopes(c.caller, Scope::TranscriptRead))
           break;
-        if (!allows_host(c.caller, local_host))
+        if (!allows_host(c.caller, source))
           break;
-        if (info.session_id != 0) {
+        if (peer.empty() && info.session_id != 0) {
           std::optional<uint64_t> owning_sp =
               host.workspace
                   ? find_session_space_id(host.workspace(),
@@ -4968,7 +5248,7 @@ struct WsV2Server::Impl {
             {"subscription_id", u64_str(info.sub_id)},
             {"session_id", u64_str(info.session_id)},
             {"harness", info.harness},
-            {"path", info.canonical_path},
+            {"path", peer.empty() ? info.canonical_path : info.remote_path},
             {"epoch", u64_str(sd.delta.epoch)},
             {"change_cursor", u64_str(sd.delta.change_cursor)},
             {"reset", sd.delta.reset},
@@ -4976,7 +5256,7 @@ struct WsV2Server::Impl {
             {"entries", dj["entries"]},
         };
         send_json(c, make_event_envelope("transcript.entries",
-                                         sd.delta.change_cursor, local_host,
+                                         sd.delta.change_cursor, source,
                                          std::move(payload)));
         break;
       }
@@ -5034,6 +5314,27 @@ struct WsV2Server::Impl {
   void on_event(uint64_t seq, const Message &msg) {
     if (clients.empty())
       return;
+    // Send invalidations only to the local desktop. Buffer text stays pull-only.
+    BufferId changed{};
+    if (auto *b = std::get_if<BufferUpdated>(&msg)) changed = b->buffer_id;
+    if (auto *b = std::get_if<ProposalsUpdated>(&msg)) changed = b->listing.buffer_id;
+    if (auto *b = std::get_if<AnnotationsUpdated>(&msg)) changed = b->buffer_id;
+    if (auto *b = std::get_if<BufferDiagnostics>(&msg)) changed = b->buffer_id;
+    auto *agent = std::get_if<AgentStatusUpdate>(&msg);
+    if (changed.value || agent) {
+      for (auto &[fd, c] : clients) {
+        if (!c.upgraded || c.drop || c.closing || c.is_network ||
+            c.caller.auth_kind != "uds_peercred" ||
+            !c.caller.allowed_space_ids.empty() || !c.caller.allowed_session_ids.empty() ||
+            !allows_host(c.caller, local_host_id()) ||
+            !has_scopes(c.caller, agent ? Scope::TermMeta : Scope::BufferRead))
+          continue;
+        send_json(c, make_event_envelope(agent ? "terminal.status" : "buffer.changed",
+                                         seq, local_host_id(), agent ? json_agent(*agent)
+                                         : Json{{"buffer_id", u64_str(changed.value)}}));
+      }
+      return;
+    }
     auto translated = translate_message_to_event(msg);
     if (!translated)
       return;

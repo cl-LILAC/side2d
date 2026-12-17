@@ -393,12 +393,33 @@ def test_full_lifecycle_and_s2f2(c: UnixWsClient, tmpdir: str):
     assert ev_created["payload"]["cause"] == "created", ev_created
     assert isinstance(ev_created["cursor"], str) and isinstance(ev_created["epoch"], str)
 
+    assert c.call("space.select", {"space_id": space_id})["ok"]
+    assert c.call("agent.list")["ok"]
+    buf = Path(tmpdir) / "review.txt"
+    buf.write_text("one λ\ntwo\n", encoding="utf-8")
+    opened = c.call("buffer.open", {"path": str(buf)})
+    assert opened["ok"], opened
+    bid = opened["payload"]["id"]
+    assert any(b["id"] == bid for b in c.call("buffer.list")["payload"]["buffers"])
+    assert c.call("buffer.get", {"buffer_id": bid})["payload"]["text"] == buf.read_text()
+    for method in ("highlights", "diagnostics", "proposals", "annotations"):
+        r = c.call("buffer." + method, {"buffer_id": bid})
+        assert r["ok"] and isinstance(r["payload"]["items"], list), r
+    assert not c.call("buffer.resolve", {"buffer_id": bid, "proposal_id": "0",
+                                         "index": 0, "accept": True})["ok"]
     # Tab create + rename + terminal rename
     tab = c.call("tab.create", {"space_id": space_id, "title": "term-tab", "session_id": sid})
     assert tab["ok"] is True, tab
     tab_id = tab["payload"]["tab_id"]
     assert isinstance(tab_id, str) and tab_id.isdigit()
 
+    assert c.call("tab.select", {"space_id": space_id, "tab_id": tab_id})["ok"]
+    rev = c.call("workspace.get")["payload"]["workspace_rev"]
+    edit = {"tab_id": tab_id, "workspace_rev": rev, "nodes": [{"origin": 0}],
+            "active_leaf": 0, "pinned": True}
+    assert not c.call("tab.update", dict(edit, nodes=[{"origin": 5}]))["ok"]
+    assert c.call("tab.update", edit)["payload"]["pinned"]
+    assert not c.call("tab.update", edit)["ok"], "stale workspace revision must fail"
     tab_ren = c.call("tab.rename", {"tab_id": tab_id, "title": "term-tab-2"})
     assert tab_ren["ok"] is True and tab_ren["payload"]["title"] == "term-tab-2", tab_ren
 
@@ -1057,6 +1078,34 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
             and any(s["name"] == "remote-ev-space" for s in e["payload"]["spaces"])
         )
         assert ev_ws["host"] == "peer2", ev_ws
+        sp_id = sp_remote["payload"]["space_id"]
+        changed = c.call("space.rename", {"host": "peer2", "space_id": sp_id, "name": "remote-edited"})
+        assert changed["ok"], changed
+        tab = c.call("tab.create", {"host": "peer2", "space_id": sp_id, "session_id": sid_peer, "title": "peer"})
+        assert tab["ok"], tab
+        rev = c.call("workspace.get", {"host": "peer2"})["payload"]["workspace_rev"]
+        edited = c.call("tab.update", {"host": "peer2", "tab_id": tab["payload"]["tab_id"],
+                                        "workspace_rev": rev, "nodes": [{"origin": 0}],
+                                        "active_leaf": 0, "title": "changed"})
+        assert edited["ok"] and edited["payload"]["title"] == "changed", edited
+        assert not c.call("transcript.subscribe", {"host": "peer2", "session_id": sid_peer,
+                                                   "path": "/tmp/not-a-remote-path"})["ok"]
+
+        # Look up a peer transcript by session, without touching the hub's files.
+        key = "".join(ch if ch.isalnum() else "-" for ch in str(root))
+        path = root / "peer" / "home" / ".claude" / "projects" / key / "peer.jsonl"
+        path.parent.mkdir(parents=True)
+        def entry(uid):
+            return json.dumps({"type": "assistant", "uuid": uid, "message": {
+                "role": "assistant", "content": [{"type": "text", "text": uid}]}}) + "\n"
+        path.write_text(entry("remote-a"))
+        sub = c.call("transcript.subscribe", {"host": "peer2", "session_id": sid_peer, "harness": "claude"})
+        assert sub["ok"] and sub["payload"]["entries"], sub
+        with path.open("a") as out:
+            out.write(entry("remote-b"))
+        ev = c.wait_event(lambda e: e["event"] == "transcript.entries" and e["host"] == "peer2")
+        assert "remote-b" in json.dumps(ev["payload"]["entries"]), ev
+        assert c.call("transcript.unsubscribe", {"host": "peer2", "session_id": sid_peer})["ok"]
 
         # Test JSON terminal.frame event mode (binary_frames: false) on Peer B
         att_json = c.call(
@@ -1093,6 +1142,9 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         )
         assert c_scoped.status == 101
         _ = c_scoped.recv_json()
+        assert not c_scoped.call("buffer.list")["ok"]
+        assert not c_scoped.call("space.select", {"space_id": "1"})["ok"]
+        assert not c_scoped.call("fleet.peer.remove", {"peer_id": "peer2"})["ok"]
         # Resize requires term:write
         deny_resize = c_scoped.call(
             "terminal.attach",

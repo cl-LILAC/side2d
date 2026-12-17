@@ -323,12 +323,27 @@ static_assert(std::variant_size_v<Message> == 133,
               "update daemon/ops.cpp message classification table when adding "
               "new Message alternatives");
 
-constexpr std::array<OpSpec, 47> kWsV2Methods{{
+constexpr std::array<OpSpec, 62> kWsV2Methods{{
     {"ping", OpKind::Read, Scope::None, true},
     {"resume", OpKind::Read, Scope::None, true},
     {"workspace.get", OpKind::Read, Scope::WorkspaceRead, true},
     {"workspace.recover_sessions", OpKind::Lifecycle, Scope::TermLifecycle,
      true},
+    {"space.select", OpKind::IdempotentWrite, Scope::WorkspaceWrite, true},
+    {"tab.select", OpKind::IdempotentWrite, Scope::WorkspaceWrite, true},
+    {"tab.update", OpKind::IdempotentWrite, Scope::WorkspaceWrite, true},
+    {"agent.list", OpKind::Read, Scope::TermMeta, true},
+    {"fleet.peer.upsert", OpKind::Admin, Scope::Admin, true},
+    {"fleet.peer.remove", OpKind::Admin, Scope::Admin, true},
+    {"fleet.peer.reconnect", OpKind::Admin, Scope::Admin, true},
+    {"buffer.list", OpKind::Read, Scope::BufferRead, true},
+    {"buffer.get", OpKind::Read, Scope::BufferRead, true},
+    {"buffer.highlights", OpKind::Read, Scope::BufferRead, true},
+    {"buffer.proposals", OpKind::Read, Scope::BufferRead, true},
+    {"buffer.annotations", OpKind::Read, Scope::BufferRead, true},
+    {"buffer.diagnostics", OpKind::Read, Scope::BufferRead, true},
+    {"buffer.open", OpKind::IdempotentWrite, Scope::BufferWrite, true},
+    {"buffer.resolve", OpKind::NonIdempotentWrite, Scope::BufferWrite, true},
     {"space.create", OpKind::Lifecycle, Scope::WorkspaceWrite, true},
     {"space.rename", OpKind::IdempotentWrite, Scope::WorkspaceWrite, true},
     {"space.delete", OpKind::Lifecycle, Scope::WorkspaceWrite, true},
