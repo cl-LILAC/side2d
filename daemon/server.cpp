@@ -219,7 +219,13 @@ TranscriptChunk tail_transcript(const TranscriptTail &req) {
 // Read only the metadata line for a rollout. History may contain several
 // entries, so stream it with bounded memory and skip oversized records.
 using LookupClock = std::chrono::steady_clock;
-using LookupDeadline = LookupClock::time_point;
+struct LookupDeadline {
+  LookupClock::time_point until;
+  std::stop_token cancel;
+  bool expired() const {
+    return cancel.stop_requested() || LookupClock::now() >= until;
+  }
+};
 template <class Visit>
 void json_lines(const Fd &fd, bool first_only, LookupDeadline deadline,
                 Visit visit) {
@@ -236,7 +242,7 @@ void json_lines(const Fd &fd, bool first_only, LookupDeadline deadline,
     line.clear();
     oversized = false;
   };
-  while (LookupClock::now() < deadline) {
+  while (!deadline.expired()) {
     auto n = read(fd.fd, chunk.data(), chunk.size());
     if (n < 0 && errno == EINTR)
       continue;
@@ -289,12 +295,14 @@ bool single_name(const std::string &id) {
 
 template <class Visit>
 void entries(const fs::path &dir, LookupDeadline deadline, Visit visit) {
+  if (deadline.expired())
+    return;
   std::error_code ec;
   if (fs::symlink_status(dir, ec).type() != fs::file_type::directory)
     return;
   fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
-  for (fs::directory_iterator end;
-       !ec && it != end && LookupClock::now() < deadline; it.increment(ec))
+  for (fs::directory_iterator end; !ec && it != end && !deadline.expired();
+       it.increment(ec))
     visit(*it);
 }
 
@@ -304,9 +312,10 @@ struct Candidate {
   fs::file_time_type mtime;
 };
 
-TranscriptPath
-find_transcript(const TranscriptFind &req, uint64_t earliest_ms = 0,
-                LookupDeadline deadline = LookupDeadline::max()) {
+TranscriptPath find_transcript(const TranscriptFind &req, uint64_t earliest_ms,
+                               LookupDeadline deadline) {
+  if (deadline.expired())
+    return {};
   const auto &h = req.harness, &id = req.external_session_id;
   auto cwd = workspace_path(req.cwd);
   if ((!id.empty() && !single_name(id)) || (id.empty() && cwd.empty()) ||
@@ -398,14 +407,14 @@ find_transcript(const TranscriptFind &req, uint64_t earliest_ms = 0,
     }
   }
 
-  if (LookupClock::now() >= deadline)
+  if (deadline.expired())
     return {};
   std::sort(candidates.begin(), candidates.end(),
             [](const auto &a, const auto &b) {
               return std::tie(a.mtime, a.path) > std::tie(b.mtime, b.path);
             });
   for (auto &candidate : candidates) {
-    if (LookupClock::now() >= deadline)
+    if (deadline.expired())
       return {};
     try {
       auto file = open_transcript(home, candidate.path);
@@ -482,6 +491,29 @@ class Server {
   std::deque<FileQuery> file_queries;
   std::stop_source file_stop;
   std::future<WorkspaceSearchResult> file_result;
+
+  // One bounded discovery worker, independent of interactive file searches.
+  // The loop takes an identity snapshot before queuing and checks it again
+  // before binding a path. A WS subscription only looks up a path.
+  struct LookupPlan {
+    TranscriptFind req;
+    std::string cwd, observed_cwd, harness, external_id;
+    uint64_t created{};
+    bool known{}, bind{}, alive{};
+    LookupDeadline deadline;
+  };
+  struct LookupJob {
+    uint64_t ipc_cookie;
+    LookupPlan plan;
+    std::stop_source cancel;
+    HeldTerminal::RpcReply reply;
+  };
+  struct LookupMatch {
+    TranscriptPath path;
+    bool bind{};
+  };
+  std::deque<LookupJob> lookups;
+  std::future<LookupMatch> lookup_result;
   Watcher watcher;
   TranscriptWatcher transcript_watcher;
   std::unique_ptr<FleetMesh> fleet;
@@ -1002,9 +1034,9 @@ class Server {
         now_ms() >= probe.next_lookup_ms) {
       probe.next_lookup_ms = now_ms() + 5000;
       try {
-        auto found =
-            find_transcript({sid, ag.harness, cwd, {}}, probe.created_ms - 5000,
-                            LookupClock::now() + std::chrono::milliseconds(40));
+        auto found = find_transcript(
+            {sid, ag.harness, cwd, {}}, probe.created_ms - 5000,
+            {LookupClock::now() + std::chrono::milliseconds(40), {}});
         if (!found.external_session_id.empty() &&
             !transcript_conflicts(sid, found, cwd)) {
           ag.external_session_id = found.external_session_id;
@@ -1942,58 +1974,6 @@ class Server {
             if (write_config_file(m))
               emit(ConfigChanged{m.relpath, m.mtime_ms});
             return Ack{};
-          } else if constexpr (std::is_same_v<T, TranscriptFind>) {
-            auto req = m;
-            auto it = terminals.find(req.session_id);
-            if (it == terminals.end())
-              return find_transcript(req);
-            auto &t = *it->second;
-            auto ag = resolved_status(t);
-            auto &probe = probes[req.session_id];
-            auto cwd = probe.process.cwd.empty() ? probe.launch_cwd
-                                                 : probe.process.cwd;
-            if (req.harness.empty())
-              req.harness = ag.harness;
-            if (req.external_session_id.empty() && req.harness == ag.harness)
-              req.external_session_id = ag.external_session_id;
-            if (req.cwd.empty() && req.external_session_id.empty()) {
-              if (cwd.empty() && t.summary.alive) {
-                try {
-                  cwd = with_holder_rpc(t, [&] { return t.blocks(1); }).cwd;
-                  drain_holder_pushes(t);
-                } catch (const Problem &) {
-                }
-              }
-              req.cwd = cwd;
-            }
-            bool fallback = req.external_session_id.empty();
-            bool bind =
-                t.summary.alive &&
-                (ag.harness.empty() || ag.harness == req.harness) &&
-                ag.external_session_id.empty() &&
-                (!fallback || (!cwd.empty() &&
-                               workspace_path(cwd) == workspace_path(req.cwd)));
-            auto found = find_transcript(
-                req, bind && fallback ? probe.created_ms - 5000 : 0);
-            if (found.path.empty() && fallback && !cwd.empty() &&
-                workspace_path(cwd) != workspace_path(req.cwd)) {
-              // If the caller supplied a stale space/local cwd, retry using the
-              // terminal's actual live foreground process cwd.
-              req.cwd = cwd;
-              bind = t.summary.alive &&
-                     (ag.harness.empty() || ag.harness == req.harness) &&
-                     ag.external_session_id.empty();
-              found = find_transcript(
-                  req, bind ? probe.created_ms - 5000 : 0);
-            }
-            if (bind && !found.external_session_id.empty()) {
-              if (transcript_conflicts(req.session_id, found,
-                                       fallback ? cwd : ""))
-                return TranscriptPath{};
-              probe.discovered = found;
-              publish_agent(t);
-            }
-            return found;
           } else if constexpr (std::is_same_v<T, TranscriptTail>) {
             return tail_transcript(m);
           } else if constexpr (std::is_same_v<T, AgentStatusList>) {
@@ -2259,6 +2239,11 @@ class Server {
                        req->json, make_mcp_respond(std::move(hint)));
               continue;
             }
+          }
+          if (auto *q = std::get_if<TranscriptFind>(&packet.message);
+              c.ready && q) {
+            queue_lookup(std::move(*q), c.cookie, respond);
+            continue;
           }
           if (auto *q = std::get_if<WorkspaceSearch>(&packet.message);
               c.ready && q && (q->mode == SearchMode::Files ||
@@ -3116,27 +3101,9 @@ public:
         return res;
       };
       ws_host.find_transcript = [this](SessionId sid,
-                                       const std::string &harness) {
-        TranscriptFind req{};
-        req.session_id = sid;
-        req.harness = harness;
-        auto it = terminals.find(sid);
-        if (it != terminals.end()) {
-          auto &t = *it->second;
-          auto ag = resolved_status(t);
-          auto pit = probes.find(sid);
-          if (req.harness.empty())
-            req.harness = ag.harness;
-          if (req.external_session_id.empty() && req.harness == ag.harness)
-            req.external_session_id = ag.external_session_id;
-          if (req.cwd.empty() && req.external_session_id.empty() &&
-              pit != probes.end()) {
-            req.cwd = pit->second.process.cwd.empty()
-                          ? pit->second.launch_cwd
-                          : pit->second.process.cwd;
-          }
-        }
-        return find_transcript(req);
+                                       const std::string &harness,
+                                       HeldTerminal::RpcReply reply) {
+        return queue_lookup({sid, harness, {}, {}}, 0, std::move(reply));
       };
       ws_host.watch_transcript = [this](uint64_t cookie,
                                         const std::string &path,
@@ -3217,9 +3184,135 @@ public:
       }
   }
   ~Server() {
+    if (!lookups.empty())
+      lookups.front().cancel.request_stop();
+    file_stop.request_stop();
     if (bound)
       unlink(path.c_str());
   }
+  std::stop_source queue_lookup(TranscriptFind req, uint64_t ipc_cookie,
+                                HeldTerminal::RpcReply reply) {
+    if (lookups.size() >= 8)
+      throw Problem(ErrorCode::Limit, "transcript lookup queue full");
+    std::stop_source cancel;
+    LookupPlan p{};
+    p.deadline = {LookupClock::now() + std::chrono::seconds(2),
+                  cancel.get_token()};
+    if (auto it = terminals.find(req.session_id); it != terminals.end()) {
+      auto &t = *it->second;
+      auto ag = resolved_status(t);
+      auto &probe = probes[req.session_id];
+      p.known = true;
+      p.alive = t.summary.alive;
+      p.created = probe.created_ms;
+      p.harness = ag.harness;
+      p.external_id = ag.external_session_id;
+      p.observed_cwd =
+          probe.process.cwd.empty() ? probe.launch_cwd : probe.process.cwd;
+      p.cwd = p.observed_cwd;
+      if (req.harness.empty())
+        req.harness = ag.harness;
+      if (req.external_session_id.empty() && req.harness == ag.harness)
+        req.external_session_id = ag.external_session_id;
+      if (req.cwd.empty() && req.external_session_id.empty()) {
+        // Preserve holder ordering for the rare missing-cwd fallback.
+        // This nested RPC shares the holder's 40 ms deadline.
+        if (ipc_cookie && p.cwd.empty() && p.alive) {
+          try {
+            p.cwd = with_holder_rpc(t, [&] { return t.blocks(1); }).cwd;
+            drain_holder_pushes(t);
+          } catch (const Problem &) {
+          }
+        }
+        req.cwd = p.cwd;
+      }
+      p.bind = ipc_cookie && p.alive && ag.external_session_id.empty() &&
+               (ag.harness.empty() || ag.harness == req.harness);
+    }
+    p.req = std::move(req);
+    lookups.push_back({ipc_cookie, std::move(p), cancel, std::move(reply)});
+    return cancel;
+  }
+
+  static LookupMatch lookup_transcript(LookupPlan p) {
+    const bool guess = p.req.external_session_id.empty();
+    const auto earliest = p.created > 5000 ? p.created - 5000 : 0;
+    const bool same =
+        !p.cwd.empty() && workspace_path(p.cwd) == workspace_path(p.req.cwd);
+    bool bind = p.bind && (!guess || same);
+    auto found =
+        find_transcript(p.req, bind && guess ? earliest : 0, p.deadline);
+    if (found.path.empty() && guess && !p.cwd.empty() && !same) {
+      // A stale caller-supplied cwd may differ from the live process cwd.
+      p.req.cwd = p.cwd;
+      bind = p.bind;
+      found = find_transcript(p.req, bind ? earliest : 0, p.deadline);
+    }
+    if (p.deadline.expired())
+      throw Problem(ErrorCode::Io, "transcript lookup timed out");
+    return {std::move(found), bind};
+  }
+
+  TranscriptPath finish_lookup(const LookupPlan &p, LookupMatch match) {
+    const auto sid = p.req.session_id;
+    auto it = terminals.find(sid);
+    if (it == terminals.end())
+      return p.known ? TranscriptPath{} : std::move(match.path);
+    if (!p.known)
+      return {};
+    auto &t = *it->second;
+    auto &probe = probes[sid];
+    const auto &cwd =
+        probe.process.cwd.empty() ? probe.launch_cwd : probe.process.cwd;
+    auto ag = resolved_status(t);
+    if (p.created != probe.created_ms || p.alive != t.summary.alive ||
+        p.harness != ag.harness || p.external_id != ag.external_session_id ||
+        (p.req.external_session_id.empty() && p.observed_cwd != cwd))
+      return {}; // Identity changed while the background read was running.
+    if (match.bind && !match.path.external_session_id.empty()) {
+      if (transcript_conflicts(sid, match.path,
+                               p.req.external_session_id.empty() ? p.cwd : ""))
+        return {};
+      probe.discovered = match.path;
+      publish_agent(t);
+    }
+    return std::move(match.path);
+  }
+
+  void poll_lookups() {
+    using namespace std::chrono_literals;
+    if (lookup_result.valid()) {
+      if (lookup_result.wait_for(0ms) != std::future_status::ready)
+        return;
+      auto job = std::move(lookups.front());
+      lookups.pop_front();
+      Message result;
+      try {
+        auto match = lookup_result.get();
+        if (!job.cancel.stop_requested())
+          result = finish_lookup(job.plan, std::move(match));
+      } catch (const Problem &e) {
+        result = ErrorResponse{e.code, e.what()};
+      } catch (const std::exception &) {
+        result = ErrorResponse{ErrorCode::Io, "transcript lookup failed"};
+      }
+      if (!job.cancel.stop_requested())
+        job.reply(std::move(result));
+    }
+    while (!lookups.empty() && lookups.front().cancel.stop_requested())
+      lookups.pop_front();
+    if (lookups.empty())
+      return;
+    try {
+      lookup_result = std::async(std::launch::async, lookup_transcript,
+                                 lookups.front().plan);
+    } catch (const std::system_error &) {
+      auto reply = std::move(lookups.front().reply);
+      lookups.pop_front();
+      reply(ErrorResponse{ErrorCode::Io, "transcript worker unavailable"});
+    }
+  }
+
   void poll_file_queries() {
     using namespace std::chrono_literals;
     if (file_result.valid()) {
@@ -3463,6 +3556,10 @@ public:
         if (!launching.empty())
           timeout = timeout < 0 ? 5 : std::min(timeout, 5);
       }
+      if (!lookups.empty()) {
+        isolate("transcript lookup", [&] { poll_lookups(); });
+        timeout = timeout < 0 ? 5 : std::min(timeout, 5);
+      }
       if (!file_queries.empty()) {
         isolate("file search", [&] { poll_file_queries(); });
         timeout = timeout < 0 ? 5 : std::min(timeout, 5);
@@ -3534,6 +3631,9 @@ public:
       isolate("lsp tick", [&] { lsp->tick(); });
       for (auto &[fd, c] : clients) {
         if (c.drop) {
+          for (auto &job : lookups)
+            if (job.ipc_cookie == c.cookie)
+              job.cancel.request_stop();
           cancel_file_queries(c.cookie);
           isolate("mcp cleanup", [&] { mcp->disconnected(c.cookie); });
           if (c.fleet_bound && fleet)

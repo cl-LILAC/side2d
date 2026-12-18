@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <utility>
 #include <vector>
@@ -74,7 +75,8 @@ struct WsV2Host {
       recover_sessions;
   std::function<WsV2ResumeResult(uint64_t req_epoch, uint64_t req_cursor)>
       resume_ring;
-  std::function<TranscriptPath(SessionId, const std::string &harness)>
+  std::function<std::stop_source(SessionId, const std::string &harness,
+                                 std::function<void(Message)>)>
       find_transcript;
   std::function<TranscriptUpdate(uint64_t cookie, const std::string &path,
                                  uint64_t offset, uint32_t max_bytes)>

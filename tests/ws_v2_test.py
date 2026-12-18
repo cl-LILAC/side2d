@@ -889,6 +889,39 @@ def test_default_and_disabled_ws_unix(exe: str, root: Path):
         stop_daemon(p_off)
 
 
+def test_local_transcript_pending(proc, c: UnixWsClient, root: Path):
+    """Queue two complete requests before the loop can begin discovery."""
+    key = "".join(ch if ch.isalnum() else "-" for ch in str(root))
+    path = root / "home" / ".claude" / "projects" / key / "pending.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"type": "user", "uuid": "first",
+        "message": {"role": "user", "content": "local marker"}}) + "\n")
+    sid = c.call("terminal.create", {"cwd": str(root), "cols": 60, "rows": 8,
+                 "argv": ["/bin/cat"]})["payload"]["session_id"]
+    args = {"session_id": sid, "harness": "claude"}
+    proc.send_signal(signal.SIGSTOP)
+    try:
+        _, status = os.waitpid(proc.pid, os.WUNTRACED)
+        assert os.WIFSTOPPED(status)
+        c.send_frame(1, json.dumps(dict(args, type="transcript.subscribe", id="early")).encode())
+        c.send_frame(1, json.dumps(dict(session_id=sid, type="transcript.unsubscribe",
+                                       id="cancel")).encode())
+    finally:
+        proc.send_signal(signal.SIGCONT)
+    replies = {}
+    while len(replies) < 2:
+        msg = c.recv_json(timeout=2)
+        if msg.get("type") == "response":
+            replies[msg["id"]] = msg
+    assert replies["early"]["error"]["code"] == "cancelled", replies
+    assert replies["cancel"]["payload"]["removed"] == 0, replies
+    sub = c.call("transcript.subscribe", args)
+    assert sub["ok"] and len(sub["payload"]["entries"]) == 1, sub
+    removed = c.call("transcript.unsubscribe", {"session_id": sid})
+    assert removed["payload"]["removed"] == 1, removed
+    assert c.call("terminal.close", {"session_id": sid, "signal": "SIGTERM"})["ok"]
+
+
 def test_transcript_stream_live(c: UnixWsClient, home_dir: Path):
     tdir = home_dir / ".claude" / "projects" / "demo"
     tdir.mkdir(parents=True, exist_ok=True)
@@ -1546,6 +1579,7 @@ def main():
             c, _ = test_handshake_and_framing(ws_sock)
             test_full_lifecycle_and_s2f2(c, str(root))
             test_transcript_stream_live(c, root / "main" / "home")
+            test_local_transcript_pending(proc, c, root / "main")
             test_resume_contract(ws_sock, c, str(root))
             c.close()
         finally:

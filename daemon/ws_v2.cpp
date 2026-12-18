@@ -1606,6 +1606,11 @@ struct WsV2Server::Impl {
     uint64_t deadline_ms{};
   };
 
+  struct LocalLookup {
+    TranscriptRequest request;
+    std::stop_source cancel;
+  };
+
   struct PeerBinding {
     uint64_t peer_cookie{};
     std::string peer_id;
@@ -1643,6 +1648,8 @@ struct WsV2Server::Impl {
     std::set<SessionId> pending_frames;
     uint64_t last_frame_ms{};
     std::map<std::string, PeerBinding> peer_bindings;
+    std::map<uint64_t, LocalLookup> local_lookups;
+    uint64_t next_lookup{};
   };
 
   int ep{-1};
@@ -4122,47 +4129,32 @@ struct WsV2Server::Impl {
               RequestId{rid}, TranscriptFind{SessionId{sid}, harness, {}, {}}});
           return;
         }
-        if (req_path.empty()) {
-          if (!sid || !host.find_transcript) {
-            send_json(c, make_err_response(
-                             req_id, "invalid",
-                             "transcript.subscribe requires path or session_id"));
-            return;
-          }
-          auto found = host.find_transcript(SessionId{sid}, harness);
-          if (found.path.empty()) {
-            send_json(c, make_err_response(req_id, "not_found",
-                                           "no transcript found for session"));
-            return;
-          }
-          req_path = found.path;
-          if (harness.empty() && !found.harness.empty())
-            harness = found.harness;
-        }
-        if (harness.empty())
-          harness = "claude";
-
+        TranscriptRequest r{req_id, sid,     from_epoch, from_cursor,
+                            limit,  harness, {},         req_path};
         if (!host.watch_transcript) {
           send_json(c, make_err_response(req_id, "unsupported",
                                          "transcript watcher unavailable"));
           return;
         }
-        std::error_code ec;
-        std::string canon =
-            std::filesystem::weakly_canonical(req_path, ec).string();
-        if (ec || canon.empty())
-          canon = req_path;
-
-        TranscriptRequest r{req_id, sid, from_epoch, from_cursor, limit, harness, {}, canon};
-        if (transcript_path_refs.contains(canon)) {
-          install_transcript(c, r, nullptr);
-        } else {
-          auto initial = host.watch_transcript(kWsV2TranscriptCookie, canon,
-              TranscriptWatcher::recent_offset, TranscriptWatcher::max_chunk_bytes);
-          install_transcript(c, r, &initial);
+        if (!req_path.empty()) {
+          if (sid)
+            cancel_local_lookups(c, sid);
+          install_local_transcript(c, std::move(r), call_ctx, scope_text);
+          return;
         }
-        audit(call_ctx, eff_host, method, scope_text,
-              sid ? ("session:" + u64_str(sid)) : "transcript:path", "allow", "ok");
+        if (!sid || !host.find_transcript)
+          throw Problem(ErrorCode::Invalid,
+                        "transcript.subscribe requires path or session_id");
+        auto lookup_id = ++c.next_lookup;
+        auto cancel = host.find_transcript(
+            SessionId{sid}, harness,
+            [this, cfd, cookie, lookup_id, call_ctx,
+             scope_text](Message reply) {
+              complete_local_lookup(cfd, cookie, lookup_id, call_ctx,
+                                    scope_text, std::move(reply));
+            });
+        c.local_lookups.emplace(lookup_id,
+                                LocalLookup{std::move(r), std::move(cancel)});
         return;
       }
 
@@ -4172,6 +4164,8 @@ struct WsV2Server::Impl {
         std::string req_path = req_str(req, "path", "");
         if (remote_host && !sub_id && sid)
           cancel_transcript_requests(c, eff_host, sid, 0);
+        if (!remote_host && !sub_id && sid)
+          cancel_local_lookups(c, sid);
         if (!req_path.empty() && !remote_host) {
           std::error_code ec;
           auto canonical = std::filesystem::weakly_canonical(req_path, ec);
@@ -5391,6 +5385,84 @@ struct WsV2Server::Impl {
 
   // One view per client/peer/session. Path-only views use the canonical
   // filename. A refresh reads the same stream without rewinding its watcher.
+  void cancel_local_lookups(Client &c, uint64_t sid) {
+    std::erase_if(c.local_lookups, [&](auto &pair) {
+      auto &lookup = pair.second;
+      if (lookup.request.sid != sid)
+        return false;
+      lookup.cancel.request_stop();
+      send_json(c, make_err_response(lookup.request.req_id, "cancelled",
+                                     "subscription cancelled"));
+      return true;
+    });
+  }
+
+  void install_local_transcript(Client &c, TranscriptRequest r,
+                                const CallerContext &caller,
+                                const std::string &scope) {
+    if (!host.watch_transcript)
+      throw Problem(ErrorCode::Invalid, "transcript watcher unavailable");
+    if (r.harness.empty())
+      r.harness = "claude";
+    std::error_code ec;
+    auto path = std::filesystem::weakly_canonical(r.path, ec);
+    if (!ec && !path.empty())
+      r.path = path.string();
+    if (transcript_path_refs.contains(r.path)) {
+      install_transcript(c, r, nullptr);
+    } else {
+      auto initial = host.watch_transcript(kWsV2TranscriptCookie, r.path,
+                                           TranscriptWatcher::recent_offset,
+                                           TranscriptWatcher::max_chunk_bytes);
+      install_transcript(c, r, &initial);
+    }
+    audit(caller, local_host_id(), "transcript.subscribe", scope,
+          r.sid ? ("session:" + u64_str(r.sid)) : "transcript:path", "allow",
+          "ok");
+  }
+
+  void complete_local_lookup(int fd, uint64_t cookie, uint64_t lookup_id,
+                             const CallerContext &caller,
+                             const std::string &scope, Message message) {
+    auto it = clients.find(fd);
+    if (it == clients.end() || it->second.cookie != cookie)
+      return;
+    auto &c = it->second;
+    auto node = c.local_lookups.extract(lookup_id);
+    if (!node || c.drop || c.closing || timed_out(c, host.now_ms()))
+      return;
+    auto &r = node.mapped().request;
+    auto id = r.req_id;
+    try {
+      if (!caller.token_id.empty() &&
+          (!host.auth_store || !host.auth_store->is_token_active(
+                                   caller.token_id, get_wall_now_ms())))
+        throw PermissionDenied("permission_denied: inactive transcript reader");
+      auto space = host.workspace ? find_session_space_id(host.workspace(),
+                                                          SessionId{r.sid})
+                                  : std::nullopt;
+      enforce_resource(caller, local_host_id(), space, r.sid);
+      if (const auto *err = std::get_if<ErrorResponse>(&message))
+        throw Problem(err->code, err->message);
+      auto &found = std::get<TranscriptPath>(message);
+      if (found.path.empty())
+        throw Problem(ErrorCode::Missing, "no transcript found for session");
+      r.path = std::move(found.path);
+      if (r.harness.empty())
+        r.harness = std::move(found.harness);
+      install_local_transcript(c, std::move(r), caller, scope);
+    } catch (const PermissionDenied &e) {
+      audit(caller, local_host_id(), "transcript.subscribe", scope,
+            "session:" + u64_str(r.sid), "deny", "permission_denied");
+      send_json(c, make_err_response(id, "permission_denied", e.what()));
+    } catch (const Problem &e) {
+      send_json(
+          c, make_err_response(id, map_error_code(e.code, e.what()), e.what()));
+    } catch (const std::exception &e) {
+      send_json(c, make_err_response(id, "io", e.what()));
+    }
+  }
+
   void install_transcript(Client &c, const TranscriptRequest &r,
                           const TranscriptUpdate *initial) {
     const auto key = r.peer.empty() ? r.path : peer_transcript_key(c.cookie, r.peer, r.path);
@@ -5622,6 +5694,8 @@ struct WsV2Server::Impl {
     for (auto it = clients.begin(); it != clients.end();) {
       if (it->second.drop) {
         cleanup_client_peers(it->second);
+        for (auto &[id, lookup] : it->second.local_lookups)
+          lookup.cancel.request_stop();
         cleanup_client_transcripts(it->second.cookie);
         if (ep >= 0 && it->first >= 0)
           epoll_ctl(ep, EPOLL_CTL_DEL, it->first, nullptr);
