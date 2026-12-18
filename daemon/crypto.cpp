@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <climits>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <filesystem>
 #include <mutex>
@@ -111,7 +112,8 @@ std::string x509_to_pem(X509 *cert) {
   return bio_to_string(bio.get());
 }
 
-EvpPkeyPtr parse_private_key_pem(std::string_view pem) {
+EvpPkeyPtr parse_private_key_pem(std::string_view pem,
+                                 bool require_ed25519 = true) {
   ERR_clear_error();
   if (pem.empty() || pem.size() > 64 * 1024)
     throw Problem(ErrorCode::Invalid, "invalid private key PEM size");
@@ -123,7 +125,7 @@ EvpPkeyPtr parse_private_key_pem(std::string_view pem) {
   if (!pkey)
     throw Problem(ErrorCode::Invalid,
                   "failed to parse private key PEM: " + drain_openssl_errors());
-  if (EVP_PKEY_get_base_id(pkey.get()) != EVP_PKEY_ED25519)
+  if (require_ed25519 && EVP_PKEY_get_base_id(pkey.get()) != EVP_PKEY_ED25519)
     throw Problem(ErrorCode::Invalid, "private key is not Ed25519");
   return pkey;
 }
@@ -298,7 +300,7 @@ void write_file_atomic(const fs::path &path, std::string_view content,
 std::optional<std::string> read_regular_file(const fs::path &path,
                                              bool require_private_mode,
                                              size_t max_bytes = 2 * 1024 * 1024) {
-  Fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+  Fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
   if (fd.fd < 0) {
     if (errno == ENOENT)
       return std::nullopt;
@@ -312,6 +314,8 @@ std::optional<std::string> read_regular_file(const fs::path &path,
   if (!S_ISREG(st.st_mode))
     throw Problem(ErrorCode::Invalid,
                   "expected regular file at " + path.string());
+  if (require_private_mode && st.st_uid != geteuid())
+    throw Problem(ErrorCode::Invalid, "private key must be owned by this user");
   if (require_private_mode && (st.st_mode & 0077) != 0)
     throw Problem(ErrorCode::Invalid,
                   "private key file " + path.string() +
@@ -1075,10 +1079,12 @@ struct MeshTlsContext::Impl {
     return 0;
   }
 
-  static std::shared_ptr<Impl> create(const HostIdentity &identity,
+  static std::shared_ptr<Impl> create(const HostIdentity *identity,
                                       PeerVerifier peer_verifier,
                                       bool server_mode,
-                                      bool require_peer_cert = true) {
+                                      bool require_peer_cert = true,
+                                      const std::string &cert_path = {},
+                                      const std::string &key_path = {}) {
     if (require_peer_cert && !peer_verifier)
       throw Problem(ErrorCode::Invalid,
                     "MeshTlsContext requires a non-empty peer verifier");
@@ -1113,12 +1119,31 @@ struct MeshTlsContext::Impl {
     SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
 
-    auto cert = parse_x509_pem(identity.cert_pem);
-    auto pkey = parse_private_key_pem(identity.private_key_pem);
-
-    if (SSL_CTX_use_certificate(ctx, cert.get()) != 1)
-      throw Problem(ErrorCode::Invalid,
-                    "SSL_CTX_use_certificate failed: " + drain_openssl_errors());
+    EvpPkeyPtr pkey;
+    if (identity) {
+      auto cert = parse_x509_pem(identity->cert_pem);
+      pkey = parse_private_key_pem(identity->private_key_pem);
+      if (SSL_CTX_use_certificate(ctx, cert.get()) != 1)
+        throw Problem(ErrorCode::Invalid,
+                      "SSL_CTX_use_certificate failed: " + drain_openssl_errors());
+    } else {
+      if (require_peer_cert || !server_mode || cert_path.empty() || key_path.empty())
+        throw Problem(ErrorCode::Invalid, "WSS needs a certificate and private key");
+      auto pem = read_regular_file(key_path, /*require_private_mode=*/true, 64 * 1024);
+      if (!pem)
+        throw Problem(ErrorCode::Invalid, "WSS private key is missing");
+      pkey = parse_private_key_pem(*pem, /*require_ed25519=*/false);
+      SSL_CTX_set_default_passwd_cb(ctx, &no_password_cb);
+      if (SSL_CTX_use_certificate_chain_file(ctx, cert_path.c_str()) != 1)
+        throw Problem(ErrorCode::Invalid,
+                      "WSS certificate chain: " + drain_openssl_errors());
+      const auto *leaf = SSL_CTX_get0_certificate(ctx);
+      const auto now = std::time(nullptr);
+      const int start = leaf ? ASN1_TIME_cmp_time_t(X509_get0_notBefore(leaf), now) : -2;
+      if ((start != -1 && start != 0) ||
+          ASN1_TIME_cmp_time_t(X509_get0_notAfter(leaf), now) != 1)
+        throw Problem(ErrorCode::Invalid, "WSS certificate is not currently valid");
+    }
     if (SSL_CTX_use_PrivateKey(ctx, pkey.get()) != 1)
       throw Problem(ErrorCode::Invalid,
                     "SSL_CTX_use_PrivateKey failed: " + drain_openssl_errors());
@@ -1191,20 +1216,26 @@ MeshTlsContext::MeshTlsContext(std::shared_ptr<Impl> impl)
 MeshTlsContext MeshTlsContext::make_server(const HostIdentity &identity,
                                            PeerVerifier verifier) {
   return MeshTlsContext(
-      Impl::create(identity, std::move(verifier), /*server_mode=*/true,
+      Impl::create(&identity, std::move(verifier), /*server_mode=*/true,
                    /*require_peer_cert=*/true));
 }
 
 MeshTlsContext MeshTlsContext::make_tls_server(const HostIdentity &identity) {
   return MeshTlsContext(
-      Impl::create(identity, PeerVerifier{}, /*server_mode=*/true,
+      Impl::create(&identity, PeerVerifier{}, /*server_mode=*/true,
                    /*require_peer_cert=*/false));
+}
+
+MeshTlsContext MeshTlsContext::make_tls_server_files(const std::string &cert_path,
+                                                       const std::string &key_path) {
+  return MeshTlsContext(Impl::create(nullptr, PeerVerifier{}, true, false,
+                                      cert_path, key_path));
 }
 
 MeshTlsContext MeshTlsContext::make_client(const HostIdentity &identity,
                                            PeerVerifier verifier) {
   return MeshTlsContext(
-      Impl::create(identity, std::move(verifier), /*server_mode=*/false,
+      Impl::create(&identity, std::move(verifier), /*server_mode=*/false,
                    /*require_peer_cert=*/true));
 }
 

@@ -13,16 +13,17 @@ RUN dnf -y -q install \
 ENV PREFIX=/opt/side2-static
 ENV CC=clang CXX=clang++
 
-# Static OpenSSL 3.x (Ed25519 + TLS 1.3 mTLS mesh transport)
-ARG OPENSSL_VERSION=3.4.1
-ARG OPENSSL_SHA256=002a2d6b30b58bf4bea46c43bdd96365aaf8daa6c428782aa4feee06da197df3
+# Static OpenSSL LTS for the mesh and WSS. The CLI is only used in
+# isolated tests to generate throwaway identities for verified TLS.
+ARG OPENSSL_VERSION=3.5.10
+ARG OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 RUN curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" -o /tmp/openssl.tar.gz \
     && echo "${OPENSSL_SHA256}  /tmp/openssl.tar.gz" | sha256sum -c - \
     && mkdir -p /tmp/openssl \
     && tar -xzf /tmp/openssl.tar.gz -C /tmp/openssl --strip-components=1 \
     && cd /tmp/openssl \
-    && ./Configure linux-x86_64 no-shared no-tests no-docs no-comp no-apps \
+    && ./Configure linux-x86_64 no-shared no-tests no-docs no-comp \
        --prefix=$PREFIX --libdir=lib \
-    && make -j$(nproc) build_libs \
-    && make install_dev \
+    && make -j2 build_sw \
+    && make install_sw install_ssldirs \
     && rm -rf /tmp/openssl /tmp/openssl.tar.gz

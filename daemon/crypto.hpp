@@ -281,6 +281,10 @@ public:
   static MeshTlsContext make_server(const HostIdentity &identity,
                                     PeerVerifier verifier);
   static MeshTlsContext make_tls_server(const HostIdentity &identity);
+  // WSS alone can use a separate service certificate and key. Mesh peer
+  // identities always require the existing mutually authenticated Ed25519 path.
+  static MeshTlsContext make_tls_server_files(const std::string &cert_path,
+                                               const std::string &key_path);
   static MeshTlsContext make_client(const HostIdentity &identity,
                                     PeerVerifier verifier);
 

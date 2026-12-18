@@ -2583,7 +2583,8 @@ public:
          std::string ws_unix = {}, std::string ws_v2_listen = {},
          bool ws_v2_use_tls = false, std::string mesh_listen = {},
          UpdatePolicyConfig update_policy = {},
-         RebootRecoveryConfig recovery = {})
+         RebootRecoveryConfig recovery = {},
+         WsV2TlsOptions ws_tls = {}, uint64_t ws_idle_ping_ms = 120000)
       : store(state), auth_store(state), audit_log(state),
         host_identity(
             HostIdentity::load_or_create(state, default_host_label())),
@@ -2762,7 +2763,8 @@ public:
           []() { return Server::now_ms(); },
           []() { return Server::wall_now_ms(); }, std::move(mesh_stores));
     }
-    if (!ws_unix_path.empty() || !ws_v2_listen_addr.empty()) {
+    if (!ws_unix_path.empty() || !ws_v2_listen_addr.empty() ||
+        !ws_tls.listen_addr.empty()) {
       WsV2Host ws_host;
       ws_host.peer_id = [this]() {
         return fleet ? fleet->local_label() : std::string("local");
@@ -2978,6 +2980,8 @@ public:
       };
       ws_host.tcp_listen_addr = ws_v2_listen_addr;
       ws_host.tcp_tls = ws_v2_tls;
+      ws_host.tls = std::move(ws_tls);
+      ws_host.idle_ping_ms = ws_idle_ping_ms;
       ws_v2 = std::make_unique<WsV2Server>(loop.fd, ws_unix_path,
                                            std::move(ws_host));
     }
@@ -3257,6 +3261,8 @@ int main(int argc, char **argv) {
     bool disable_ws_unix = false;
     std::string ws_v2_listen;
     bool ws_v2_tls = false;
+    side2::WsV2TlsOptions ws_tls;
+    uint64_t ws_idle_ping_ms = 120000;
     std::string mesh_listen;
     std::map<std::string, std::string> commands{
         {"cpp", "clangd -j=2 --log=error"}, {"lua", "lua-language-server"}};
@@ -3344,6 +3350,29 @@ int main(int argc, char **argv) {
       if (opt.starts_with("--update-channel=")) {
         update_policy.update_channel = side2::parse_update_channel(
             std::string_view(opt).substr(17), "--update-channel");
+        continue;
+      }
+      auto option = [&](std::string_view key, std::string &value) {
+        if (opt == key && i + 1 < argc)
+          value = argv[++i];
+        else if (opt.starts_with(key) && opt.size() > key.size() &&
+                 opt[key.size()] == '=')
+          value = opt.substr(key.size() + 1);
+        else
+          return false;
+        if (value.empty() || value.starts_with("--"))
+          throw std::runtime_error("missing value for " + std::string(key));
+        return true;
+      };
+      if (option("--ws-v2-tls-listen", ws_tls.listen_addr) ||
+          option("--ws-v2-tls-cert", ws_tls.cert_path) ||
+          option("--ws-v2-tls-key", ws_tls.key_path))
+        continue;
+      std::string idle;
+      if (option("--ws-v2-idle-ping-ms", idle)) {
+        ws_idle_ping_ms = side2::parse_reboot_recovery_uint(idle, "--ws-v2-idle-ping-ms");
+        if (ws_idle_ping_ms < 100 || ws_idle_ping_ms > 86400000)
+          throw std::runtime_error("--ws-v2-idle-ping-ms expected 100 to 86400000");
         continue;
       }
       if (opt.starts_with("--ws-v2-listen=")) {
@@ -3474,11 +3503,28 @@ int main(int argc, char **argv) {
       else if (!ws_unix_explicit)
         resolved_ws_unix = (abs_socket.parent_path() / "ws.sock").string();
     }
+    // An inherited environment must never open a port in a local-only daemon.
+    // Service units can opt into the extra TLS port alongside an explicit
+    // network listener. Older binaries ignore these variables on rollback.
+    if (!ws_v2_listen.empty() || !ws_tls.listen_addr.empty()) {
+      auto default_env = [](std::string &value, const char *name) {
+        if (value.empty())
+          if (auto env = getenv(name))
+            value = env;
+      };
+      default_env(ws_tls.listen_addr, "SIDE2_WS_V2_TLS_LISTEN");
+      default_env(ws_tls.cert_path, "SIDE2_WS_V2_TLS_CERT");
+      default_env(ws_tls.key_path, "SIDE2_WS_V2_TLS_KEY");
+    }
+    if ((!ws_tls.cert_path.empty() || !ws_tls.key_path.empty()) &&
+        ws_tls.listen_addr.empty() && !(ws_v2_tls && !ws_v2_listen.empty()))
+      throw std::runtime_error("WSS files require a TLS listener");
     side2::Server server(abs_socket.string(), abs_state.string(),
                          std::move(commands), allow, holders, reap,
                          std::move(resolved_ws_unix), std::move(ws_v2_listen),
                          ws_v2_tls, std::move(mesh_listen),
-                         std::move(update_policy), recovery);
+                         std::move(update_policy), recovery, std::move(ws_tls),
+                         ws_idle_ping_ms);
     server.run();
     return 0;
   } catch (const std::exception &e) {

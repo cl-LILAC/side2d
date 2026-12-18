@@ -35,6 +35,12 @@ struct WsV2ResumeResult {
 constexpr uint64_t kWsV2TranscriptCookie = (1ULL << 62);
 constexpr uint64_t kWsV2FleetCookieBase = (1ULL << 61);
 
+struct WsV2TlsOptions {
+  std::string listen_addr;
+  std::string cert_path;
+  std::string key_path;
+};
+
 struct WsV2Host {
   using PeerSendFn = std::function<void(std::shared_ptr<const Bytes>)>;
   using PeerCloseFn = std::function<void(std::string reason)>;
@@ -96,6 +102,8 @@ struct WsV2Host {
   std::function<void(const std::string &token_id)> on_token_revoked;
   std::string tcp_listen_addr;
   bool tcp_tls{false};
+  WsV2TlsOptions tls;
+  uint64_t idle_ping_ms{120000};
 };
 
 class WsV2Server {

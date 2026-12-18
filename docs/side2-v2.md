@@ -15,6 +15,45 @@ and HTTP upgrade within five seconds. The server accepts up to 64 clients,
 reserving the last four slots for local connections. The HTTP header limit
 is 8 KiB and the incoming WebSocket message limit is 4 MiB.
 
+For TCP, verify the certificate chain and DNS or IP subject alternative name
+before sending HTTP headers on every candidate route. Never retry a failed
+WSS connection with cleartext WS. See [RFC 6455 section 10.6](https://www.rfc-editor.org/rfc/rfc6455.html#section-10.6)
+and [RFC 9525](https://www.rfc-editor.org/rfc/rfc9525.html).
+
+For a WSS-only listener, supply a PEM leaf certificate followed by its
+intermediates, and a separate, unencrypted, user-owned private key with
+mode `0600`. The service key is separate from mesh credentials. The
+certificate must cover each hostname or IP used to reach this daemon.
+
+```sh
+side2d daemon --ws-v2-tls-listen 0.0.0.0:8787 \
+  --ws-v2-tls-cert /path/to/chain.pem --ws-v2-tls-key /path/to/key.pem
+```
+
+A migration may also set `--ws-v2-listen` for a second listener. That
+listener is **cleartext** unless `--ws-v2-tls` is set. Protect it with a
+separately authenticated encrypted route and retire it after migration.
+For services already using an explicit TCP listener, the environment
+variables `SIDE2_WS_V2_TLS_LISTEN`, `SIDE2_WS_V2_TLS_CERT` and
+`SIDE2_WS_V2_TLS_KEY` provide the same three parameters. Command-line
+values take precedence. Environment alone never opens a local-only daemon.
+Missing, invalid, mismatched or permissive key files prevent startup.
+Using only `--ws-v2-tls` with the original listener still selects the
+mesh identity unless a service certificate and key are supplied. The
+generated mesh certificate may lack a suitable subject alternative name.
+
+Inspect `listeners` in the peer-credential Unix welcome for effective
+addresses and TLS flags. `unavailable` names optional stores that failed
+to load. Repair the original files and restart to resume their operations.
+A preserved holder still being probed appears as a pending
+`kind: "holder"` recovery. It never causes a second shell to launch.
+
+The per-client send budget is 8 MiB including control frames. Stalled sends
+time out after 30 seconds. Idle TCP clients receive an empty Ping after
+120 seconds and must return an empty Pong within 30 seconds. The optional
+`--ws-v2-idle-ping-ms` interval accepts 100 through 86400000 ms. Shorter
+intervals reduce the Pong deadline to at most one interval.
+
 Use decimal strings for unsigned 64-bit IDs, generations, revisions, epochs
 and cursors to avoid precision loss. Requests also accept JSON unsigned
 integers. Dimensions, row indices, option indices and key codes are JSON

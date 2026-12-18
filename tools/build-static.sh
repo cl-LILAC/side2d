@@ -24,7 +24,7 @@ else
   exit 1
 fi
 
-IMAGE="${SIDE2_STATIC_IMAGE:-localhost/side2-static-builder:fc41-headless}"
+IMAGE="${SIDE2_STATIC_IMAGE:-localhost/side2-static-builder:fc41-openssl-3.5.10}"
 if [[ "${SIDE2_REBUILD_IMAGE:-0}" == "1" ]] || ! "$ENGINE" image exists "$IMAGE" 2>/dev/null; then
   echo "=== Building cached mostly-static builder image ($IMAGE) ==="
   "$ENGINE" build -t "$IMAGE" -f "$ROOT/packaging/static/Containerfile" "$ROOT/packaging/static"
@@ -39,7 +39,7 @@ mkdir -p "$ROOT/dist" "$ROOT/build-static"
   /bin/bash -euo pipefail -c '
     TOOLS=/work/.tools
     mkdir -p "$TOOLS/zig-cache" "$TOOLS/tmp" "$TOOLS/cache"
-    export PATH="$TOOLS/bin:$TOOLS/cmake-3.31.6-linux-x86_64/bin:$TOOLS/zig-x86_64-linux-0.17.0:$PATH"
+    export PATH="/opt/side2-static/bin:$TOOLS/bin:$TOOLS/cmake-3.31.6-linux-x86_64/bin:$TOOLS/zig-x86_64-linux-0.17.0:$PATH"
     export ZIG_GLOBAL_CACHE_DIR="$TOOLS/zig-cache"
     export TMPDIR="$TOOLS/tmp"
     export XDG_CACHE_HOME="$TOOLS/cache"
@@ -53,7 +53,7 @@ mkdir -p "$ROOT/dist" "$ROOT/build-static"
       -DSIDE2_STATIC_PREFIX=/opt/side2-static \
       -DBUILD_TESTING=ON
 
-    cmake --build /work/build-static --parallel "$(nproc)"
+    cmake --build /work/build-static --parallel 2
 
     echo "=== Running full headless CTest suite inside Fedora 41 container ==="
     ctest --test-dir /work/build-static --output-on-failure

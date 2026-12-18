@@ -1597,6 +1597,7 @@ struct WsV2Server::Impl {
     bool tls_ready{};
     TlsChannel tls;
     uint64_t handshake_deadline{};
+    uint64_t ping_at{}, pong_by{}, drain_by{};
     bool upgraded{};
     bool closing{};
     bool drop{};
@@ -1622,8 +1623,8 @@ struct WsV2Server::Impl {
   Fd sock_lock;
   Fd listener;
   bool bound{};
-  Fd tcp_listener;
-  std::string bound_tcp_addr;
+  Fd tcp_listener, tls_listener;
+  std::string bound_tcp_addr, bound_tls_addr;
   MeshTlsContext tls_ctx;
   uint64_t next_cookie{1};
   uint64_t next_peer_cookie{kWsV2FleetCookieBase + 1};
@@ -1718,18 +1719,28 @@ struct WsV2Server::Impl {
       epoll_ctl_fd(listener.fd, EPOLLIN, EPOLL_CTL_ADD);
       SIDE2_LOG_INFO("ws_v2", "listening on local UDS " << sock_path);
     }
+    if (!host.tls.listen_addr.empty() || !host.tls.cert_path.empty() ||
+        !host.tls.key_path.empty()) {
+      tls_ctx = MeshTlsContext::make_tls_server_files(host.tls.cert_path,
+                                                       host.tls.key_path);
+    } else if (host.tcp_tls) {
+      if (!host.host_identity)
+        throw Problem(ErrorCode::Invalid, "--ws-v2-tls requires a host identity");
+      tls_ctx = MeshTlsContext::make_tls_server(*host.host_identity);
+    }
+    if (!host.tls.listen_addr.empty()) {
+      tls_listener = bind_ws_tcp_listener(host.tls.listen_addr, bound_tls_addr);
+      epoll_ctl_fd(tls_listener.fd, EPOLLIN, EPOLL_CTL_ADD);
+      SIDE2_LOG_INFO("ws_v2", "listening on WSS " << bound_tls_addr << " (TLS 1.3)");
+    }
     if (!host.tcp_listen_addr.empty()) {
-      if (host.tcp_tls) {
-        if (!host.host_identity)
-          throw Problem(ErrorCode::Invalid,
-                        "--ws-v2-tls requires a host identity");
-        tls_ctx = MeshTlsContext::make_tls_server(*host.host_identity);
-      }
       tcp_listener = bind_ws_tcp_listener(host.tcp_listen_addr, bound_tcp_addr);
       epoll_ctl_fd(tcp_listener.fd, EPOLLIN, EPOLL_CTL_ADD);
       SIDE2_LOG_INFO("ws_v2", "listening on network TCP "
                                   << bound_tcp_addr
-                                  << (host.tcp_tls ? " (TLS 1.3)" : ""));
+                                  << (host.tcp_tls ? " (TLS 1.3)" : " (cleartext WS)"));
+      if (!host.tcp_tls)
+        SIDE2_LOG_WARN("ws_v2", "cleartext WS needs an encrypted route or a local tunnel");
     }
   }
 
@@ -1744,6 +1755,8 @@ struct WsV2Server::Impl {
       epoll_ctl(ep, EPOLL_CTL_DEL, listener.fd, nullptr);
     if (ep >= 0 && tcp_listener.fd >= 0)
       epoll_ctl(ep, EPOLL_CTL_DEL, tcp_listener.fd, nullptr);
+    if (ep >= 0 && tls_listener.fd >= 0)
+      epoll_ctl(ep, EPOLL_CTL_DEL, tls_listener.fd, nullptr);
     if (bound)
       unlink(sock_path.c_str());
   }
@@ -1780,21 +1793,28 @@ struct WsV2Server::Impl {
       return false;
     if (c.closing && !is_control)
       return false;
-    if (!is_control && blob->size() > kMaxClientSendQueue - c.tx_queued) {
+    // Pongs and closing frames share the same byte budget as data.
+    const size_t room = kMaxClientSendQueue -
+                        std::min(c.tx_queued, kMaxClientSendQueue);
+    if (blob->size() > room) {
       // Queue overflow: try to emit a clean WS Close (1011) if room, then close.
       if (c.upgraded) {
         auto cl = std::make_shared<const Bytes>(
             build_ws_close(1011, "send queue overflow"));
-        if (cl->size() <= kMaxClientSendQueue - c.tx_queued) {
+        if (cl->size() <= room) {
           c.tx_queued += cl->size();
           c.tx.push_back(std::move(cl));
         }
       }
       c.closing = true;
+      if (c.tx.empty())
+        c.drop = true;
       arm(c);
       return false;
     }
     bool first = c.tx.empty();
+    if (first)
+      c.drain_by = host.now_ms() + 30000;
     c.tx_queued += blob->size();
     c.tx.push_back(std::move(blob));
     if (first)
@@ -1916,8 +1936,16 @@ struct WsV2Server::Impl {
         {"terminals", std::move(terms)},
         {"hosts", std::move(hosts)},
     };
-    if (caller.auth_kind == "uds_peercred" && !host.unavailable.empty())
-      welcome["unavailable"] = host.unavailable;
+    if (caller.auth_kind == "uds_peercred") {
+      if (!host.unavailable.empty())
+        welcome["unavailable"] = host.unavailable;
+      Json listeners = Json::array();
+      if (!bound_tcp_addr.empty())
+        listeners.push_back({{"address", bound_tcp_addr}, {"tls", host.tcp_tls}});
+      if (!bound_tls_addr.empty())
+        listeners.push_back({{"address", bound_tls_addr}, {"tls", true}});
+      welcome["listeners"] = std::move(listeners);
+    }
     return welcome;
   }
 
@@ -2087,6 +2115,8 @@ struct WsV2Server::Impl {
     // preserving any frame bytes that arrived in the same read.
     c.rx.erase(c.rx.begin(), c.rx.begin() + ptrdiff_t(hdr_end + 4));
     c.upgraded = true;
+    if (c.is_network)
+      c.ping_at = host.now_ms() + host.idle_ping_ms;
     queue_raw(c, std::make_shared<const Bytes>(resp.begin(), resp.end()));
     send_json(c, build_welcome(c.caller));
   }
@@ -4961,6 +4991,8 @@ struct WsV2Server::Impl {
         payload[i] = char(src[i] ^ mask[i & 3]);
 
       c.rx.erase(c.rx.begin(), c.rx.begin() + ptrdiff_t(total_len));
+      if (c.is_network && !c.pong_by)
+        c.ping_at = host.now_ms() + host.idle_ping_ms;
 
       if (is_control) {
         if (opcode == 0x8) { // Close
@@ -4989,6 +5021,10 @@ struct WsV2Server::Impl {
           continue;
         }
         if (opcode == 0xA) { // Pong
+          if (c.is_network && payload.empty()) {
+            c.pong_by = 0;
+            c.ping_at = host.now_ms() + host.idle_ping_ms;
+          }
           continue;
         }
         send_close_and_drop(c, 1002, "unknown control opcode");
@@ -5078,9 +5114,9 @@ struct WsV2Server::Impl {
     }
   }
 
-  void accept_tcp_client() {
-    for (;;) {
-      Fd s(accept4(tcp_listener.fd, nullptr, nullptr,
+  void accept_tcp_client(int listen_fd, bool use_tls) {
+    for (unsigned accepted = 0; accepted < 32; ++accepted) {
+      Fd s(accept4(listen_fd, nullptr, nullptr,
                    SOCK_NONBLOCK | SOCK_CLOEXEC));
       if (s.fd < 0) {
         if (errno == EINTR)
@@ -5103,7 +5139,7 @@ struct WsV2Server::Impl {
       cl.caller.auth_kind = "network_pending";
       cl.caller.scopes = Scope::None;
       cl.caller.conn_generation = cl.cookie;
-      if (host.tcp_tls && tls_ctx.valid()) {
+      if (use_tls) {
         cl.use_tls = true;
         try {
           cl.tls = tls_ctx.accept(fd);
@@ -5150,7 +5186,10 @@ struct WsV2Server::Impl {
         return;
     }
     uint8_t buf[32768];
-    for (;;) {
+    // Yield to other clients even when a peer can always provide input.
+    // Drain buffered TLS plaintext before waiting for kernel readability.
+    for (unsigned batch = 0; batch < 8 || (c.use_tls && c.tls.has_pending_read());
+         ++batch) {
       ssize_t n = 0;
       if (c.use_tls) {
         auto rd = c.tls.read(buf);
@@ -5210,7 +5249,12 @@ struct WsV2Server::Impl {
     size_t budget = 256 * 1024;
     while (budget > 0 && !c.tx.empty()) {
       const auto &blob = *c.tx.front();
-      size_t to_send = std::min(budget, blob.size() - c.tx_offset);
+      // A retried SSL_write must use exactly the original pointer and
+      // length even if this event loop turn has a different budget left.
+      size_t to_send = std::min(c.use_tls ? size_t(16384) : budget,
+                                blob.size() - c.tx_offset);
+      if (to_send > budget)
+        break;
       ssize_t n = 0;
       if (c.use_tls) {
         auto wr = c.tls.write(
@@ -5237,6 +5281,7 @@ struct WsV2Server::Impl {
       budget -= size_t(n);
       c.tx_offset += size_t(n);
       c.tx_queued -= size_t(n);
+      c.drain_by = c.tx_queued ? host.now_ms() + 30000 : 0;
       if (c.tx_offset == blob.size()) {
         c.tx_offset = 0;
         c.tx.pop_front();
@@ -5396,7 +5441,11 @@ struct WsV2Server::Impl {
       return;
     }
     if (tcp_listener.fd >= 0 && fd == tcp_listener.fd) {
-      accept_tcp_client();
+      accept_tcp_client(fd, host.tcp_tls);
+      return;
+    }
+    if (tls_listener.fd >= 0 && fd == tls_listener.fd) {
+      accept_tcp_client(fd, true);
       return;
     }
     auto it = clients.find(fd);
@@ -5566,6 +5615,7 @@ struct WsV2Server::Impl {
 
   bool timed_out(const Client &c, uint64_t now) const {
     return (!c.upgraded && now >= c.handshake_deadline) ||
+           (c.pong_by && now >= c.pong_by) || (c.drain_by && now >= c.drain_by) ||
            (c.caller.expires_at_ms && get_wall_now_ms() >= c.caller.expires_at_ms);
   }
 
@@ -5574,6 +5624,11 @@ struct WsV2Server::Impl {
       if (timed_out(c, now_ms)) {
         c.drop = true;
         continue;
+      }
+      if (!c.drop && !c.closing && c.ping_at && now_ms >= c.ping_at) {
+        c.ping_at = 0;
+        c.pong_by = now_ms + std::min<uint64_t>(host.idle_ping_ms, 30000);
+        queue_raw(c, std::make_shared<const Bytes>(build_ws_frame(0x9, {})), true);
       }
       if (!c.pending_frames.empty() && !c.drop && !c.closing)
         flush_client_frames(c);
@@ -5591,6 +5646,12 @@ struct WsV2Server::Impl {
     for (const auto &[fd, c] : clients) {
       if (!c.upgraded)
         schedule(c.handshake_deadline, now_ms);
+      if (c.ping_at && !c.closing)
+        schedule(c.ping_at, now_ms);
+      if (c.pong_by)
+        schedule(c.pong_by, now_ms);
+      if (c.drain_by)
+        schedule(c.drain_by, now_ms);
       if (c.caller.expires_at_ms)
         schedule(c.caller.expires_at_ms, get_wall_now_ms());
       if (!c.pending_frames.empty() && !c.drop && !c.closing &&
@@ -5623,6 +5684,7 @@ const std::string &WsV2Server::tcp_listen_address() const {
 bool WsV2Server::owns_fd(int fd) const {
   return (impl->listener.fd >= 0 && fd == impl->listener.fd) ||
          (impl->tcp_listener.fd >= 0 && fd == impl->tcp_listener.fd) ||
+         (impl->tls_listener.fd >= 0 && fd == impl->tls_listener.fd) ||
          impl->clients.contains(fd);
 }
 

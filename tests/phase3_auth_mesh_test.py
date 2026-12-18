@@ -137,6 +137,8 @@ class WsClient:
         protocol="side2.v2",
         bearer=None,
         timeout=5.0,
+        tls=None,
+        hostname="127.0.0.1",
     ):
         if unix_path is not None:
             self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -146,7 +148,9 @@ class WsClient:
         else:
             self.sock = socket.create_connection(("127.0.0.1", tcp_port), timeout=timeout)
             self.sock.settimeout(timeout)
-            host_hdr = f"127.0.0.1:{tcp_port}"
+            if tls is not None:
+                self.sock = tls.wrap_socket(self.sock, server_hostname=hostname)
+            host_hdr = f"{hostname}:{tcp_port}"
 
         key = base64.b64encode(os.urandom(16)).decode()
         headers = [
@@ -206,9 +210,10 @@ class WsClient:
             rem = deadline - time.monotonic()
             if rem <= 0:
                 raise TimeoutError("WS read timed out")
-            r, _, _ = select.select([self.sock], [], [], rem)
-            if not r:
-                raise TimeoutError("WS select timed out")
+            if not isinstance(self.sock, ssl.SSLSocket) or not self.sock.pending():
+                r, _, _ = select.select([self.sock], [], [], rem)
+                if not r:
+                    raise TimeoutError("WS select timed out")
             chunk = self.sock.recv(65536)
             if not chunk:
                 raise EOFError("WS connection closed")
