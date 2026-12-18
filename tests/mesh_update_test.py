@@ -15,6 +15,7 @@ Usage:
     python3 tests/mesh_update_test.py <path-to-side2d>
 """
 
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -28,6 +29,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+from ws_v2_test import UnixWsClient
 
 
 def sha256_file(path: Path) -> str:
@@ -569,6 +572,63 @@ def main() -> int:
         # ==================================================================
         # Scenario 2: Signed Release Gossip + Pull + Inert --self-check + Stage-Only Default
         # ==================================================================
+        # Hold the signed canary's self-check at a deterministic barrier.
+        # Only disposable peers, homes and signing keys are used in this test.
+        canary, manifest = tmp / "delayed", tmp / "delayed.json"
+        marker, release = home_b / "checking", home_b / "continue"
+        digest = write_executable(canary, """#!/bin/sh
+echo $$ > "$HOME/checking"
+while [ ! -f "$HOME/continue" ]; do sleep .03; done
+if [ -f "$HOME/fail" ]; then exit 13; fi
+echo '{"ok":true}'
+""")
+        run_ctl(ctl_bin, None, [
+            "release", "sign", canary, "--key", rel_priv, "--key-id", "op-rel-1",
+            "--version", "0.4.0-delayed", "--seq", "1", "--channel", "canary",
+            "--ttl", "7d", "--out", manifest, "--json"], offline_env)
+        run_ctl(ctl_bin, sock_a, ["mesh", "publish-release", canary, manifest, "--json"], env_a)
+
+        for trial in ("disconnect", "new_keys", "check_failure"):
+            with closing(UnixWsClient(str(run_b / "ws.sock"))) as owner, \
+                    closing(UnixWsClient(str(run_b / "ws.sock"))) as control:
+                for c in (owner, control):
+                    assert c.recv_json()["type"] == "welcome"
+                marker.unlink(missing_ok=True)
+                release.unlink(missing_ok=True)
+                request = dict(type="mesh.sync_release", id="hold", channel="canary")
+                owner.send_frame(1, json.dumps(request).encode())
+                wait_for_file(marker, timeout=3)
+                pid = int(marker.read_text())
+                assert control.call("ping", timeout=1)["ok"]
+                if trial == "disconnect":
+                    owner.close()
+                    deadline = time.monotonic() + 2
+                    while pid_alive(pid):
+                        assert time.monotonic() < deadline, "check outlived owner"
+                        time.sleep(.02)
+                    # The previous worker may still be returning its result.
+                    while "busy" in control.call("mesh.ping", {"addr": "bad", "fingerprint": "bad"})["error"]["message"]:
+                        assert time.monotonic() < deadline
+                        time.sleep(.02)
+                else:
+                    before = rel_pub.read_bytes()
+                    try:
+                        if trial == "new_keys":
+                            rel_pub.write_bytes(rogue_pub.read_bytes())
+                        else:
+                            (home_b / "fail").touch()
+                        release.touch()
+                        answer = owner.recv_json(timeout=2)
+                        assert answer["id"] == "hold" and not answer["ok"], answer
+                        reason = answer["error"]["message"]
+                        assert ("verification" if trial == "new_keys" else "exited 13") in reason, reason
+                    finally:
+                        rel_pub.write_bytes(before)
+                trust = control.call("mesh.update_status")["payload"]["trust_status"]
+                assert "canary" not in trust["highest_accepted_seq"], trust
+                assert (digest in trust["quarantined"]) == (trial == "check_failure"), trust
+        print("Delayed canary PASS: disconnect, signing key change and failed self-check")
+
         cand_seq1 = tmp / "cand_seq1_side2d"
         sha_seq1 = make_distinct_binary(side2d_bin, cand_seq1, b"seq1")
         man_seq1 = tmp / "cand_seq1.manifest.json"

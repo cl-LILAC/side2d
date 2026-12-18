@@ -23,7 +23,6 @@ public:
 } // namespace side2
 
 namespace side2 {
-pid_t reap_child(int *status);
 std::optional<std::string> capture_command(const char *const argv[],
                                            unsigned line_limit, std::stop_token cancel = {});
 }

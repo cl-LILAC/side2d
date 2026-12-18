@@ -495,6 +495,29 @@ void test_release_cache_and_eviction() {
         "stat cached binary");
   CHECK((bst.st_mode & 0777) == 0755, "cached binary has mode 0755");
 
+  // An unpublished candidate must be invisible even when the daemon restarts.
+  auto deferred_dir = (tmp.dir / "deferred").string();
+  ReleaseCache(deferred_dir)
+      .publish_local(big_bin.string(), signed_big.canonical_json, trusted, caps,
+                     now_ms, nullptr, true, /*defer_publication=*/true);
+  ReleaseCache deferred(deferred_dir);
+  auto latest = [&] {
+    return deferred.latest_for(published.channel, published.target_os,
+                               published.target_arch);
+  };
+  CHECK(!latest(), "candidate hidden until accepted");
+  bool hidden = false;
+  try {
+    (void)deferred.read_chunk(published.sha256, 0, 32);
+  } catch (const Problem &e) {
+    hidden = e.code == ErrorCode::Missing;
+  }
+  CHECK(hidden, "candidate cannot be pulled before acceptance");
+  deferred.make_available(published);
+  CHECK(latest() &&
+            deferred.read_chunk(published.sha256, 0, 32).data.size() == 32,
+        "accepted candidate is available");
+
   // 3c. Chunked transfer publisher -> peer (verifying 256 KiB clamp!)
   peer.begin_download(published.sha256, published.size);
   uint64_t offset = 0;

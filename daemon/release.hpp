@@ -284,13 +284,16 @@ public:
 
   // Verifies manifest + binary SHA-256/size and stages immutably into cache
   // (binary mode 0755). Evicts oldest non-active entries if needed.
-  ReleaseManifest publish_local(const std::string &binary_path,
-                                std::string_view manifest_json,
-                                const TrustedReleaseKeys &trusted_keys,
-                                const HostReleaseCaps &host_caps,
-                                uint64_t now_ms,
-                                const ReleaseTrustStore *trust_store = nullptr,
-                                bool allow_same_seq = true);
+  ReleaseManifest
+  publish_local(const std::string &binary_path, std::string_view manifest_json,
+                const TrustedReleaseKeys &trusted_keys,
+                const HostReleaseCaps &host_caps, uint64_t now_ms,
+                const ReleaseTrustStore *trust_store = nullptr,
+                bool allow_same_seq = true, bool defer_publication = false);
+
+  // A deferred release is available to the local verifier, but remains
+  // hidden from discovery and chunk serving, even across a restart.
+  void make_available(const ReleaseManifest &accepted);
 
   // Reads a chunk from a cached release binary (clamped to 256 KiB max).
   ReleaseChunk read_chunk(std::string_view sha256, uint64_t offset,
@@ -309,7 +312,7 @@ public:
       std::string_view manifest_json, const TrustedReleaseKeys &trusted_keys,
       const HostReleaseCaps &host_caps, uint64_t now_ms,
       const ReleaseTrustStore *trust_store = nullptr,
-      bool allow_same_seq = false);
+      bool allow_same_seq = false, bool defer_publication = false);
 
   std::optional<CachedRelease> get(std::string_view sha256) const;
   std::vector<CachedRelease> list() const;

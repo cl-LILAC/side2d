@@ -1,5 +1,6 @@
 #include "daemon/ws_v2.hpp"
 #include "daemon/accept_ready.hpp"
+#include "daemon/child_wait.hpp"
 #include "daemon/log.hpp"
 #include "daemon/mesh_server.hpp"
 #include "daemon/transcript_parser.hpp"
@@ -17,6 +18,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <ghostty/vt.h>
 #include <map>
 #include <netdb.h>
@@ -1190,7 +1192,7 @@ std::optional<EncodedEvent> translate_message_to_event(const Message &msg) {
 }
 
 std::string read_small_text_file(const std::string &path, size_t max_bytes) {
-  Fd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+  Fd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
   if (fd.fd < 0)
     throw Problem(ErrorCode::Missing,
                   "cannot open file '" + path + "': " + std::strerror(errno));
@@ -1246,14 +1248,27 @@ Json json_cached_release(const CachedRelease &cr) {
 
 bool run_staged_self_check(const std::string &staged_bin,
                            const std::string &state_dir, Json &out_report,
-                           std::string &out_error) {
+                           std::string &out_error, std::stop_token cancel) {
+  if (cancel.stop_requested())
+    throw Problem(ErrorCode::Io, "mesh operation cancelled");
+  std::vector<std::string> argv_s{staged_bin, "--self-check"};
+  if (!state_dir.empty()) {
+    argv_s.push_back("--checkpoint");
+    argv_s.push_back(state_dir);
+  }
+  std::vector<char *> cargv;
+  for (auto &s : argv_s)
+    cargv.push_back(s.data());
+  cargv.push_back(nullptr);
+
   int pipefd[2]{-1, -1};
   if (::pipe2(pipefd, O_CLOEXEC | O_NONBLOCK) != 0) {
     out_error = std::string("pipe2 failed: ") + std::strerror(errno);
     return false;
   }
 
-  pid_t pid = ::fork();
+  WorkerChild child;
+  pid_t pid = child.start();
   if (pid < 0) {
     out_error = std::string("fork failed: ") + std::strerror(errno);
     ::close(pipefd[0]);
@@ -1277,16 +1292,6 @@ bool run_staged_self_check(const std::string &staged_bin,
     ::close(pipefd[0]);
     ::close(pipefd[1]);
 
-    std::vector<std::string> argv_s{staged_bin, "--self-check"};
-    if (!state_dir.empty()) {
-      argv_s.push_back("--checkpoint");
-      argv_s.push_back(state_dir);
-    }
-    std::vector<char *> cargv;
-    cargv.reserve(argv_s.size() + 1);
-    for (auto &s : argv_s)
-      cargv.push_back(s.data());
-    cargv.push_back(nullptr);
     ::execv(staged_bin.c_str(), cargv.data());
     ::_exit(127);
   }
@@ -1298,7 +1303,7 @@ bool run_staged_self_check(const std::string &staged_bin,
   auto drain = [&]() {
     constexpr size_t kCap = 32768;
     char buf[4096];
-    for (;;) {
+    for (int i = 0; i < 16; ++i) {
       ssize_t n = ::read(read_fd.fd, buf, sizeof(buf));
       if (n > 0) {
         if (output.size() < kCap) {
@@ -1322,8 +1327,8 @@ bool run_staged_self_check(const std::string &staged_bin,
   int status = 0;
   bool exited = false;
   for (;;) {
-    pid_t w = ::waitpid(pid, &status, WNOHANG);
-    if (w == pid) {
+    int w = child.poll_exit(status);
+    if (w == 1) {
       exited = true;
       break;
     }
@@ -1333,12 +1338,11 @@ bool run_staged_self_check(const std::string &staged_bin,
     }
     drain();
     int64_t now = now_mono();
-    if (now >= deadline) {
-      ::kill(-pid, SIGKILL);
-      ::kill(pid, SIGKILL);
-      ::waitpid(pid, &status, 0);
+    if (now >= deadline || cancel.stop_requested()) {
+      child.kill_group(); // SIGCHLD owns any remaining reap.
       drain();
-      out_error = "staged --self-check timed out";
+      out_error = cancel.stop_requested() ? "staged --self-check cancelled"
+                                          : "staged --self-check timed out";
       return false;
     }
     pollfd pfd{read_fd.fd, POLLIN, 0};
@@ -1655,6 +1659,30 @@ struct WsV2Server::Impl {
   std::map<int, Client> clients;
   bool in_client_dispatch{false};
 
+  // Exactly one outbound mesh operation. Worker code owns its inputs and
+  // may only use the immutable identity and synchronized release stores.
+  // Only the daemon loop may commit results or touch clients.
+  struct MeshCall;
+  using MeshFinish = std::function<Json(MeshCall &)>;
+  using MeshWork = std::function<MeshFinish(std::stop_token)>;
+  struct MeshCall {
+    int fd;
+    uint64_t cookie;
+    Json id;
+    CallerContext caller;
+    std::string host, method, scope, target;
+    std::stop_source cancel;
+    std::future<MeshFinish> result;
+
+    // A completion may start a second phase after the daemon has rechecked
+    // the caller and current trust policy. There is never a pending queue.
+    void start(MeshWork work) {
+      result =
+          std::async(std::launch::async, std::move(work), cancel.get_token());
+    }
+  };
+  std::optional<MeshCall> mesh_call;
+
   struct TranscriptSubInfo {
     uint64_t sub_id{};
     uint64_t client_cookie{};
@@ -1770,6 +1798,10 @@ struct WsV2Server::Impl {
   }
 
   ~Impl() {
+    if (mesh_call) {
+      mesh_call->cancel.request_stop();
+      mesh_call.reset(); // Join before tearing down the host.
+    }
     for (auto &[fd, c] : clients) {
       cleanup_client_peers(c);
       if (ep >= 0 && fd >= 0)
@@ -2525,6 +2557,134 @@ struct WsV2Server::Impl {
     cleanup_dropped();
   }
 
+  void audit_mesh(const MeshCall &call, std::string_view decision,
+                  std::string_view outcome, std::string_view target = {}) {
+    audit(call.caller, call.host, call.method, call.scope,
+          target.empty() ? call.target : target, decision, outcome);
+  }
+
+  TrustedReleaseKeys current_release_keys() const {
+    if (host.trusted_release_keys_path.empty())
+      throw Problem(ErrorCode::Invalid,
+                    "trusted release keys path not configured");
+    auto keys = TrustedReleaseKeys::load_file(host.trusted_release_keys_path);
+    if (keys.empty())
+      throw Problem(ErrorCode::Invalid, "no trusted release keys loaded");
+    host.release_trust->load();
+    return keys;
+  }
+
+  uint64_t recheck_release(const std::string &manifest,
+                           bool allow_same_seq) const {
+    auto keys = current_release_keys();
+    auto now = get_wall_now_ms();
+    auto verified = host.release_trust->verify_manifest(
+        manifest, keys, HostReleaseCaps::local_default(), now, allow_same_seq);
+    if (!verified.ok)
+      throw Problem(ErrorCode::Invalid,
+                    "release verification failed: " + verified.error);
+    return now;
+  }
+
+  MeshWork check_candidate(MeshReleasePullResult pulled, std::string addr,
+                           std::string fp, std::string mode,
+                           std::string channel, bool want_apply) {
+    return [this, pulled = std::move(pulled), addr, fp, mode, channel,
+            want_apply,
+            state = host.state_dir](std::stop_token cancel) mutable {
+      Json report = Json::object();
+      std::string err;
+      bool ok =
+          run_staged_self_check(pulled.binary_path, state, report, err, cancel);
+      return [this, pulled = std::move(pulled), addr, fp, mode, channel,
+              want_apply, ok, err,
+              report = std::move(report)](const MeshCall &call) {
+        auto wall = recheck_release(pulled.manifest_json, false);
+        const auto &m = pulled.manifest;
+        if (!ok) {
+          // A helper's diagnostic may itself be too long or invalid UTF-8.
+          // It must never prevent durable quarantine.
+          const auto reason = err.size() <= 960 && valid_utf8(err)
+                                  ? err : std::string("invalid diagnostic");
+          host.release_trust->quarantine_sha256(m.sha256,
+                                                "self_check_failed: " + reason,
+                                                wall, m.release_seq, m.version);
+          throw Problem(ErrorCode::Invalid,
+                        "staged candidate failed --self-check: " + reason);
+        }
+        std::string status = want_apply ? "applying" : "staged";
+        host.release_trust->record_accepted(m, wall, status);
+        host.release_cache->make_available(m);
+        if (want_apply) {
+          auto id = "seq" + std::to_string(m.release_seq) + "-" +
+                    m.sha256.substr(0, 12);
+          std::string error;
+          if (!spawn_detached_updater_apply(pulled.binary_path, m.sha256, id,
+                                            host.release_root, host.state_dir,
+                                            host.ipc_socket_path, error))
+            throw Problem(ErrorCode::Io,
+                          "failed to spawn updater apply: " + error);
+        }
+        audit_mesh(call, "allow", status, "release:" + m.sha256.substr(0, 12));
+        return Json{{"status", status},
+                    {"auto_update_mode", mode},
+                    {"channel", channel},
+                    {"peer_addr", addr},
+                    {"peer_fingerprint", fp},
+                    {"manifest", Json::parse(pulled.manifest_json)},
+                    {"staged_binary", pulled.binary_path},
+                    {"already_cached", pulled.already_cached},
+                    {"self_check", report},
+                    {"updater_spawned", want_apply}};
+      };
+    };
+  }
+
+  void poll_mesh(uint64_t now_ms) {
+    if (!mesh_call)
+      return;
+    auto &call = *mesh_call;
+    auto it = clients.find(call.fd);
+    bool active =
+        it != clients.end() && it->second.cookie == call.cookie &&
+        !it->second.closing && !it->second.drop &&
+        !timed_out(it->second, now_ms) &&
+        (call.caller.token_id.empty() ||
+         (host.auth_store && host.auth_store->is_token_active(
+                                 call.caller.token_id, get_wall_now_ms())));
+    if (!active)
+      call.cancel.request_stop();
+    if (call.result.wait_for(std::chrono::milliseconds(0)) !=
+        std::future_status::ready)
+      return;
+
+    // Discard even a successful result if its owner went away or the
+    // operator revoked a peer while the exchange was in flight.
+    if (call.cancel.stop_requested()) {
+      audit_mesh(call, "deny", "cancelled");
+      if (active)
+        send_json(it->second,
+                  make_err_response(call.id, "io", "mesh operation cancelled"));
+    } else {
+      try {
+        auto finish = call.result.get();
+        auto payload = finish(call);
+        if (call.result.valid())
+          return;
+        send_json(it->second, make_ok_response(call.id, std::move(payload)));
+      } catch (const Problem &e) {
+        audit_mesh(call, "deny", "verification_failed");
+        send_json(it->second,
+                  make_err_response(call.id, map_error_code(e.code, e.what()),
+                                    e.what()));
+      } catch (const std::exception &e) {
+        audit_mesh(call, "deny", "io");
+        send_json(it->second, make_err_response(call.id, "io", e.what()));
+      }
+    }
+    mesh_call.reset();
+  }
+
   void handle_request(Client &c, const std::string &text) {
     if (timed_out(c, host.now_ms())) {
       c.drop = true;
@@ -2599,6 +2759,16 @@ struct WsV2Server::Impl {
     bool should_audit =
         (op_spec.kind != OpKind::Read) || is_sensitive_ws_read(method);
     std::string audit_target = method;
+
+    auto run_mesh = [&](std::string target, MeshWork work) {
+      if (mesh_call)
+        throw Problem(ErrorCode::Limit, "mesh operation busy");
+      MeshCall call{cfd,      cookie, req_id,     call_ctx,
+                    eff_host, method, scope_text, std::move(target),
+                    {},       {}};
+      call.start(std::move(work));
+      mesh_call.emplace(std::move(call));
+    };
 
     auto dispatch_msg = [&](Message msg,
                             std::function<Json(const Message &)> to_json,
@@ -4243,14 +4413,20 @@ struct WsV2Server::Impl {
             endpoints.push_back(std::move(my_listen));
         }
 
-        auto reply = mesh_client_join(*host.host_identity, addr, fp, invite_id,
-                                      secret, joiner_label, endpoints);
-        uint64_t wall = get_wall_now_ms();
-        auto pinned = host.known_peers->pin_peer(
-            reply.label, reply.pubkey_pem, {addr}, scopes, wall, reply.peer_id);
-        audit(call_ctx, eff_host, "mesh.join", scope_text,
-              "peer:" + pinned.peer_id, "allow", "ok");
-        send_json(c, make_ok_response(req_id, json_peer_pin(pinned)));
+        run_mesh("mesh:join", [this, identity = host.host_identity, addr, fp,
+                               invite_id, secret, joiner_label, endpoints,
+                               scopes](std::stop_token cancel) {
+          auto reply = mesh_client_join(*identity, addr, fp, invite_id, secret,
+                                        joiner_label, endpoints, 5000, cancel);
+          return [this, reply = std::move(reply), addr,
+                  scopes](const MeshCall &call) {
+            auto pinned = host.known_peers->pin_peer(
+                reply.label, reply.pubkey_pem, {addr}, scopes,
+                get_wall_now_ms(), reply.peer_id);
+            audit_mesh(call, "allow", "ok", "peer:" + pinned.peer_id);
+            return json_peer_pin(pinned);
+          };
+        });
         return;
       }
 
@@ -4279,6 +4455,8 @@ struct WsV2Server::Impl {
         std::string target = req_str(req, "peer_id");
         uint64_t wall = get_wall_now_ms();
         bool revoked = host.known_peers->revoke_peer(target, wall);
+        if (revoked && mesh_call)
+          mesh_call->cancel.request_stop();
         audit(call_ctx, eff_host, "mesh.revoke", scope_text,
               "peer:" + target, "allow", revoked ? "ok" : "not_found");
         send_json(c, make_ok_response(
@@ -4305,13 +4483,16 @@ struct WsV2Server::Impl {
         if (addr.empty() || fp.empty())
           throw Problem(ErrorCode::Invalid,
                         "mesh.ping requires peer_id or (addr, fingerprint)");
-        auto reply = mesh_client_ping(*host.host_identity, addr, fp);
-        send_json(c, make_ok_response(
-                         req_id,
-                         {{"ok", true},
-                          {"peer_id", reply.peer_id},
-                          {"label", reply.label},
-                          {"fingerprint", reply.fingerprint}}));
+        run_mesh("mesh:ping", [identity = host.host_identity, addr,
+                               fp](std::stop_token cancel) {
+          auto reply = mesh_client_ping(*identity, addr, fp, 5000, cancel);
+          return [reply = std::move(reply)](const MeshCall &) {
+            return Json{{"ok", true},
+                        {"peer_id", reply.peer_id},
+                        {"label", reply.label},
+                        {"fingerprint", reply.fingerprint}};
+          };
+        });
         return;
       }
 
@@ -4334,53 +4515,61 @@ struct WsV2Server::Impl {
           }
         }
 
-        try {
-          if (host.trusted_release_keys_path.empty())
-            throw Problem(ErrorCode::Invalid,
-                          "trusted release keys path not configured");
-          auto trusted =
-              TrustedReleaseKeys::load_file(host.trusted_release_keys_path);
-          if (trusted.empty())
-            throw Problem(ErrorCode::Invalid,
-                          "no trusted release keys loaded");
-          host.release_trust->load();
-          uint64_t wall = get_wall_now_ms();
-          auto caps = HostReleaseCaps::local_default();
-          ReleaseManifest published = host.release_cache->publish_local(
-              binary_path, manifest_json, trusted, caps, wall,
-              host.release_trust, /*allow_same_seq=*/true);
-          host.release_trust->record_accepted(published, wall, "published");
-
-          std::string canon = canonical_signed_manifest_json(published);
-          size_t notified_peers = 0;
-          if (host.known_peers && host.host_identity) {
-            for (const auto &peer : host.known_peers->list_peers(false)) {
-              if (!peer.is_active() || peer.endpoints.empty())
-                continue;
-              if (mesh_client_announce_release(*host.host_identity,
-                                               peer.endpoints.front(),
-                                               peer.fingerprint, canon, 1000)) {
-                ++notified_peers;
+        run_mesh("release:publish", [this, binary_path, manifest_json,
+                                     trust = host.release_trust,
+                                     cache = host.release_cache,
+                                     wall = get_wall_now_ms()](
+                                        std::stop_token cancel) {
+          auto keys = current_release_keys();
+          if (cancel.stop_requested())
+            throw Problem(ErrorCode::Io, "mesh operation cancelled");
+          auto published =
+              cache->publish_local(binary_path, manifest_json, keys,
+                                   HostReleaseCaps::local_default(), wall,
+                                   trust, /*allow_same_seq=*/true,
+                                   /*defer_publication=*/true);
+          auto cached = cache->get(published.sha256);
+          return [this, published = std::move(published),
+                  path = cached ? cached->binary_path
+                                : std::string{}](MeshCall &call) -> Json {
+            auto canon = canonical_signed_manifest_json(published);
+            auto now = recheck_release(canon, true);
+            host.release_trust->record_accepted(published, now, "published");
+            host.release_cache->make_available(published);
+            audit_mesh(call, "allow", "ok",
+                       "release:" + published.sha256.substr(0, 12));
+            // Best-effort announcements follow local publication. Cancelling
+            // notifications cannot undo a publication already accepted.
+            Json payload{{"ok", true},
+                         {"manifest", Json::parse(canon)},
+                         {"binary_path", path},
+                         {"notified_peers", 0}};
+            if (!host.known_peers || !host.host_identity)
+              return payload;
+            auto peers = host.known_peers->list_peers(false);
+            if (peers.empty())
+              return payload;
+            call.target = "release:announce";
+            call.start([identity = host.host_identity, peers = std::move(peers),
+                        canon, payload](std::stop_token token) {
+              size_t notified = 0;
+              for (const auto &peer : peers) {
+                if (token.stop_requested())
+                  break;
+                if (peer.is_active() && !peer.endpoints.empty() &&
+                    mesh_client_announce_release(
+                        *identity, peer.endpoints.front(), peer.fingerprint,
+                        canon, 1000, token))
+                  ++notified;
               }
-            }
-          }
-
-          audit(call_ctx, eff_host, "mesh.publish_release", scope_text,
-                "release:" + published.sha256.substr(0, 12), "allow", "ok");
-          auto cached = host.release_cache->get(published.sha256);
-          send_json(
-              c, make_ok_response(
-                     req_id,
-                     {{"ok", true},
-                      {"manifest", Json::parse(canon, nullptr, false)},
-                      {"binary_path",
-                       cached ? cached->binary_path : std::string{}},
-                      {"notified_peers", notified_peers}}));
-        } catch (const std::exception &e) {
-          audit(call_ctx, eff_host, "mesh.publish_release", scope_text,
-                "release:publish", "deny", "verification_failed");
-          throw;
-        }
+              return [payload, notified](const MeshCall &) mutable {
+                payload["notified_peers"] = notified;
+                return std::move(payload);
+              };
+            });
+            return nullptr;
+          };
+        });
         return;
       }
 
@@ -4482,109 +4671,47 @@ struct WsV2Server::Impl {
           }
         }
 
-        try {
-          if (host.trusted_release_keys_path.empty())
-            throw Problem(ErrorCode::Invalid,
-                          "trusted release keys path not configured");
-          auto trusted =
-              TrustedReleaseKeys::load_file(host.trusted_release_keys_path);
-          if (trusted.empty())
-            throw Problem(ErrorCode::Invalid,
-                          "no trusted release keys loaded");
-          host.release_trust->load();
-          uint64_t wall = get_wall_now_ms();
-          auto caps = HostReleaseCaps::local_default();
-
-          MeshReleasePullResult pulled;
-          TargetPeer chosen;
-          std::string last_err;
-          for (const auto &t : targets) {
-            try {
-              auto res = mesh_client_pull_release(
-                  *host.host_identity, t.addr, t.fp, channel, caps, trusted,
-                  *host.release_trust, *host.release_cache, wall,
-                  /*allow_same_seq=*/false);
-              if (res.has_release) {
-                pulled = std::move(res);
-                chosen = t;
-                break;
-              }
-            } catch (const std::exception &e) {
-              last_err = e.what();
-              if (targets.size() == 1)
-                throw;
-            }
-          }
-
-          if (!pulled.has_release) {
-            if (!last_err.empty())
-              throw Problem(ErrorCode::Invalid, last_err);
-            audit(call_ctx, eff_host, "mesh.sync_release", scope_text,
-                  "release:sync", "allow", "no_release");
-            send_json(c, make_ok_response(
-                             req_id,
-                             {{"status", "no_release"},
-                              {"auto_update_mode", mode},
-                              {"channel", channel}}));
-            return;
-          }
-
-          // Run inert read-only `--self-check --checkpoint <state_dir>` on the
-          // staged binary BEFORE accepting or applying!
-          Json sc_report = Json::object();
-          std::string sc_err;
-          if (!run_staged_self_check(pulled.binary_path, host.state_dir,
-                                     sc_report, sc_err)) {
-            host.release_trust->quarantine_sha256(
-                pulled.manifest.sha256, "self_check_failed: " + sc_err, wall,
-                pulled.manifest.release_seq, pulled.manifest.version);
-            throw Problem(ErrorCode::Invalid,
-                          "staged candidate failed --self-check: " + sc_err);
-          }
-
-          host.release_trust->record_accepted(
-              pulled.manifest, wall, want_apply ? "applying" : "staged");
-
-          std::string status_str = "staged";
-          bool updater_spawned = false;
-          if (want_apply) {
-            std::string rel_id =
-                "seq" + std::to_string(pulled.manifest.release_seq) + "-" +
-                pulled.manifest.sha256.substr(0, 12);
-            std::string spawn_err;
-            if (!spawn_detached_updater_apply(
-                    pulled.binary_path, pulled.manifest.sha256, rel_id,
-                    host.release_root, host.state_dir, host.ipc_socket_path,
-                    spawn_err)) {
-              throw Problem(ErrorCode::Io,
-                            "failed to spawn updater apply: " + spawn_err);
-            }
-            status_str = "applying";
-            updater_spawned = true;
-          }
-
-          audit(call_ctx, eff_host, "mesh.sync_release", scope_text,
-                "release:" + pulled.manifest.sha256.substr(0, 12), "allow",
-                status_str);
-          send_json(
-              c, make_ok_response(
-                     req_id,
-                     {{"status", status_str},
-                      {"auto_update_mode", mode},
-                      {"channel", channel},
-                      {"peer_addr", chosen.addr},
-                      {"peer_fingerprint", chosen.fp},
-                      {"manifest",
-                       Json::parse(pulled.manifest_json, nullptr, false)},
-                      {"staged_binary", pulled.binary_path},
-                      {"already_cached", pulled.already_cached},
-                      {"self_check", std::move(sc_report)},
-                      {"updater_spawned", updater_spawned}}));
-        } catch (const std::exception &e) {
-          audit(call_ctx, eff_host, "mesh.sync_release", scope_text,
-                "release:sync", "deny", "verification_failed");
-          throw;
-        }
+        run_mesh("release:sync",
+                 [this, targets = std::move(targets), channel, mode, want_apply,
+                  identity = host.host_identity, trust = host.release_trust,
+                  cache = host.release_cache, wall = get_wall_now_ms()](
+                     std::stop_token cancel) -> MeshFinish {
+                   auto trusted = current_release_keys();
+                   auto caps = HostReleaseCaps::local_default();
+                   std::string last_err;
+                   for (const auto &t : targets) {
+                     if (cancel.stop_requested())
+                       throw Problem(ErrorCode::Io, "mesh operation cancelled");
+                     try {
+                       auto pulled = mesh_client_pull_release(
+                           *identity, t.addr, t.fp, channel, caps, trusted,
+                           *trust, *cache, wall, /*allow_same_seq=*/false,
+                           30000, cancel);
+                       if (!pulled.has_release)
+                         continue;
+                       return [this, chosen = t, pulled = std::move(pulled),
+                               mode, channel, want_apply](MeshCall &call) {
+                         recheck_release(pulled.manifest_json, false);
+                         call.start(check_candidate(std::move(pulled),
+                                                    chosen.addr, chosen.fp,
+                                                    mode, channel, want_apply));
+                         return Json(nullptr);
+                       };
+                     } catch (const std::exception &e) {
+                       last_err = e.what();
+                       if (targets.size() == 1)
+                         throw;
+                     }
+                   }
+                   if (!last_err.empty())
+                     throw Problem(ErrorCode::Invalid, last_err);
+                   return [this, mode, channel](const MeshCall &call) {
+                     audit_mesh(call, "allow", "no_release");
+                     return Json{{"status", "no_release"},
+                                 {"auto_update_mode", mode},
+                                 {"channel", channel}};
+                   };
+                 });
         return;
       }
 
@@ -4754,76 +4881,79 @@ struct WsV2Server::Impl {
           namespaces = allowed_config_namespaces();
         }
 
-        try {
-          host.mesh_config->reload_trusted_keys();
-        } catch (const std::exception &e) {
-          SIDE2_LOG_WARN("mesh_config",
-                         "reload trusted config keys: " << e.what());
-        }
+        run_mesh("config:sync", [this, identity = host.host_identity, peer_addr,
+                                 peer_fp, namespaces,
+                                 force_resolve](std::stop_token cancel) {
+          std::vector<MeshConfigPullReply> bundles;
+          for (const auto &ns : namespaces)
+            bundles.push_back(mesh_client_pull_config(
+                *identity, peer_addr, peer_fp, ns, 5000, cancel));
+          return [this, peer_addr, peer_fp, force_resolve,
+                  bundles = std::move(bundles)](const MeshCall &call) {
+            // Verify against the current keys only after the last network wait.
+            host.mesh_config->reload_trusted_keys();
+            uint64_t wall = get_wall_now_ms();
+            Json results = Json::array();
+            for (const auto &pulled : bundles) {
+              const auto &target_ns = pulled.ns;
+              if (!pulled.has_bundle) {
+                results.push_back({{"namespace", target_ns},
+                                   {"has_bundle", false},
+                                   {"applied", false},
+                                   {"status", "none"}});
+                continue;
+              }
+              auto res = host.mesh_config->verify_and_apply(
+                  pulled.bundle_json, wall, force_resolve);
+              std::string st_name(config_apply_status_name(res.status));
+              audit_mesh(call, res.ok() ? "allow" : "deny", st_name,
+                         "config:" + target_ns);
 
-        uint64_t wall = get_wall_now_ms();
-        Json results = Json::array();
-        for (const auto &target_ns : namespaces) {
-          auto pulled = mesh_client_pull_config(*host.host_identity, peer_addr,
-                                                peer_fp, target_ns);
-          if (!pulled.has_bundle) {
-            results.push_back({{"namespace", target_ns},
-                               {"has_bundle", false},
-                               {"applied", false},
-                               {"status", "none"}});
-            continue;
-          }
-          auto res = host.mesh_config->verify_and_apply(pulled.bundle_json,
-                                                        wall, force_resolve);
-          std::string st_name(config_apply_status_name(res.status));
-          audit(call_ctx, eff_host, "mesh.config_sync", scope_text,
-                "config:" + target_ns, res.ok() ? "allow" : "deny", st_name);
+              if (!res.ok() && res.status != ConfigApplyStatus::Conflict &&
+                  res.status != ConfigApplyStatus::StaleRevision &&
+                  bundles.size() == 1) {
+                throw Problem(ErrorCode::Invalid, "config sync rejected (" +
+                                                      st_name +
+                                                      "): " + res.message);
+              }
 
-          if (!res.ok() && res.status != ConfigApplyStatus::Conflict &&
-              res.status != ConfigApplyStatus::StaleRevision &&
-              namespaces.size() == 1) {
-            throw Problem(ErrorCode::Invalid,
-                          "config sync rejected (" + st_name +
-                              "): " + res.message);
-          }
+              Json item{
+                  {"namespace", target_ns}, {"has_bundle", true},
+                  {"applied", res.ok()},    {"status", st_name},
+                  {"message", res.message},
+              };
+              if (res.applied) {
+                item["revision"] = res.applied->revision;
+                item["sha256"] = res.applied->sha256;
+              }
+              if (res.conflict)
+                item["conflict"] = json_config_conflict(*res.conflict);
+              results.push_back(std::move(item));
+            }
 
-          Json item{
-              {"namespace", target_ns},
-              {"has_bundle", true},
-              {"applied", res.ok()},
-              {"status", st_name},
-              {"message", res.message},
+            Json resp{
+                {"peer_addr", peer_addr},
+                {"peer_fingerprint", peer_fp},
+                {"results", results},
+            };
+            if (bundles.size() == 1 && !results.empty()) {
+              const auto &first = results[0];
+              resp["namespace"] = first["namespace"];
+              resp["has_bundle"] = first["has_bundle"];
+              resp["applied"] = first["applied"];
+              resp["status"] = first["status"];
+              if (first.contains("message"))
+                resp["message"] = first["message"];
+              if (first.contains("revision"))
+                resp["revision"] = first["revision"];
+              if (first.contains("sha256"))
+                resp["sha256"] = first["sha256"];
+              if (first.contains("conflict"))
+                resp["conflict"] = first["conflict"];
+            }
+            return resp;
           };
-          if (res.applied) {
-            item["revision"] = res.applied->revision;
-            item["sha256"] = res.applied->sha256;
-          }
-          if (res.conflict)
-            item["conflict"] = json_config_conflict(*res.conflict);
-          results.push_back(std::move(item));
-        }
-
-        Json resp{
-            {"peer_addr", peer_addr},
-            {"peer_fingerprint", peer_fp},
-            {"results", results},
-        };
-        if (namespaces.size() == 1 && !results.empty()) {
-          const auto &first = results[0];
-          resp["namespace"] = first["namespace"];
-          resp["has_bundle"] = first["has_bundle"];
-          resp["applied"] = first["applied"];
-          resp["status"] = first["status"];
-          if (first.contains("message"))
-            resp["message"] = first["message"];
-          if (first.contains("revision"))
-            resp["revision"] = first["revision"];
-          if (first.contains("sha256"))
-            resp["sha256"] = first["sha256"];
-          if (first.contains("conflict"))
-            resp["conflict"] = first["conflict"];
-        }
-        send_json(c, make_ok_response(req_id, std::move(resp)));
+        });
         return;
       }
 
@@ -5719,11 +5849,12 @@ struct WsV2Server::Impl {
       if (!c.pending_frames.empty() && !c.drop && !c.closing)
         flush_client_frames(c);
     }
+    poll_mesh(now_ms);
     cleanup_dropped();
   }
 
   int next_timeout_ms(uint64_t now_ms) const {
-    int best = -1;
+    int best = mesh_call ? 10 : -1;
     auto schedule = [&](uint64_t end, uint64_t now) {
       int wait = end <= now ? 0 : int(std::min<uint64_t>(end - now, 60000));
       if (best < 0 || wait < best)

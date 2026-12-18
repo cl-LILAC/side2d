@@ -205,7 +205,7 @@ void write_file_atomic(const fs::path &path, std::string_view content,
 
 std::optional<std::string> read_regular_file_bounded(const fs::path &path,
                                                      size_t max_bytes) {
-  Fd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+  Fd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
   if (fd.fd < 0) {
     if (errno == ENOENT)
       return std::nullopt;
@@ -1452,6 +1452,12 @@ struct ReleaseCache::Impl {
     return meta;
   }
 
+  bool available_locked(std::string_view sha) const {
+    struct stat st{};
+    return ::lstat((entry_dir(sha) / ".pending").c_str(), &st) < 0 &&
+           errno == ENOENT;
+  }
+
   std::vector<CacheEntryMeta> scan_entries_locked() const {
     std::vector<CacheEntryMeta> out;
     std::error_code ec;
@@ -1605,8 +1611,8 @@ std::string ReleaseCache::active_sha256() const {
 ReleaseManifest ReleaseCache::publish_local(
     const std::string &binary_path, std::string_view manifest_json,
     const TrustedReleaseKeys &trusted_keys, const HostReleaseCaps &host_caps,
-    uint64_t now_ms, const ReleaseTrustStore *trust_store,
-    bool allow_same_seq) {
+    uint64_t now_ms, const ReleaseTrustStore *trust_store, bool allow_same_seq,
+    bool defer_publication) {
   ManifestVerifyResult vr =
       trust_store
           ? trust_store->verify_manifest(manifest_json, trusted_keys, host_caps,
@@ -1620,7 +1626,7 @@ ReleaseManifest ReleaseCache::publish_local(
   const ReleaseManifest &manifest = *vr.manifest;
   std::string canonical = canonical_signed_manifest_json(manifest) + "\n";
 
-  Fd src_fd(::open(binary_path.c_str(), O_RDONLY | O_CLOEXEC));
+  Fd src_fd(::open(binary_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
   if (src_fd.fd < 0)
     throw Problem(ErrorCode::Io,
                   "open binary " + binary_path + ": " + std::strerror(errno));
@@ -1668,6 +1674,8 @@ ReleaseManifest ReleaseCache::publish_local(
                                        std::string(std::strerror(errno)));
     dst_fd = Fd{};
 
+    if (defer_publication)
+      write_file_atomic(stage_dir / ".pending", "", 0600);
     write_file_atomic(stage_dir / "manifest.json", canonical, 0644);
     impl_->promote_staged_dir_locked(stage_dir,
                                      impl_->entry_dir(manifest.sha256));
@@ -1679,6 +1687,21 @@ ReleaseManifest ReleaseCache::publish_local(
   return manifest;
 }
 
+void ReleaseCache::make_available(const ReleaseManifest &accepted) {
+  if (!is_lower_hex_string(accepted.sha256, 64))
+    throw Problem(ErrorCode::Invalid, "invalid release sha256");
+  std::lock_guard lock(impl_->mu);
+  auto dir = impl_->entry_dir(accepted.sha256);
+  auto meta = impl_->inspect_entry_locked(dir, accepted.sha256);
+  if (!meta || canonical_signed_manifest_json(meta->entry.manifest) !=
+                   canonical_signed_manifest_json(accepted))
+    throw Problem(ErrorCode::Invalid,
+                  "cached release changed before acceptance");
+  if (::unlink((dir / ".pending").c_str()) != 0 && errno != ENOENT)
+    throw Problem(ErrorCode::Io, "cannot mark cached release available");
+  sync_dir_best_effort(dir);
+}
+
 ReleaseChunk ReleaseCache::read_chunk(std::string_view sha256, uint64_t offset,
                                       size_t max_bytes) const {
   if (!is_lower_hex_string(sha256, 64))
@@ -1687,7 +1710,12 @@ ReleaseChunk ReleaseCache::read_chunk(std::string_view sha256, uint64_t offset,
   size_t clamped = std::min(max_bytes, kMaxReleaseChunkBytes);
   fs::path bin_path = impl_->entry_dir(sha256) / "side2d.bin";
 
-  Fd fd(::open(bin_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+  std::unique_lock lock(impl_->mu);
+  if (!impl_->available_locked(sha256))
+    throw Problem(ErrorCode::Missing, "release pending acceptance");
+  Fd fd(
+      ::open(bin_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+  lock.unlock();
   if (fd.fd < 0) {
     if (errno == ENOENT)
       throw Problem(ErrorCode::Missing, "cached release not found");
@@ -1820,7 +1848,8 @@ ReleaseManifest ReleaseCache::finalize_download(
     std::string_view sha256, uint64_t expected_size,
     std::string_view manifest_json, const TrustedReleaseKeys &trusted_keys,
     const HostReleaseCaps &host_caps, uint64_t now_ms,
-    const ReleaseTrustStore *trust_store, bool allow_same_seq) {
+    const ReleaseTrustStore *trust_store, bool allow_same_seq,
+    bool defer_publication) {
   if (!is_lower_hex_string(sha256, 64))
     throw Problem(ErrorCode::Invalid, "invalid download sha256");
 
@@ -1896,6 +1925,8 @@ ReleaseManifest ReleaseCache::finalize_download(
         throw Problem(ErrorCode::Io,
                       "move verified part into staging dir: " +
                           std::string(std::strerror(errno)));
+      if (defer_publication)
+        write_file_atomic(stage_dir / ".pending", "", 0600);
       write_file_atomic(stage_dir / "manifest.json", canonical, 0644);
       impl_->promote_staged_dir_locked(stage_dir,
                                        impl_->entry_dir(manifest.sha256));
@@ -1948,7 +1979,8 @@ std::optional<CachedRelease> ReleaseCache::latest_for(
     if (m.channel != channel || m.target_os != target_os ||
         m.target_arch != target_arch)
       continue;
-    if (trust_store && trust_store->is_quarantined(m.sha256))
+    if (!impl_->available_locked(m.sha256) ||
+        (trust_store && trust_store->is_quarantined(m.sha256)))
       continue;
     if (!best || m.release_seq > best->manifest.release_seq)
       best = std::move(meta.entry);

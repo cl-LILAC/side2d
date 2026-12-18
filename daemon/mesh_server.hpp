@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -67,20 +68,20 @@ struct MeshServerStores {
 
 // Connect to inviter's --mesh-listen over pinned mTLS 1.3 (verifying
 // expected_fingerprint BEFORE transmitting invite_id or secret).
-MeshJoinReply mesh_client_join(const HostIdentity &identity,
-                               const std::string &addr,
-                               const std::string &expected_fingerprint,
-                               const std::string &invite_id,
-                               const std::string &secret,
-                               const std::string &joiner_label,
-                               const std::vector<std::string> &joiner_endpoints,
-                               int timeout_ms = 5000);
+MeshJoinReply
+mesh_client_join(const HostIdentity &identity, const std::string &addr,
+                 const std::string &expected_fingerprint,
+                 const std::string &invite_id, const std::string &secret,
+                 const std::string &joiner_label,
+                 const std::vector<std::string> &joiner_endpoints,
+                 int timeout_ms = 5000, std::stop_token cancel = {});
 
 // Connect to a pinned peer's --mesh-listen over mTLS 1.3 and execute mesh.ping.
 MeshPingReply mesh_client_ping(const HostIdentity &identity,
                                const std::string &addr,
                                const std::string &expected_fingerprint,
-                               int timeout_ms = 5000);
+                               int timeout_ms = 5000,
+                               std::stop_token cancel = {});
 
 // Connect to a pinned peer over mTLS 1.3, query release.latest, verify manifest
 // BEFORE pulling any bytes, stream chunks via release.chunk into release_cache,
@@ -90,7 +91,8 @@ MeshReleasePullResult mesh_client_pull_release(
     const std::string &expected_fingerprint, const std::string &channel,
     const HostReleaseCaps &host_caps, const TrustedReleaseKeys &trusted_keys,
     const ReleaseTrustStore &trust_store, ReleaseCache &release_cache,
-    uint64_t wall_now_ms, bool allow_same_seq = false, int timeout_ms = 30000);
+    uint64_t wall_now_ms, bool allow_same_seq = false, int timeout_ms = 30000,
+    std::stop_token cancel = {});
 
 // Best-effort gossip notification of a newly published signed release manifest
 // to an active pinned peer over mTLS 1.3.
@@ -98,7 +100,8 @@ bool mesh_client_announce_release(const HostIdentity &identity,
                                   const std::string &addr,
                                   const std::string &expected_fingerprint,
                                   const std::string &manifest_json,
-                                  int timeout_ms = 2000);
+                                  int timeout_ms = 2000,
+                                  std::stop_token cancel = {});
 
 // Push a signed data-only config bundle to a pinned peer over mTLS 1.3.
 MeshConfigPushReply mesh_client_push_config(
@@ -108,10 +111,11 @@ MeshConfigPushReply mesh_client_push_config(
 
 // Pull the latest signed data-only config bundle for a namespace from a pinned
 // peer over mTLS 1.3.
-MeshConfigPullReply mesh_client_pull_config(
-    const HostIdentity &identity, const std::string &addr,
-    const std::string &expected_fingerprint, const std::string &ns,
-    int timeout_ms = 5000);
+MeshConfigPullReply
+mesh_client_pull_config(const HostIdentity &identity, const std::string &addr,
+                        const std::string &expected_fingerprint,
+                        const std::string &ns, int timeout_ms = 5000,
+                        std::stop_token cancel = {});
 
 // Epoll-driven mTLS 1.3 mesh listener (--mesh-listen <addr:port>).
 class MeshServer {

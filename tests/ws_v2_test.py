@@ -5,6 +5,7 @@ cursor/epoch resume, and FleetBind replay_gap continuity.
     python3 tests/ws_v2_test.py build/side2d
 """
 import base64
+from contextlib import closing, ExitStack
 import hashlib
 import json
 import os
@@ -284,6 +285,70 @@ def stop_daemon(proc):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=3)
+
+
+def test_mesh_progress(exe: str, root: Path):
+    """An outbound mesh wait must not pause other requests or terminal output."""
+    conf = root / "side2"
+    conf.mkdir(mode=0o700, parents=True)
+    env = dict(XDG_CONFIG_HOME=str(root), HOME=str(root))
+    subprocess.run([exe, "ctl", "release", "keygen", "--out-key", root / "key",
+                    "--out-pub", conf / "trusted_release_keys.pub",
+                    "--key-id", "test", "--json"], env={**os.environ, **env},
+                   capture_output=True, check=True, timeout=8)
+    with ExitStack() as cleanup:
+        p, _, path = start_daemon(exe, root, env_extra=env)
+        cleanup.callback(stop_daemon, p)
+
+        def open_client():
+            c = cleanup.enter_context(closing(UnixWsClient(path)))
+            assert c.recv_json()["type"] == "welcome"
+            return c
+
+        control = open_client()
+        shell = "stty -echo; echo READY; while read x; do echo OK-$x; done"
+        sid = control.call("terminal.create", dict(cwd=str(root), cols=80, rows=10,
+                           argv=["/bin/sh", "-c", shell]))["payload"]["session_id"]
+        assert control.call("terminal.attach", dict(session_id=sid, binary_frames=True))["ok"]
+        control.wait_binary(lambda f: "READY" in str(f))
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(2)
+            addr = "127.0.0.1:" + str(listener.getsockname()[1])
+            params = dict(addr=addr, fingerprint="ab" * 32)
+            for i, op in enumerate(("mesh.sync_release", "mesh.config_sync", "mesh.ping", "mesh.join")):
+                owner = open_client()
+                request = dict(params, type=op, id="pending", invite_id="test", secret="test")
+                owner.send_frame(1, json.dumps(request).encode())
+                with listener.accept()[0] as waiting:
+                    # Leave the test endpoint paused without a TLS reply.
+                    assert control.call("ping", timeout=1)["ok"]
+                    busy = control.call("mesh.ping", params, timeout=1)
+                    assert not busy["ok"] and "busy" in busy["error"]["message"], busy
+                    assert control.call("terminal.input", dict(session_id=sid, data=f"{i}\n"),
+                                        timeout=1)["ok"]
+                    control.wait_binary(lambda f: f"OK-{i}" in str(f), timeout=1)
+                    owner.close()
+                    other = open_client()
+                    waiting.settimeout(1)
+                    try:
+                        while waiting.recv(8192):
+                            pass
+                    except ConnectionResetError:
+                        pass
+                # A replacement connection must never receive the old reply.
+                end = time.monotonic() + 1
+                while True:
+                    other.send_frame(1, b'{"type":"mesh.ping","id":"new","addr":"bad","fingerprint":"bad"}')
+                    reply = other.recv_json(timeout=1)
+                    assert reply["id"] == "new" and not reply["ok"], reply
+                    if "busy" not in reply["error"]["message"]:
+                        break
+                    assert time.monotonic() < end
+                    time.sleep(.02)
+                other.close()
+        assert control.call("terminal.close", dict(session_id=sid, signal="SIGTERM"))["ok"]
 
 
 def test_handshake_and_framing(ws_sock: str):
@@ -1488,6 +1553,7 @@ def main():
 
         test_default_and_disabled_ws_unix(exe, root / "flags")
         test_scope_attenuation(exe, root / "scoped")
+        test_mesh_progress(exe, root / "mesh")
         test_fleet_replay_gap(exe, root / "fleet")
         test_owner_revision(exe, root / "stale")
         test_owner_revision(exe, root / "older", legacy=True)

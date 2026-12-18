@@ -1,4 +1,5 @@
 #include "daemon/search.hpp"
+#include "daemon/child_wait.hpp"
 #include <algorithm>
 #include <charconv>
 #include <fcntl.h>
@@ -22,10 +23,6 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 namespace {
-// Keep the main SIGCHLD reaper from racing pidfd acquisition. After that
-// point a deadline or a cancellation only signals this exact process.
-std::mutex reap_gate;
-
 std::string read_regular(const fs::path &path, size_t limit) {
   Fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
   struct stat st {};
@@ -105,10 +102,6 @@ std::optional<std::string> ripgrep(const std::string &root,
   return capture_command(args, limit, cancel);
 }
 } // namespace
-pid_t reap_child(int *status) {
-  std::lock_guard guard(reap_gate);
-  return waitpid(-1, status, WNOHANG);
-}
 
 // Use a pipe with a wall-clock and byte budget, including a child that produces
 // no output.
@@ -122,7 +115,7 @@ std::optional<std::string> capture_command(const char *const args[],
   posix_spawn_file_actions_adddup2(&act, out.fd, 1);
   posix_spawn_file_actions_addopen(&act, 2, "/dev/null", O_WRONLY, 0);
   pid_t pid;
-  std::unique_lock guard(reap_gate);
+  std::unique_lock guard(WorkerChild::gate);
   int rc = posix_spawnp(&pid, args[0], &act, nullptr, const_cast<char **>(args),
                         environ);
   posix_spawn_file_actions_destroy(&act);
