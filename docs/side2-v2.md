@@ -75,6 +75,26 @@ time out after 30 seconds. Idle TCP clients receive an empty Ping after
 `--ws-v2-idle-ping-ms` interval accepts 100 through 86400000 ms. Shorter
 intervals reduce the Pong deadline to at most one interval.
 
+### Read-only deployment check
+
+Run `side2ctl doctor --json` as the service user before and after each
+restart. It reports the running v2 listeners, optional store failures,
+recovery counts, active token lifetime counts (including v1-only
+credentials), and active and total mesh pins. A null field means unknown.
+A zero next expiry means no active token has a scheduled expiry. The
+v1 process check covers local bridges using the same executable and
+reports explicit compatibility flags. It cannot attest another binary
+or prove that a port negotiated TLS. Check the bridge startup address
+and verify the chain and each configured DNS or IP identity on both
+ports from the clients' routes. Confirm plaintext is rejected and a
+missing bearer receives HTTP 401 inside TLS before using a credential.
+
+The hub is trusted to authorize forwarded requests. Session IDs are
+local to an owner. A resource-filtered token needs a single explicit
+remote host for supported remote terminal operations. A matching
+session number on a different owner confers no access. The peer
+authenticates the hub and relies on that authorization decision.
+
 ## Requests and replies
 
 Use decimal strings for unsigned 64-bit IDs, generations, revisions, epochs

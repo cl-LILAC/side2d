@@ -1,6 +1,7 @@
 """Isolated TLS, parallel WS listener, idle liveness and revocation checks."""
 from pathlib import Path
 import os
+import json
 import socket
 import ssl
 import subprocess
@@ -175,6 +176,15 @@ def run(binary, root):
         bridge = subprocess.Popen([*bridge_args, f"{addr}:{secure}", "--fleet"],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         wait_for_tcp(secure)
+        report = subprocess.check_output(
+            [binary, "doctor", "--ws-socket", ws, "--json"], env=env,
+            timeout=10, text=True)
+        assert record["token"] not in report and legacy.read_text().strip() not in report
+        info = json.loads(report)
+        assert info["listeners"] == [{"address": f"{addr}:{port}", "tls": True}]
+        assert info["credentials"]["active"] >= 1 and info["mesh_pins"]["active"] == 0
+        assert info["recovery"]["pending"] == 0
+        assert info["v1_local_same_binary"]["matching_processes"] >= 1
         for tcp in (port, secure):
             with socket.create_connection((addr, tcp), timeout=2) as raw:
                 raw.sendall(b"GET /v1 HTTP/1.1\r\nHost: localhost\r\n\r\n")

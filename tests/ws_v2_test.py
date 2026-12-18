@@ -1341,6 +1341,11 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         denied = UnixWsClient(ws_hub, protocol="side2.v2",
                               extra_headers={"Authorization": "Bearer " + unbound["payload"]["token"]})
         denied.recv_json()
+        assert sid_hub == sid_peer
+        local = denied.call("terminal.attach", {"session_id": sid_hub, "binary_frames": True})
+        assert local["ok"] and local["payload"]["attached"]
+        snap = denied.wait_binary(lambda f: f["session_id"] == int(sid_hub))
+        assert "HUB_A_LOCAL_ONLY" in str(snap) and "PEER_B_READY" not in str(snap)
         result = denied.call("terminal.attach", {"host": "peer2", "session_id": sid_peer})
         assert not result["ok"] and result["error"]["code"] == "permission_denied"
         denied.close()

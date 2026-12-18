@@ -167,6 +167,7 @@ void usage() {
       "[--config-path PATH]\n"
       "  register-session <session_id> --harness <name> --external-id <id> "
       "[--cwd DIR]\n"
+      "  doctor [--json] [--ws-socket PATH]\n"
       "  recover-sessions [--status] [--session <id>] [--json]\n"
       "  fleet [list [--json] | reconnect <id>]\n"
       "  token issue <label> --scopes <csv> [--space <name-or-id>] "
@@ -415,7 +416,8 @@ std::pair<uint8_t, std::string> read_ws_frame(int fd, std::string &buf) {
 nlohmann::json ws_v2_call(const std::string &ws_sock_path,
                           const std::string &method,
                           const nlohmann::json &params,
-                          int timeout_sec = 30) {
+                          int timeout_sec = 30,
+                          nlohmann::json *welcome = nullptr) {
   Fd fd = connect_local(ws_sock_path);
   timeval tv{timeout_sec, 0};
   setsockopt(fd.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -473,6 +475,8 @@ nlohmann::json ws_v2_call(const std::string &ws_sock_path,
     if (op != 0x1)
       continue;
     auto msg = nlohmann::json::parse(payload);
+    if (welcome && msg.value("type", "") == "welcome")
+      *welcome = msg;
     if (msg.value("type", "") != "response")
       continue;
     if (!msg.contains("id") || msg["id"] != 1)
@@ -485,6 +489,96 @@ nlohmann::json ws_v2_call(const std::string &ws_sock_path,
     }
     return msg.value("payload", nlohmann::json::object());
   }
+}
+
+// V1 runs separately. Report only the explicit compatibility flags of
+// same-user bridges running this executable. Never print process arguments.
+nlohmann::json bridge_flags() {
+  namespace fs = std::filesystem;
+  unsigned bridges = 0, query = 0, cleartext = 0;
+  std::error_code ec;
+  fs::directory_iterator entries("/proc", ec);
+  if (ec)
+    return nullptr;
+  for (const auto &item : entries) {
+    auto proc = item.path();
+    auto name = proc.filename().string();
+    struct stat st {};
+    if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos ||
+        stat(proc.c_str(), &st) || st.st_uid != geteuid() ||
+        !fs::equivalent(proc / "exe", "/proc/self/exe", ec))
+      continue;
+    std::ifstream args(proc / "cmdline", std::ios::binary);
+    std::string arg;
+    std::getline(args, arg, '\0');
+    bool bridge = false, q = false, plain = false;
+    while (std::getline(args, arg, '\0')) {
+      if (arg == "ctl" && !bridge)
+        continue;
+      if (arg == "--socket" || arg == "--ws-socket" || arg == "--listen" ||
+          arg == "--token" || arg == "--token-file" || arg == "--peer" ||
+          arg == "--tls-cert" || arg == "--tls-key" || arg == "--state-dir") {
+        std::getline(args, arg, '\0');
+        continue;
+      }
+      if (!bridge && arg != "ws-serve")
+        break;
+      bridge = true;
+      q |= arg == "--allow-query-token";
+      plain |= arg == "--allow-cleartext-ws";
+    }
+    if (bridge) {
+      ++bridges;
+      query += q;
+      cleartext += plain;
+    }
+  }
+  return {{"matching_processes", bridges}, {"allow_query_token", query},
+          {"allow_cleartext_ws", cleartext}};
+}
+
+nlohmann::json doctor(const std::string &ws) {
+  using Json = nlohmann::json;
+  Json welcome;
+  auto recovery = ws_v2_call(ws, "workspace.recover_sessions",
+                             {{"dry_run", true}}, 5, &welcome);
+  Json out{{"listeners", welcome.value("listeners", Json(nullptr))},
+           {"unavailable", welcome.value("unavailable", Json::array())},
+           {"recovery", {{"mode", recovery.at("mode")},
+                         {"pending", recovery.at("pending").size()},
+                         {"failed", recovery.at("failed").size()},
+                         {"recovered", recovery.at("recovered").size()}}},
+           {"v1_local_same_binary", bridge_flags()},
+           {"credentials", nullptr}, {"mesh_pins", nullptr}};
+  // Missing authority or a disabled store means unknown, never a count of zero.
+  try {
+    auto tokens = ws_v2_call(ws, "token.list", Json::object(), 5);
+    unsigned active = 0, indefinite = 0, legacy = 0;
+    uint64_t next = 0;
+    for (const auto &t : tokens.at("tokens")) {
+      if (!t.at("active").get<bool>())
+        continue;
+      ++active;
+      legacy += t.at("v1_only").get<bool>();
+      auto end = t.at("expires_at_ms").get<uint64_t>();
+      if (!end)
+        ++indefinite;
+      else if (!next || end < next)
+        next = end;
+    }
+    out["credentials"] = {{"active", active}, {"no_expiry", indefinite},
+                          {"next_expiry_ms", next}, {"v1_only", legacy}};
+  } catch (const std::runtime_error &) {
+  }
+  try {
+    auto pins = ws_v2_call(ws, "mesh.list", Json::object(), 5);
+    unsigned active = 0;
+    for (const auto &p : pins.at("peers"))
+      active += p.at("active").get<bool>();
+    out["mesh_pins"] = {{"active", active}, {"total", pins.at("peers").size()}};
+  } catch (const std::runtime_error &) {
+  }
+  return out;
 }
 
 void validate_mcp_profile(std::string_view profile) {
@@ -1334,6 +1428,21 @@ int main(int argc, char **argv) {
         return 0;
       }
       usage();
+    }
+    if (cmd == "doctor") {
+      auto ws = derive_ws_unix_path(path, ws_sock_override);
+      bool compact = false;
+      while (i < argc) {
+        std::string a = argv[i++];
+        if (a == "--json")
+          compact = true;
+        else if (a == "--ws-socket" && i < argc)
+          ws = argv[i++];
+        else
+          throw std::runtime_error("unknown doctor option");
+      }
+      std::cout << doctor(ws).dump(compact ? -1 : 2) << '\n';
+      return 0;
     }
     if (cmd == "recover-sessions") {
       std::string ws_sock = derive_ws_unix_path(path, ws_sock_override);

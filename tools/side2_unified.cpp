@@ -32,7 +32,7 @@ void print_help() {
       << "  side2d ui [launch] [--tui]       Launch console TUI (alias for tui)\n"
       << "  side2d ctl <subcmd> ...          Run CLI / MCP / SSH bridge\n"
       << "  side2d connect | mcp | status | space | tab | shell | run | read | send | "
-         "interrupt | register-session | token | mesh | release | config | ws-serve\n\n"
+         "interrupt | register-session | doctor | token | mesh | release | config | ws-serve\n\n"
       << "Symlink aliases:\n"
       << "  side2 [opts...]                  Launches console TUI directly\n"
       << "  side2ctl <subcmd> ...            Runs CLI directly\n";
@@ -77,7 +77,7 @@ bool is_ctl_subcmd(std::string_view s) {
          s == "report-agent" || s == "wait" || s == "hook-install" ||
          s == "mcp-install" || s == "term-list" || s == "term-new" ||
          s == "buf-list" || s == "buf-open" || s == "ws-serve" ||
-         s == "token" || s == "mesh" || s == "release" || s == "config";
+         s == "doctor" || s == "token" || s == "mesh" || s == "release" || s == "config";
 }
 } // namespace
 
