@@ -803,6 +803,12 @@ std::unique_ptr<HeldTerminal>
 HeldTerminal::spawn_held(SessionId id, const TerminalCreate &args, DaemonId did,
                          const std::string &daemon_sock,
                          const std::string &holders_dir) {
+  return await_holder(id, launch_holder(id, args, did, daemon_sock, holders_dir));
+}
+
+std::string HeldTerminal::launch_holder(
+    SessionId id, const TerminalCreate &args, DaemonId did,
+    const std::string &daemon_sock, const std::string &holders_dir) {
   private_directory(holders_dir);
   std::string sock_path =
       holders_dir + "/term-" + std::to_string(id.value) + ".sock";
@@ -859,10 +865,15 @@ HeldTerminal::spawn_held(SessionId id, const TerminalCreate &args, DaemonId did,
   while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {
   }
 
+  return sock_path;
+}
+
+std::unique_ptr<HeldTerminal>
+HeldTerminal::await_holder(SessionId id, const std::string &sock_path) {
   // Wait up to 2.5s for holder socket to bind & listen
   auto addr = address(sock_path);
   for (int attempt = 0; attempt < 500; ++attempt) {
-    Fd s(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    Fd s(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
     if (s.fd >= 0 && connect(s.fd, (sockaddr *)&addr, sizeof addr) == 0) {
       return std::make_unique<HeldTerminal>(id, std::move(s), sock_path,
                                             kSpawnHandshakeTimeoutMs);

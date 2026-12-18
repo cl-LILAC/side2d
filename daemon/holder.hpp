@@ -63,6 +63,11 @@ public:
   ~HeldTerminal();
   HeldTerminal(const HeldTerminal &) = delete;
 
+  static std::string launch_holder(SessionId id, const TerminalCreate &args,
+                                   DaemonId did, const std::string &daemon_sock,
+                                   const std::string &holders_dir);
+  static std::unique_ptr<HeldTerminal>
+  await_holder(SessionId id, const std::string &socket_path);
   static std::unique_ptr<HeldTerminal>
   spawn_held(SessionId id, const TerminalCreate &args, DaemonId did,
              const std::string &daemon_sock, const std::string &holders_dir);

@@ -504,6 +504,15 @@ class Server {
   std::map<SessionId, PendingHolder> late_holders;
   SessionId adopting{};
   std::future<HolderResult> adoption;
+  struct PendingCreation {
+    SessionId sid;
+    std::string cwd, socket;
+    int client_fd;
+    uint64_t cookie;
+    HeldTerminal::RpcReply reply;
+    std::future<std::unique_ptr<HeldTerminal>> ready;
+  };
+  std::deque<PendingCreation> launching;
   std::deque<SessionId> reconnect_queue;
   std::map<SessionId, std::future<HolderResult>> reconnecting;
   std::vector<SessionRecoveryRecord> recovered_sessions;
@@ -1291,7 +1300,81 @@ class Server {
     }
     arm(t);
   }
-  bool dispatch_async_holder(Message &message, HeldTerminal::RpcReply respond) {
+  TerminalCreated register_created(SessionId sid, const std::string &cwd,
+                                   std::unique_ptr<HeldTerminal> obj,
+                                   Client *client) {
+    auto &t = *obj;
+    watch(t.fd.fd, EPOLLIN, EPOLL_CTL_ADD);
+    masters.emplace(t.fd.fd, sid);
+    terminals.emplace(sid, std::move(obj));
+    probes[sid].launch_cwd = cwd;
+    auto initial = t.attach({});
+    if (client) {
+      client->attached.insert(sid);
+      client->last_sent[sid] = initial.generation;
+    }
+    emit(TerminalStatusUpdate{sid, false, false, t.summary.alive,
+                              t.summary.exit_status});
+    emit(TerminalLifecycleEvent{sid, TerminalLifecycleKind::Created, -1,
+                                store.workspace().workspace_rev, "created"});
+    publish_agent(t);
+    return TerminalCreated{sid, std::move(initial)};
+  }
+  void poll_creations() {
+    using namespace std::chrono_literals;
+    for (auto it = launching.begin(); it != launching.end();) {
+      if (it->ready.wait_for(0ms) != std::future_status::ready) {
+        ++it;
+        continue;
+      }
+      auto job = std::move(*it);
+      it = launching.erase(it);
+      auto owner = clients.find(job.client_fd);
+      Client *attach = owner != clients.end() &&
+                               owner->second.cookie == job.cookie &&
+                               !owner->second.drop && !owner->second.fleet_bound
+                           ? &owner->second : nullptr;
+      Message result;
+      try {
+        result = register_created(job.sid, job.cwd, job.ready.get(), attach);
+      } catch (const std::exception &) {
+        // An accepted creation may already own a live shell. Reconcile its
+        // original socket if it appears late. Never submit a second launch.
+        if (!terminals.contains(job.sid))
+          late_holders.emplace(job.sid, PendingHolder{
+              job.socket, "creation handshake failed", now_ms() + 250});
+        result = ErrorResponse{ErrorCode::Io, "holder creation not confirmed"};
+      }
+      job.reply(std::move(result));
+    }
+  }
+  bool dispatch_async_holder(Message &message, HeldTerminal::RpcReply respond,
+                             Client *client = nullptr) {
+    if (auto *create = std::get_if<TerminalCreate>(&message); create && use_holders) {
+      if (launching.size() >= 4 ||
+          terminals.size() + late_holders.size() + launching.size() >= 128)
+        throw Problem(ErrorCode::Limit, "terminal creation limit reached");
+      SessionId sid{store.allocate_session_id()};
+      // Fork and reap the short-lived launcher on the owning thread. Only
+      // the wait for the detached holder uses the worker. Reserve a worker
+      // before launching so thread exhaustion cannot strand a new session.
+      // Destroy the promise first on a launch exception so the waiting
+      // future always observes a value or a broken promise before join.
+      std::future<std::unique_ptr<HeldTerminal>> ready;
+      std::promise<std::string> socket;
+      ready = std::async(std::launch::async,
+          [sid, input = socket.get_future()]() mutable {
+            return HeldTerminal::await_holder(sid, input.get());
+          });
+      auto sock = HeldTerminal::launch_holder(sid, *create, id, path,
+                                               state_dir + "/holders");
+      socket.set_value(sock);
+      launching.push_back({sid, create->cwd, std::move(sock),
+                           client ? client->socket.fd : -1,
+                           client ? client->cookie : 0,
+                           std::move(respond), std::move(ready)});
+      return true;
+    }
     auto start_on = [&](SessionId sid, Message req,
                         HeldTerminal::RpcReply cb) -> bool {
       auto &t = term(sid);
@@ -1479,7 +1562,7 @@ class Server {
           else if constexpr (std::is_same_v<T, WorkspaceSearch>)
             return search.run(m, store, list());
           else if constexpr (std::is_same_v<T, TerminalCreate>) {
-            if (terminals.size() + late_holders.size() >= 128)
+            if (terminals.size() + late_holders.size() + launching.size() >= 128)
               throw Problem(ErrorCode::Limit, "terminal limit reached");
             SessionId sid{store.allocate_session_id()};
             std::unique_ptr<HeldTerminal> obj;
@@ -1489,20 +1572,9 @@ class Server {
             else
               obj = std::make_unique<HeldTerminal>(
                   std::make_unique<Terminal>(sid, m, id, path));
-            auto &t = *obj;
-            watch(t.fd.fd, EPOLLIN, EPOLL_CTL_ADD);
-            masters.emplace(t.fd.fd, sid);
-            terminals.emplace(sid, std::move(obj));
-            probes[sid].launch_cwd = m.cwd;
-            auto initial = t.attach({});
-            c.attached.insert(sid);
-            c.last_sent[sid] = initial.generation;
-            emit(TerminalStatusUpdate{sid, false, false, true, -1});
-            emit(TerminalLifecycleEvent{sid, TerminalLifecycleKind::Created, -1,
-                                        store.workspace().workspace_rev,
-                                        "created"});
-            publish_agent(t);
-            return TerminalCreated{sid, std::move(initial)};
+            // Nested workspace edits keep their revision check and commit
+            // serialized. Direct UDS and WS creates use dispatch_async_holder.
+            return register_created(sid, m.cwd, std::move(obj), &c);
           } else if constexpr (std::is_same_v<T, TerminalBlocksRead>) {
             auto &t = term(m.session_id);
             auto out = with_holder_rpc(t, [&] { return t.blocks(m.max_blocks); });
@@ -2196,7 +2268,7 @@ class Server {
           }
           if (c.ready && lsp->request(packet.message, respond))
             continue;
-          if (c.ready && dispatch_async_holder(packet.message, respond)) {
+          if (c.ready && dispatch_async_holder(packet.message, respond, &c)) {
             const auto &op = classify_message(packet.message);
             if (op.kind != OpKind::Read)
               audit_ipc(c.caller, op.name, format_scopes(op.required_scopes),
@@ -2525,7 +2597,7 @@ class Server {
         return record_failure("preserved holder socket exists on disk",
                               rec.cwd);
     }
-    if (terminals.size() + late_holders.size() >= 128)
+    if (terminals.size() + late_holders.size() + launching.size() >= 128)
       return record_failure("terminal limit reached", rec.cwd);
 
     auto argv = build_resume_argv(rec.harness, rec.external_session_id);
@@ -3370,6 +3442,11 @@ public:
                             : int(std::min<uint64_t>(rpc_soonest - now, 1000));
           timeout = timeout < 0 ? wait_ms : std::min(timeout, wait_ms);
         }
+      }
+      if (!launching.empty()) {
+        isolate("holder creation", [&] { poll_creations(); });
+        if (!launching.empty())
+          timeout = timeout < 0 ? 5 : std::min(timeout, 5);
       }
       if (!file_queries.empty()) {
         isolate("file search", [&] { poll_file_queries(); });

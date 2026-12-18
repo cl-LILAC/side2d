@@ -2928,6 +2928,34 @@ void holder_auto_reconnect(Fixture &f) {
   check(std::holds_alternative<ScrollbackRows>(scroll_resp.message),
         "paused holder scrollback completed after resume");
 
+  // A busy socket lock makes just the next detached launch miss its bind.
+  // A client and a live session must continue making progress during the wait.
+  {
+    auto reserved = f.root + "/state/holders/term-" +
+                    std::to_string(sid.value + 1) + ".sock.lock";
+    Fd reservation = lock_file(reserved);
+    Client blocked(f.socket);
+    send_packet(blocked.fd.fd, {{++blocked.seq}, TerminalCreate{
+        80, 14, f.root, {"/bin/true"}}});
+    std::this_thread::sleep_for(60ms);
+    t0 = std::chrono::steady_clock::now();
+    (void)other.call<BufferListing>(BufferList{});
+    c.call<Ack>(TerminalInputBytes{sid, "printf 'DURING_%s\\n' CREATE\n"});
+    see(c, "DURING_CREATE");
+    auto duration = std::chrono::steady_clock::now() - t0;
+    check(duration < 200ms, "client and PTY responsive during failed creation");
+    std::cerr << "Independent IPC and PTY during stalled holder creation: "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(duration).count()
+              << " ms\n";
+    Packet answer;
+    do {
+      answer = receive_packet(blocked.fd.fd);
+    } while (answer.request_id.value == 0);
+    check(answer.request_id.value == blocked.seq &&
+          std::holds_alternative<ErrorResponse>(answer.message),
+          "failed creation must not be acknowledged");
+  }
+
   // 2. Kill the holder process itself; side2d must transition the session to
   // exited instead of reporting it alive with failing holder RPCs, and reject
   // input on the exited terminal.
