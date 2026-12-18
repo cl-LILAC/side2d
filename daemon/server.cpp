@@ -1350,7 +1350,7 @@ class Server {
     }
   }
   bool dispatch_async_holder(Message &message, HeldTerminal::RpcReply respond,
-                             Client *client = nullptr) {
+                             Client *client = nullptr, uint64_t deadline = 0) {
     if (auto *create = std::get_if<TerminalCreate>(&message); create && use_holders) {
       if (launching.size() >= 4 ||
           terminals.size() + late_holders.size() + launching.size() >= 128)
@@ -1383,7 +1383,8 @@ class Server {
         return false;
       require_connection(t);
       int before_fd = t.fd.fd;
-      t.start_rpc(std::move(req), now_ms() + 2500, std::move(cb));
+      t.start_rpc(std::move(req), deadline ? deadline : now_ms() + 2500,
+                  std::move(cb));
       if (t.fd.fd < 0) {
         masters.erase(before_fd);
         try_reconnect_holder(t);
@@ -2888,6 +2889,19 @@ public:
     lsp = std::make_unique<Lsp>(store, loop.fd, std::move(commands),
                                 [this](auto &d) { emit(d); });
     McpHostOps host_ops;
+    host_ops.async_terminal_read = [this](Message &req, uint64_t due,
+                                          HeldTerminal::RpcReply reply) {
+      return dispatch_async_holder(req, std::move(reply), nullptr, due);
+    };
+    host_ops.active_caller = [this](uint64_t owner,
+                                    const CallerContext &caller) {
+      for (const auto &[fd, c] : clients)
+        if (c.cookie == owner)
+          return !c.drop && c.caller.token_id == caller.token_id &&
+                 (caller.token_id.empty() ||
+                  auth_store.is_token_active(caller.token_id, wall_now_ms()));
+      return false;
+    };
     host_ops.create_space = [this](const SpaceCreate &req, bool focus) {
       auto s = store.space_create(req, focus);
       emit(WorkspaceStateUpdated{store.workspace()});

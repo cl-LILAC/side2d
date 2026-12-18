@@ -909,7 +909,7 @@ HeldTerminal::reconnect_held(SessionId id, const std::string &sock_path,
 Message HeldTerminal::sync_rpc(const Message &req, uint64_t deadline_ms) {
   if (fd.fd < 0)
     throw Problem(ErrorCode::Io, "holder disconnected");
-  // A nested MCP read or missing transcript cwd can reach this fallback.
+  // A missing transcript cwd or nested workspace edit can reach this fallback.
   // Share one short budget across the entire exchange, including pushes.
   if (!deadline_ms)
     deadline_ms = holder_now_ms() + 40;

@@ -14,6 +14,11 @@ struct McpConstraints {
   std::vector<std::string> allowed_hosts;
 };
 struct McpHostOps {
+  // Return false for an in-process terminal. The supplied deadline covers
+  // all reads for a single tool invocation.
+  std::function<bool(Message &, uint64_t, std::function<void(Message)>)>
+      async_terminal_read;
+  std::function<bool(uint64_t, const CallerContext &)> active_caller;
   std::function<SpaceState(const SpaceCreate &, bool focus)> create_space;
   std::function<TabState(const TabCreate &, bool focus)> create_tab;
   std::function<FleetPeersListing()> list_fleet_peers;
@@ -28,6 +33,22 @@ class Mcp {
   using Emit = std::function<void(Message)>;
   using Send = std::function<void(SessionId, std::string, bool, uint64_t)>;
   using Reply = std::function<void(Message)>;
+  struct TerminalRead {
+    uint64_t owner, deadline;
+    Json rpc_id;
+    CallerContext caller;
+    McpConstraints constraints;
+    Reply reply;
+    SessionId sid;
+    uint32_t rows;
+    enum Step { Start, Count, History, Blocks } step{Start};
+    std::vector<Row> scrollback;
+  };
+  uint64_t next_read{};
+  std::map<uint64_t, TerminalRead> reads;
+  void read_step(uint64_t key, Message);
+  void check_session_access(SessionId sid, std::string_view action,
+                            const CallerContext &, const McpConstraints &);
   struct Pending {
     PromptOpened prompt;
     uint64_t owner;

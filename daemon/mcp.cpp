@@ -5,6 +5,7 @@
 #include "shared/workspace_util.hpp"
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdlib>
@@ -450,6 +451,23 @@ McpResponse response(const Json &id, const Json &data, bool error = false) {
       Json{{"jsonrpc", "2.0"}, {"id", id}, {error ? "error" : "result", data}}
           .dump()};
 }
+McpResponse tool_error(const Json &id, const std::exception &e) {
+  auto p = dynamic_cast<const Problem *>(&e);
+  auto pd = dynamic_cast<const PermissionDenied *>(&e);
+  std::string_view msg = e.what();
+  bool denied = pd != nullptr || msg == "permission_denied" ||
+                msg.starts_with("permission_denied:");
+  auto code = denied ? "permission_denied"
+              : (p && p->code == ErrorCode::RevisionConflict)
+                  ? "revision_conflict"
+                  : "tool_error";
+  return response(id, result({{"error", code}, {"message", e.what()}}, true));
+}
+uint64_t read_now_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
 Json prompt_json(const PromptOpened &p) {
   return {{"daemon_id", std::to_string(p.daemon_id.value)},
           {"session_id", p.session_id.value},
@@ -795,22 +813,100 @@ Json Mcp::access(std::string_view op, const Json &arg) {
   }
   return values;
 }
+void Mcp::check_session_access(SessionId sid, std::string_view action,
+                               const CallerContext &caller,
+                               const McpConstraints &constraints) {
+  if (!is_session_allowed(caller, constraints, sid.value))
+    throw PermissionDenied("permission_denied: " + std::string(action) +
+                           " denied for session " + std::to_string(sid.value));
+  if (has_space_constraint(caller, constraints)) {
+    auto ws = std::get<WorkspaceState>(call(WorkspaceGet{}));
+    auto loc = find_session_loc(ws, sid);
+    if (!loc ||
+        !is_space_allowed(caller, constraints, loc->tab->space_id.value))
+      throw PermissionDenied("permission_denied: " + std::string(action) +
+                             " denied outside allowed spaces");
+  }
+}
+
+// A held terminal needs a row count, the tail of scrollback, and the recent
+// command blocks. Only keep one holder RPC outstanding per tool call. The
+// screen itself is a snapshot from the daemon's local frame cache.
+void Mcp::read_step(uint64_t key, Message previous) {
+  auto it = reads.find(key);
+  if (it == reads.end())
+    return; // Cancelled or disconnected.
+  auto &r = it->second;
+  McpResponse out;
+  try {
+    for (;;) {
+      if (host_ops.active_caller && !host_ops.active_caller(r.owner, r.caller))
+        throw PermissionDenied("permission_denied: inactive terminal reader");
+      if (read_now_ms() >= r.deadline)
+        throw Problem(ErrorCode::Io, "holder rpc timeout");
+      if (auto *err = std::get_if<ErrorResponse>(&previous))
+        throw Problem(err->code, err->message);
+      if (auto *blocks = std::get_if<TerminalBlocks>(&previous)) {
+        if (r.step != TerminalRead::Blocks || blocks->session_id != r.sid)
+          throw Problem(ErrorCode::Io, "mismatched terminal block response");
+        check_session_access(r.sid, "side2_terminal_read", r.caller,
+                             r.constraints);
+        auto screen = std::get<TerminalFrame>(call(TerminalAttach{r.sid, {}}));
+        Json visible = array(), scroll = array(), commands = array();
+        for (const auto &row : screen.changed)
+          visible.push_back(row_text(row));
+        for (const auto &row : r.scrollback)
+          scroll.push_back(row_text(row));
+        for (const auto &cmd : blocks->blocks)
+          commands.push_back(
+              {{"complete", cmd.complete},
+               {"exit_code",
+                cmd.has_exit_code ? Json(cmd.exit_code) : Json(nullptr)},
+               {"row", cmd.command_row_hint}});
+        out = response(r.rpc_id, result({{"session_id", r.sid.value},
+                                         {"visible_lines", visible},
+                                         {"scrollback", scroll},
+                                         {"blocks", commands}}));
+        break;
+      }
+      Message next = TerminalScrollbackRead{r.sid, 0, 1};
+      if (auto *rows = std::get_if<ScrollbackRows>(&previous)) {
+        if (rows->session_id != r.sid ||
+            (r.step != TerminalRead::Count && r.step != TerminalRead::History))
+          throw Problem(ErrorCode::Io, "mismatched scrollback response");
+        if (r.step == TerminalRead::Count) {
+          auto start = rows->total > r.rows ? rows->total - r.rows : 0;
+          next = TerminalScrollbackRead{r.sid, uint32_t(start), r.rows};
+          r.step = TerminalRead::History;
+        } else {
+          r.scrollback = std::move(rows->rows);
+          next = TerminalBlocksRead{r.sid, 64};
+          r.step = TerminalRead::Blocks;
+        }
+      } else if (std::holds_alternative<Ack>(previous) &&
+                 r.step == TerminalRead::Start) {
+        r.step = TerminalRead::Count;
+      } else {
+        throw Problem(ErrorCode::Io, "unexpected terminal response");
+      }
+      if (host_ops.async_terminal_read &&
+          host_ops.async_terminal_read(
+              next, r.deadline,
+              [this, key](Message reply) { read_step(key, std::move(reply)); }))
+        return;
+      // Only local, in-process terminals take this path.
+      previous = call(std::move(next));
+    }
+  } catch (const std::exception &e) {
+    out = tool_error(r.rpc_id, e);
+  }
+  auto reply = std::move(r.reply);
+  reads.erase(it);
+  reply(std::move(out));
+}
+
 Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
                const CallerContext &caller, const McpConstraints &constraints) {
-  auto check_session_access = [&](SessionId sid, std::string_view action) {
-    if (!is_session_allowed(caller, constraints, sid.value))
-      throw PermissionDenied("permission_denied: " + std::string(action) +
-                             " denied for session " +
-                             std::to_string(sid.value));
-    if (has_space_constraint(caller, constraints)) {
-      auto ws = std::get<WorkspaceState>(call(WorkspaceGet{}));
-      auto loc = find_session_loc(ws, sid);
-      if (!loc ||
-          !is_space_allowed(caller, constraints, loc->tab->space_id.value))
-        throw PermissionDenied("permission_denied: " + std::string(action) +
-                               " denied outside allowed spaces");
-    }
-  };
   BufferId id{a.value("buffer_id", context.buffer_id.value)};
   if (name == "side2_fleet_status") {
     return fleet_directory_json(caller, constraints);
@@ -930,34 +1026,6 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
     emit(annotations(id));
     return {{"count", items.size()}};
   }
-  if (name == "side2_terminal_read") {
-    require_scope(caller, Scope::TermRead, name);
-    if (!allow_terminal)
-      throw PermissionDenied("permission_denied: terminal read disabled by daemon");
-    SessionId sid{a.at("session_id")};
-    check_session_access(sid, name);
-    auto n = std::clamp(a.value("max_rows", 32u), 1u, 128u);
-    auto screen = std::get<TerminalFrame>(call(TerminalAttach{sid, {}}));
-    auto count =
-        std::get<ScrollbackRows>(call(TerminalScrollbackRead{sid, 0, 1})).total;
-    auto history = std::get<ScrollbackRows>(call(
-        TerminalScrollbackRead{sid, uint32_t(count > n ? count - n : 0), n}));
-    auto commands = std::get<TerminalBlocks>(call(TerminalBlocksRead{sid, 64}));
-    Json visible = array(), scroll = array(), blocks = array();
-    for (auto &r : screen.changed)
-      visible.push_back(row_text(r));
-    for (auto &r : history.rows)
-      scroll.push_back(row_text(r));
-    for (auto &c : commands.blocks)
-      blocks.push_back(
-          {{"complete", c.complete},
-           {"exit_code", c.has_exit_code ? Json(c.exit_code) : Json(nullptr)},
-           {"row", c.command_row_hint}});
-    return {{"session_id", sid.value},
-            {"visible_lines", visible},
-            {"scrollback", scroll},
-            {"blocks", blocks}};
-  }
   if (name == "side2_list_terminals") {
     require_scope(caller, Scope::TermMeta, name);
     auto list = std::get<TerminalListing>(call(TerminalList{}));
@@ -1054,7 +1122,7 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
     SessionId sid{a.at("session_id").get<uint64_t>()};
     if (!sid.value)
       throw Problem(ErrorCode::Invalid, "missing session_id");
-    check_session_access(sid, name);
+    check_session_access(sid, name, caller, constraints);
     std::string text = a.at("text").get<std::string>();
     if (!valid_utf8(text) || text.size() > 65536)
       throw Problem(ErrorCode::Invalid, "invalid or oversized terminal text");
@@ -1102,7 +1170,7 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
     SessionId sid{a.value("session_id", default_sid)};
     if (!sid.value)
       throw Problem(ErrorCode::Invalid, "missing session_id");
-    check_session_access(sid, name);
+    check_session_access(sid, name, caller, constraints);
     call(TerminalSessionRegister{sid, a.at("harness"),
                                  a.at("external_session_id"),
                                  a.value("cwd", std::string())});
@@ -1654,7 +1722,7 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
     std::string new_name = trim_str(a.value("name", std::string()));
     if (!sid)
       throw Problem(ErrorCode::Invalid, "session_id must be positive");
-    check_session_access(SessionId{sid}, name);
+    check_session_access(SessionId{sid}, name, caller, constraints);
     if (new_name.size() > 256 || !valid_utf8(new_name))
       throw Problem(ErrorCode::Invalid, "invalid terminal name");
     call(TerminalRename{SessionId{sid}, new_name});
@@ -1708,6 +1776,8 @@ PromptResult Mcp::answer(const PromptAnswer &a) {
   return answered.at(a.prompt_id).result;
 }
 void Mcp::disconnected(uint64_t owner) {
+  std::erase_if(reads,
+                [owner](const auto &p) { return p.second.owner == owner; });
   std::vector<uint64_t> ids;
   for (auto &[id, p] : pending)
     if (p.owner == owner)
@@ -1739,6 +1809,21 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const CallerContext &caller,
     auto params = j.value("params", object());
     if (!j.contains("id")) {
       if (method == "notifications/cancelled" && params.contains("requestId")) {
+        // Retire the bridge's in-flight request even when no holder reply
+        // has arrived yet. A late reply finds no corresponding read.
+        for (auto it = reads.begin(); it != reads.end(); ++it) {
+          if (it->second.owner == owner &&
+              it->second.rpc_id == params["requestId"]) {
+            auto cancelled = std::move(it->second);
+            reads.erase(it);
+            cancelled.reply(
+                response(cancelled.rpc_id,
+                         result({{"error", "cancelled"},
+                                 {"message", "terminal read cancelled"}},
+                                true)));
+            break;
+          }
+        }
         for (auto &[key, p] : pending)
           if (p.owner == owner && p.rpc_id == params["requestId"]) {
             finish(key, "cancelled", -1, "");
@@ -1921,6 +2006,30 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const CallerContext &caller,
         emit(p);
         return;
       }
+      if (name == "side2_terminal_read") {
+        require_scope(caller, Scope::TermRead, name);
+        if (!allow_terminal)
+          throw PermissionDenied(
+              "permission_denied: terminal read disabled by daemon");
+        SessionId sid{args.at("session_id")};
+        check_session_access(sid, name, caller, constraints);
+        auto n = std::clamp(args.value("max_rows", 32u), 1u, 128u);
+        if (reads.size() >= 128)
+          throw Problem(ErrorCode::Limit, "too many pending terminal reads");
+        auto key = ++next_read;
+        reads.emplace(key, TerminalRead{owner,
+                                        read_now_ms() + 2500,
+                                        id,
+                                        caller,
+                                        constraints,
+                                        reply,
+                                        sid,
+                                        n,
+                                        TerminalRead::Start,
+                                        {}});
+        read_step(key, Ack{});
+        return;
+      }
       data = result(tool(name, args, caller_sid, caller, constraints));
     } else {
       reply(response(id, {{"code", -32601}, {"message", "Method not found"}},
@@ -1933,17 +2042,7 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const CallerContext &caller,
                    true));
   } catch (const std::exception &e) {
     if (tool_call) {
-      auto p = dynamic_cast<const Problem *>(&e);
-      auto pd = dynamic_cast<const PermissionDenied *>(&e);
-      std::string_view msg = e.what();
-      bool denied = pd != nullptr || msg == "permission_denied" ||
-                    msg.starts_with("permission_denied:");
-      auto code = denied ? "permission_denied"
-                  : (p && p->code == ErrorCode::RevisionConflict)
-                      ? "revision_conflict"
-                      : "tool_error";
-      reply(
-          response(id, result({{"error", code}, {"message", e.what()}}, true)));
+      reply(tool_error(id, e));
     } else
       reply(response(id, {{"code", -32602}, {"message", e.what()}}, true));
   }

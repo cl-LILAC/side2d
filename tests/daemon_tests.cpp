@@ -2928,6 +2928,59 @@ void holder_auto_reconnect(Fixture &f) {
   check(std::holds_alternative<ScrollbackRows>(scroll_resp.message),
         "paused holder scrollback completed after resume");
 
+  // On one IPC connection a request following an MCP terminal read can
+  // finish while the holder is stopped. The read itself resumes normally.
+  {
+    Client bridge(f.socket);
+    auto request =
+        R"({"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"side2_terminal_read","arguments":{"session_id":)" +
+        std::to_string(sid.value) + "}}}";
+    check(kill(holder_pid, SIGSTOP) == 0, "pause MCP target");
+    struct Resume {
+      pid_t pid;
+      ~Resume() { kill(pid, SIGCONT); }
+    } resume{holder_pid};
+    auto read_seq = ++bridge.seq;
+    send_packet(bridge.fd.fd, {{read_seq}, McpRequest{request}});
+    auto next_seq = ++bridge.seq;
+    send_packet(bridge.fd.fd, {{next_seq}, BufferList{}});
+    auto receive_reply = [&] {
+      Packet packet;
+      do {
+        packet = receive_packet(bridge.fd.fd);
+      } while (!packet.request_id.value);
+      return packet;
+    };
+    auto first = receive_reply();
+    auto cancel_request = request;
+    cancel_request.replace(request.find("71"), 2, "72");
+    auto cancelled_seq = ++bridge.seq;
+    send_packet(bridge.fd.fd, {{cancelled_seq}, McpRequest{cancel_request}});
+    auto notify_seq = ++bridge.seq;
+    send_packet(
+        bridge.fd.fd,
+        {{notify_seq},
+         McpRequest{
+             R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":72}})"}});
+    auto cancelled = receive_reply();
+    auto *cancelled_read = std::get_if<McpResponse>(&cancelled.message);
+    check(cancelled.request_id.value == cancelled_seq && cancelled_read &&
+              cancelled_read->json.find("cancelled") != std::string::npos,
+          "cancelled read settled before the paused holder resumed");
+    check(receive_reply().request_id.value == notify_seq,
+          "cancellation acknowledged");
+    check(kill(holder_pid, SIGCONT) == 0, "unpause MCP target");
+    check(first.request_id.value == next_seq &&
+              std::holds_alternative<BufferListing>(first.message),
+          "buffer listing overtook paused MCP read");
+    auto next = receive_reply();
+    auto *mcp = std::get_if<McpResponse>(&next.message);
+    check(next.request_id.value == read_seq && mcp &&
+              mcp->json.find("\"isError\":false") != std::string::npos &&
+              mcp->json.find("RECONN_ALIVE") != std::string::npos,
+          "MCP read returned the screen after the holder resumed");
+  }
+
   // A busy socket lock makes just the next detached launch miss its bind.
   // A client and a live session must continue making progress during the wait.
   {
@@ -4020,7 +4073,10 @@ int main(int argc, char **argv) {
                   suite == "holder_recovery_nondestructive" ||
                   suite == "holder_write_no_replay",
               suite == "config_sync" || suite == "codec" ||
-                  suite == "indicators_and_resume" || suite == "wire_v5");
+                  suite == "indicators_and_resume" || suite == "wire_v5",
+              suite == "holder_auto_reconnect"
+                  ? std::vector<std::string>{"--allow-mcp-terminal-read"}
+                  : std::vector<std::string>{});
     if (suite == "lsp")
       lsp(f);
     else if (suite == "proposals_and_disk")
