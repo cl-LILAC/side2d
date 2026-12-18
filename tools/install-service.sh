@@ -14,7 +14,7 @@
 #
 # Usage:
 #   ./tools/install-service.sh                    # install release + symlinks + enable units
-#   ./tools/install-service.sh --switch           # stop any manual daemon & start/restart services
+#   ./tools/install-service.sh --switch           # switch the user service on its exact socket
 #   ./tools/install-service.sh --release-id <id>  # override release directory ID (default: short sha256)
 #   ./tools/install-service.sh --no-systemd       # install release + symlinks only (skip systemd)
 #   ./tools/install-service.sh --with-mcp         # also install MCP config for agy/claude/codex
@@ -103,33 +103,159 @@ CURRENT_LINK="$RELEASE_ROOT/current"
 LAST_GOOD_FILE="$RELEASE_ROOT/last_good"
 NEW_TARGET="releases/$RELEASE_ID"
 
-mkdir -p "$RELEASE_DIR" "$PREFIX_BIN"
+mkdir -p "$RELEASES_DIR" "$PREFIX_BIN"
+if [ -L "$RELEASE_ROOT/updater.lock" ]; then
+  echo "error: linked updater lock" >&2
+  exit 1
+fi
+exec 9>>"$RELEASE_ROOT/updater.lock"
+flock -n 9 || { echo "error: another release update is active" >&2; exit 1; }
+if [ -e "$RELEASE_ROOT/pending_tx.json" ]; then
+  echo "error: finish the pending update before installing" >&2
+  exit 1
+fi
+if [ -L "$RELEASE_DIR" ] || [ -L "$RELEASE_BIN" ]; then
+  echo "error: refusing a linked release directory or binary" >&2
+  exit 1
+fi
+mkdir -p "$RELEASE_DIR"
+# Release names are immutable. Never overwrite the running or rollback
+# executable in place when an operator reuses a custom release ID.
+if [ -e "$RELEASE_BIN" ] && ! cmp -s "$BIN_SRC" "$RELEASE_BIN"; then
+  echo "error: release ID already belongs to a different binary" >&2
+  exit 1
+fi
 
-# Atomically install binary and sha256 metadata into the versioned release dir.
-TMP_BIN="$RELEASE_DIR/.side2d.tmp.$$"
-TMP_SHA="$RELEASE_DIR/.sha256.tmp.$$"
-TMP_CUR="$RELEASE_ROOT/.current.tmp.$$"
-TMP_LAST="$RELEASE_ROOT/.last_good.tmp.$$"
-cleanup_tmp() {
-  rm -f "$TMP_BIN" "$TMP_SHA" "$TMP_CUR" "$TMP_LAST" \
-    "$PREFIX_BIN/.side2d.tmp.$$" "$PREFIX_BIN/.side2ctl.tmp.$$" "$PREFIX_BIN/.side2.tmp.$$"
+SERVICE_SOCKET="${SIDE2_SERVICE_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/side2/side2d.sock}"
+STATE_DIR="${SIDE2_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/side2}"
+
+# Inspect the listener itself. Never signal a process chosen by a command
+# substring, by an inherited terminal's SIDE2_SOCKET, or by a stale PID.
+service_owner() {
+  python3 - "$SERVICE_SOCKET" "$1" "$2" "$CURRENT_LINK/side2d" <<'PYTHON'
+import os, select, signal, socket, struct, sys
+path, mode, expected, exe = sys.argv[1:]
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.settimeout(1)
+    try:
+        client.connect(path)
+    except (FileNotFoundError, ConnectionRefusedError):
+        if mode == "prepare" and expected == "0":
+            sys.exit(0)
+        raise SystemExit("service socket unavailable")
+    pid, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if uid != os.geteuid() or pid <= 1:
+        raise SystemExit("unexpected socket owner")
+    if str(pid) == expected:
+        if mode == "check" and not os.path.samefile(f"/proc/{pid}/exe", exe):
+            raise SystemExit("unexpected service executable")
+        sys.exit(0)
+    if mode != "prepare" or expected != "0":
+        raise SystemExit("service PID and socket owner disagree")
+    handle = os.pidfd_open(pid)
+    # Reconfirm the listener after acquiring the pidfd, then check that
+    # this really is a manual daemon. A different service is left alone.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as again:
+        again.settimeout(1)
+        again.connect(path)
+        if struct.unpack("3i", again.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[:2] != (pid, uid):
+            raise SystemExit("listener changed")
+    with open(f"/proc/{pid}/cmdline", "rb") as f:
+        args = f.read().rstrip(b"\0").split(b"\0")
+    if (os.path.basename(os.readlink(f"/proc/{pid}/exe")) != "side2d" or
+            (len(args) > 1 and args[1] != b"daemon" and not args[1].startswith(b"--"))):
+        raise SystemExit("refusing to stop unrelated listener")
+    signal.pidfd_send_signal(handle, signal.SIGTERM)
+    poller = select.poll()
+    poller.register(handle, select.POLLIN)
+    if not poller.poll(5000):
+        raise SystemExit("manual daemon did not stop")
+PYTHON
 }
-trap cleanup_tmp EXIT
 
-cp -f "$BIN_SRC" "$TMP_BIN"
-chmod +x "$TMP_BIN"
-mv -f "$TMP_BIN" "$RELEASE_BIN"
-
+# Stage the exact bytes that will be installed. Staging and backups share
+# the release filesystem. The exit trap covers every activation failure.
+STAGE="$(mktemp -d "$RELEASES_DIR/.install.XXXXXX")"
+TMP_BIN="$STAGE/side2d"
+TMP_SHA="$STAGE/sha256"
+TMP_CUR="$STAGE/current"
+TMP_LAST="$STAGE/last_good"
+RESTARTED=0
+ACTIVATING=0
+PREV_TARGET=""
+backups=("$LAST_GOOD_FILE" "$PREFIX_BIN/side2d" "$PREFIX_BIN/side2ctl" "$PREFIX_BIN/side2")
+if [ "$DO_SYSTEMD" -eq 1 ]; then
+  backups+=("$UNIT_PATH")
+  if [ "$DO_WS" -eq 1 ]; then backups+=("$WS_UNIT_PATH"); fi
+fi
+finish_install() {
+  local result=$? i path
+  trap - EXIT
+  set +e
+  if [ "$result" -ne 0 ] && [ "$ACTIVATING" -eq 1 ]; then
+    echo "activation failed, restoring previous installation" >&2
+    if [ -n "$PREV_TARGET" ]; then
+      ln -s "$PREV_TARGET" "$STAGE/restore" && mv -Tf "$STAGE/restore" "$CURRENT_LINK"
+    elif [ "$(readlink "$CURRENT_LINK")" = "$NEW_TARGET" ]; then
+      rm -f -- "$CURRENT_LINK"
+    fi
+    for i in "${!backups[@]}"; do
+      path="${backups[i]}"
+      if [ -e "$STAGE/save.$i" ] || [ -L "$STAGE/save.$i" ]; then
+        mv -Tf "$STAGE/save.$i" "$path"
+      else
+        rm -f -- "$path"
+      fi
+    done
+    if [ "$DO_SYSTEMD" -eq 1 ]; then
+      systemctl --user daemon-reload
+      if [ "$RESTARTED" -eq 1 ]; then
+        if [ -n "$PREV_TARGET" ]; then
+          systemctl --user restart side2d.service || echo "rollback restart failed" >&2
+        else
+          systemctl --user stop side2d.service
+        fi
+      fi
+    fi
+  fi
+  rm -f -- "$PREFIX_BIN/.side2d.tmp.$$" "$PREFIX_BIN/.side2ctl.tmp.$$" "$PREFIX_BIN/.side2.tmp.$$"
+  rm -rf -- "$STAGE"
+  exit "$result"
+}
+trap finish_install EXIT
+cp "$BIN_SRC" "$TMP_BIN"
+chmod 0700 "$TMP_BIN"
+[ "$(sha256sum "$TMP_BIN" | awk '{print $1}')" = "$BIN_SHA" ]
+timeout 15 "$TMP_BIN" --self-check --checkpoint "$STATE_DIR" >/dev/null || {
+  echo "error: staged self-check failed, leaving current untouched" >&2
+  exit 1
+}
+if [ ! -e "$RELEASE_BIN" ]; then mv -T "$TMP_BIN" "$RELEASE_BIN"; fi
 printf '%s  side2d\n' "$BIN_SHA" > "$TMP_SHA"
-mv -f "$TMP_SHA" "$RELEASE_DIR/sha256"
+mv -Tf "$TMP_SHA" "$RELEASE_DIR/sha256"
+
+for i in "${!backups[@]}"; do
+  path="${backups[i]}"
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    if [ ! -f "$path" ] && [ ! -L "$path" ]; then
+      echo "error: unexpected directory or special file at $path" >&2
+      exit 1
+    fi
+    cp -a "$path" "$STAGE/save.$i"
+  fi
+done
 
 # Record previous `current` target in `last_good` before flipping (if different).
 if [ -L "$CURRENT_LINK" ]; then
-  PREV_TARGET="$(readlink "$CURRENT_LINK" || true)"
-  if [ -n "$PREV_TARGET" ] && [ "$PREV_TARGET" != "$NEW_TARGET" ]; then
+  PREV_TARGET="$(readlink "$CURRENT_LINK")"
+elif [ -e "$CURRENT_LINK" ]; then
+  echo "error: expected current to be a symlink" >&2
+  exit 1
+fi
+ACTIVATING=1
+if [ -n "$PREV_TARGET" ] && [ "$PREV_TARGET" != "$NEW_TARGET" ]; then
     printf '%s\n' "$PREV_TARGET" > "$TMP_LAST"
-    mv -f "$TMP_LAST" "$LAST_GOOD_FILE"
-  fi
+    mv -Tf "$TMP_LAST" "$LAST_GOOD_FILE"
 fi
 
 # Atomically flip `<release_root>/current -> releases/<release_id>`.
@@ -142,26 +268,28 @@ for name in side2d side2ctl side2; do
   ln -sfn "$CURRENT_LINK/side2d" "$tmp_link"
   mv -Tf "$tmp_link" "$PREFIX_BIN/$name"
 done
-trap - EXIT
 
-echo "Installed release $RELEASE_ID ($BIN_SHA) -> $RELEASE_BIN"
+echo "Staged release $RELEASE_ID ($BIN_SHA) -> $RELEASE_BIN"
 echo "Current release: $CURRENT_LINK -> $NEW_TARGET"
 echo "Symlinks updated in $PREFIX_BIN -> $CURRENT_LINK/side2d"
 
-if [ "$DO_MCP" -eq 1 ]; then
-  for harness in agy claude codex; do
-    "$PREFIX_BIN/side2ctl" mcp-install "$harness" >/dev/null 2>&1 && \
-      echo "Installed MCP config for $harness" || true
-  done
-fi
+install_mcp() {
+  if [ "$DO_MCP" -eq 1 ]; then
+    for harness in agy claude codex; do
+      "$PREFIX_BIN/side2ctl" mcp-install "$harness" >/dev/null 2>&1 && \
+        echo "Installed MCP config for $harness" || true
+    done
+  fi
+}
 
 if [ "$DO_SYSTEMD" -eq 0 ]; then
+  install_mcp
   exit 0
 fi
 
 mkdir -p "$UNIT_DIR"
 
-cat > "$UNIT_PATH" <<'EOF'
+cat > "$STAGE/daemon-unit" <<'EOF'
 [Unit]
 Description=SIDE2 Workspace Daemon
 After=network.target
@@ -179,10 +307,11 @@ RestartSec=2
 [Install]
 WantedBy=default.target
 EOF
+mv -Tf "$STAGE/daemon-unit" "$UNIT_PATH"
 echo "Wrote $UNIT_PATH"
 
 if [ "$DO_WS" -eq 1 ]; then
-  cat > "$WS_UNIT_PATH" <<'EOF'
+  cat > "$STAGE/bridge-unit" <<'EOF'
 [Unit]
 Description=SIDE2 Phone WebSocket Bridge (Protocol v1)
 After=side2d.service network-online.target
@@ -202,6 +331,7 @@ RestartSec=3
 [Install]
 WantedBy=default.target side2d.service
 EOF
+  mv -Tf "$STAGE/bridge-unit" "$WS_UNIT_PATH"
   echo "Wrote $WS_UNIT_PATH"
 fi
 
@@ -222,44 +352,30 @@ if [ "$linger" != "yes" ]; then
 fi
 
 if [ "$DO_SWITCH" -eq 1 ]; then
-  # Find any non-systemd manual `side2d daemon` process (never touch `side2d hold`/`ui`/`connect`).
-  svc_pid="$(systemctl --user show -p MainPID --value side2d.service 2>/dev/null || echo 0)"
-  manual_pids=()
-  while read -r pid cmd; do
-    [ -n "$pid" ] || continue
-    [ "$pid" = "$svc_pid" ] && continue
-    # Match `side2d` with no subcommand or `side2d daemon ...` only (never `hold`, `ui`, `connect`, `mcp`).
-    if [[ "$cmd" =~ (^|/)side2d([[:space:]]+daemon([[:space:]]|$)|[[:space:]]+--|$) ]]; then
-      manual_pids+=("$pid")
-    fi
-  done < <(ps -eo pid=,args= -u "$USER")
-
-  if [ "${#manual_pids[@]}" -gt 0 ]; then
-    echo "Stopping manual side2d daemon PID(s): ${manual_pids[*]} (held terminals stay alive)"
-    kill -TERM "${manual_pids[@]}" 2>/dev/null || true
-    for _ in $(seq 1 50); do
-      still=0
-      for p in "${manual_pids[@]}"; do
-        kill -0 "$p" 2>/dev/null && still=1
-      done
-      [ "$still" -eq 0 ] && break
-      sleep 0.1
-    done
-  fi
-
+  svc_pid="$(systemctl --user show -p MainPID --value side2d.service)"
+  [[ "$svc_pid" =~ ^[0-9]+$ ]]
+  service_owner prepare "$svc_pid"
+  RESTARTED=1
   systemctl --user restart side2d.service
+  healthy=0
   for _ in $(seq 1 50); do
-    if "$PREFIX_BIN/side2ctl" status >/dev/null 2>&1; then
+    svc_pid="$(systemctl --user show -p MainPID --value side2d.service)"
+    if [ "$svc_pid" != "0" ] && service_owner check "$svc_pid" 2>/dev/null &&
+       timeout 2 "$PREFIX_BIN/side2ctl" --socket "$SERVICE_SOCKET" status >/dev/null 2>&1; then
+      healthy=1
       break
     fi
     sleep 0.1
   done
-  echo "Service state: $(systemctl --user is-active side2d.service)"
-  "$PREFIX_BIN/side2ctl" status
+  if [ "$healthy" -ne 1 ]; then
+    echo "error: expected daemon did not become healthy on its service socket" >&2
+    exit 1
+  fi
+  systemctl --user is-active --quiet side2d.service
   if [ "$DO_WS" -eq 1 ]; then
     systemctl --user restart side2-ws.service
-    sleep 0.3
-    echo "WS bridge state: $(systemctl --user is-active side2-ws.service)"
-    journalctl --user -u side2-ws.service -n 3 --no-pager -o cat 2>/dev/null | grep -E "listening|phone bridge" | tail -n 1 || true
+    systemctl --user is-active --quiet side2-ws.service
   fi
+  echo "Verified release $RELEASE_ID on $SERVICE_SOCKET"
 fi
+install_mcp

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Tests versioned release installation via tools/install-service.sh --no-systemd."""
 
+import fcntl
 import hashlib
+import signal
+import time
 import os
 import shutil
 import stat
@@ -26,6 +29,102 @@ def run_installer(installer: Path, bin_path: Path, env: dict, extra_args=None) -
     run_env = env.copy()
     run_env["SIDE2_BIN"] = str(bin_path)
     return subprocess.run(cmd, env=run_env, capture_output=True, text=True)
+
+
+def activation_checks(installer, binary, previous, tmp, env):
+    # A test service manager uses real disposable sockets and daemons only.
+    # Neither a production bus nor an inherited SIDE2_SOCKET is a valid target.
+    managers = tmp / "stub"
+    managers.mkdir()
+    mock = managers / "systemctl"
+    mock.write_text("""#!/usr/bin/env python3
+import os, sys, subprocess
+from pathlib import Path
+pid = Path(os.environ["TEST_PID_FILE"])
+cmd = sys.argv[2]
+if cmd == "show":
+    print(pid.read_text() if pid.exists() else "0")
+elif cmd == "restart":
+    root = Path(os.environ["SIDE2_RELEASE_ROOT"])
+    current = os.readlink(root / "current")
+    if current == os.environ.get("FAIL_RELEASE"):
+        sys.exit(1)
+    daemon = subprocess.Popen(
+        [root / "current/side2d", "daemon", "--no-holders", "--socket",
+         os.environ["SIDE2_SERVICE_SOCKET"], "--state-dir", os.environ["SIDE2_STATE_DIR"]],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pid.write_text(str(daemon.pid))
+""")
+    mock.chmod(0o700)
+    login = managers / "loginctl"
+    login.write_text("#!/bin/sh\necho yes\n")
+    login.chmod(0o700)
+    root = Path(env["SIDE2_RELEASE_ROOT"])
+    current, last = root / "current", root / "last_good"
+    active, known = os.readlink(current), last.read_text()
+    staged = tmp / "always-fail"
+    staged.write_text("#!/bin/sh\nexit 1\n")
+    staged.chmod(0o700)
+    assert run_installer(installer, staged, env).returncode != 0
+    assert os.readlink(current) == active and last.read_text() == known
+    assert run_installer(installer, previous, env, ["--release-id", Path(active).name]).returncode != 0
+    assert sha256_file(current / "side2d") == sha256_file(binary)
+    with open(root / "updater.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert run_installer(installer, previous, env).returncode != 0
+        assert os.readlink(current) == active
+
+    private = tmp / "private" / "d"
+    service = tmp / "service" / "d"
+    pid = tmp / "mock-pid"
+    env = dict(env, PATH=str(managers) + os.pathsep + env["PATH"],
+               SIDE2_SOCKET=str(private), SIDE2_SERVICE_SOCKET=str(service),
+               SIDE2_BIN=str(previous), SIDE2_STATE_DIR=str(tmp / "state"),
+               TEST_PID_FILE=str(pid), SIDE2_FLEET_FILE="/dev/null",
+               USER="test", XDG_RUNTIME_DIR=str(tmp))
+
+    def ready(path):
+        for _ in range(150):
+            if path.exists() and subprocess.run(
+                    [binary, "ctl", "--socket", path, "status"], env=env,
+                    capture_output=True, timeout=2).returncode == 0:
+                return True
+            time.sleep(0.02)
+        return False
+
+    def launch(path, name):
+        return subprocess.Popen(
+            [binary, "daemon", "--no-holders", "--socket", path, "--state-dir", tmp / name],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    cmd = ["bash", installer, "--switch", "--no-ws", "--release-id", "candidate"]
+    with launch(private, "private-state") as other, launch(service, "state") as manual:
+        try:
+            assert ready(private) and ready(service)
+            for fail in (True, False):
+                try:
+                    result = subprocess.run(
+                        cmd, env=dict(env, FAIL_RELEASE="releases/candidate" if fail else ""),
+                        capture_output=True, text=True, timeout=20)
+                    assert (result.returncode != 0) == fail, result.stderr
+                    assert manual.wait(timeout=2) == 0
+                    assert other.poll() is None and ready(private)
+                    assert pid.exists() and ready(service), result.stderr
+                    assert os.readlink(current) == (active if fail else "releases/candidate")
+                    assert last.read_text() == (known if fail else active + "\n")
+                    assert (Path("/proc") / pid.read_text() / "exe").samefile(current / "side2d")
+                finally:
+                    if pid.exists():
+                        os.kill(int(pid.read_text()), signal.SIGTERM)
+                        pid.unlink()
+                        for _ in range(100):
+                            if not service.exists():
+                                break
+                            time.sleep(0.02)
+        finally:
+            other.terminate()
+            if manual.poll() is None:
+                manual.terminate()
 
 
 def main() -> int:
@@ -166,6 +265,8 @@ def main() -> int:
         # 6. Unsafe --release-id is rejected
         bad = run_installer(installer, bin_v2, env, ["--release-id", "../escape"])
         assert bad.returncode != 0, "unsafe release-id must fail"
+
+        activation_checks(installer, bin_v2, bin_v1, tmp, env)
 
     print("install_release_test: versioned releases, atomic current flip, last_good, symlinks, and side2ctl --help verified")
     return 0
