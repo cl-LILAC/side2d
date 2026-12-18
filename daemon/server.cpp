@@ -459,7 +459,7 @@ class Server {
       WireCapCompactFrames | WireCapEventReplay | WireCapTranscriptPush |
       WireCapFleetMesh | WireCapHeartbeat | WireCapImageFetch |
       WireCapTerminalRename | WireCapLifecycleEvents | WireCapTabUpdateIfRevision |
-      WireCapTerminalSendSignal;
+      WireCapTerminalSendSignal | WireCapWorkspaceEdits;
   Store store;
   AuthStore auth_store;
   AuditLog audit_log;
@@ -545,8 +545,21 @@ class Server {
     bool body_sent{};
     uint64_t due_ms{};
     uint64_t delay_ms{60};
+    std::optional<TerminalKeyEvent> key;
+    bool paste{};
   };
   std::map<SessionId, std::deque<QueuedSubmit>> submit_queues;
+  void queue_after_submit(std::deque<QueuedSubmit> &q, QueuedSubmit input) {
+    size_t bytes = 0;
+    auto size = [](const auto &entry) {
+      return entry.key ? entry.key->utf8.size() : entry.text.size();
+    };
+    for (const auto &entry : q)
+      bytes += size(entry);
+    if (q.size() >= 256 || bytes + size(input) > 4 * 1024 * 1024)
+      throw Problem(ErrorCode::Limit, "terminal submit queue full");
+    q.push_back(std::move(input));
+  }
   void enqueue_terminal_send(SessionId sid, std::string text, bool append_cr,
                              uint64_t delay_ms) {
     auto &t = term(sid);
@@ -565,8 +578,7 @@ class Server {
       }
       return;
     }
-    q.push_back(
-        QueuedSubmit{std::move(text), append_cr, false, 0, delay_ms});
+    queue_after_submit(q, QueuedSubmit{std::move(text), append_cr, false, 0, delay_ms});
   }
   void drain_submit_queues() {
     if (submit_queues.empty())
@@ -594,9 +606,16 @@ class Server {
           q.pop_front();
         } else {
           if (!front.append_cr) {
-            if (!front.text.empty()) {
+            if (front.key || front.paste || !front.text.empty()) {
               try {
-                with_holder_write(t, [&] { t.queue(front.text); });
+                with_holder_write(t, [&] {
+                  if (front.key)
+                    t.key(*front.key);
+                  else if (front.paste)
+                    t.paste(front.text);
+                  else
+                    t.queue(front.text);
+                });
               } catch (...) {
                 q.clear();
                 break;
@@ -1496,6 +1515,21 @@ class Server {
                                std::is_same_v<T, TerminalKeyEvent> ||
                                std::is_same_v<T, TerminalPaste>) {
             auto &t = term(m.session_id);
+            // A delayed Enter belongs to its original submitter. Keep CLI,
+            // interactive and bridge input behind it on this session only.
+            if (auto it = submit_queues.find(m.session_id);
+                it != submit_queues.end() && !it->second.empty()) {
+              QueuedSubmit input;
+              if constexpr (std::is_same_v<T, TerminalKeyEvent>)
+                input.key = m;
+              else if constexpr (std::is_same_v<T, TerminalPaste>) {
+                input.text = m.utf8;
+                input.paste = true;
+              } else
+                input.text = m.bytes;
+              queue_after_submit(it->second, std::move(input));
+              return Ack{};
+            }
             with_holder_write(t, [&] {
               if constexpr (std::is_same_v<T, TerminalKeyEvent>)
                 t.key(m);
@@ -1671,6 +1705,11 @@ class Server {
             auto s = store.space_create(m);
             emit(WorkspaceStateUpdated{store.workspace()});
             return s;
+          } else if constexpr (std::is_same_v<T, SpaceUpdateIfRevision>) {
+            if (store.workspace().workspace_rev != m.workspace_rev)
+              throw Problem(ErrorCode::RevisionConflict, "workspace changed");
+            Message rename = std::move(m.update);
+            return handle(c, rename);
           } else if constexpr (std::is_same_v<T, SpaceUpdate>) {
             auto s = store.space_update(m);
             emit(WorkspaceStateUpdated{store.workspace()});
@@ -1686,6 +1725,46 @@ class Server {
             auto ws_state = store.space_select(m.space_id);
             emit(WorkspaceStateUpdated{ws_state});
             return ws_state;
+          } else if constexpr (std::is_same_v<T, TabAddShellIfRevision>) {
+            const auto &ws = store.workspace();
+            if (ws.workspace_rev != m.workspace_rev)
+              throw Problem(ErrorCode::RevisionConflict, "workspace changed");
+            auto tab = std::find_if(ws.tabs.begin(), ws.tabs.end(),
+                                    [&](const auto &t) { return t.tab_id == m.tab_id; });
+            if (tab == ws.tabs.end())
+              throw Problem(ErrorCode::Missing, "unknown tab");
+            auto nodes = tab->nodes;
+            uint32_t active = tab->active_leaf;
+            flatten_split_nodes(nodes, active);
+            if (nodes.size() >= 64)
+              throw Problem(ErrorCode::Limit, "tab shell limit reached");
+            if (m.pane_name.size() > 256 || !valid_utf8(m.pane_name))
+              throw Problem(ErrorCode::Invalid, "invalid shell name");
+            SplitNode leaf;
+            leaf.pane_name = m.pane_name;
+            leaf.keep = m.keep;
+            nodes.push_back(std::move(leaf));
+            TabUpdate update{tab->tab_id, tab->title, tab->pinned,
+                             uint32_t(nodes.size() - 1), std::move(nodes),
+                             tab->labels, tab->meta_json};
+            Message create = TerminalCreate{m.cols, m.rows, m.keep.cwd, m.keep.argv};
+            // A shell creation is not a subscription. Its snapshots must
+            // never be delivered to the shared fleet or bridge connection.
+            Client creator;
+            creator.ready = true;
+            creator.caller = c.caller;
+            auto created = handle(creator, create);
+            auto sid = std::get<TerminalCreated>(created).session_id;
+            update.nodes.back().session_id = sid;
+            try {
+              Message append = TabUpdateIfRevision{m.workspace_rev, std::move(update)};
+              return handle(c, append);
+            } catch (...) {
+              // Never close a committed shell on a notification failure.
+              if (!referenced_workspace_sessions().contains(sid))
+                destroy_terminal(sid, ReapPaneAction::None, true, "shell_add_failed");
+              throw;
+            }
           } else if constexpr (std::is_same_v<T, TabCreate>) {
             uint32_t dummy_active = 0;
             flatten_split_nodes(m.nodes, dummy_active);
@@ -1718,7 +1797,11 @@ class Server {
             auto s = store.tab_reorder(m);
             emit(WorkspaceStateUpdated{store.workspace()});
             return s;
-          } else if constexpr (std::is_same_v<T, TabClose>) {
+          } else if constexpr (std::is_same_v<T, TabClose> ||
+                               std::is_same_v<T, TabCloseIfRevision>) {
+            if constexpr (std::is_same_v<T, TabCloseIfRevision>)
+              if (m.workspace_rev != store.workspace().workspace_rev)
+                throw Problem(ErrorCode::RevisionConflict, "workspace changed");
             auto before = referenced_workspace_sessions();
             store.tab_close(m.tab_id);
             prune_unreferenced_pending();

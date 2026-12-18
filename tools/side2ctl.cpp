@@ -2192,6 +2192,12 @@ int main(int argc, char **argv) {
       if (i >= argc)
         usage();
       std::string sub = argv[i++];
+      if (sub == "add" || sub == "close") {
+        constexpr uint64_t want = WireCapTabUpdateIfRevision | WireCapWorkspaceEdits;
+        if (w.version < wire_v5_server_revision ||
+            (std::get<ServerCapabilities>(call(ClientNegotiate{want, 0, 0, 0})).capabilities & want) != want)
+          throw std::runtime_error("daemon lacks revision-checked workspace edits");
+      }
       if (sub == "add") {
         TabId tid{};
         std::string name, cwd;
@@ -2252,31 +2258,11 @@ int main(int argc, char **argv) {
         }
         if (cwd.empty())
           cwd = std::filesystem::current_path().string();
-        auto term_id =
-            std::get<TerminalCreated>(call(TerminalCreate{80, 24, cwd, cmd_argv}))
-                .session_id;
-        TabState flat = *target;
-        flatten_tab_nodes(flat);
-        SplitNode leaf;
-        leaf.is_split = false;
-        leaf.kind = PaneKind::Terminal;
-        leaf.session_id = term_id;
-        leaf.pane_name = name;
-        leaf.keep = KeepSpec{cmd_argv.empty(), cmd_argv.empty() ? "shell" : "",
-                             cwd, cmd_argv, "", ""};
-        flat.nodes.push_back(std::move(leaf));
-        uint32_t new_active = uint32_t(flat.nodes.size() - 1);
-        try {
-          call(TabUpdate{flat.tab_id, flat.title, flat.pinned, new_active,
-                         std::move(flat.nodes), flat.labels, flat.meta_json});
-        } catch (...) {
-          try {
-            call(TerminalClose{term_id, SIGHUP});
-          } catch (...) {
-          }
-          throw;
-        }
-        std::cout << term_id.value << '\n';
+        auto tab = std::get<TabState>(call(TabAddShellIfRevision{
+            ws.workspace_rev, target->tab_id, 80, 24, name,
+            KeepSpec{cmd_argv.empty(), cmd_argv.empty() ? "shell" : "",
+                     cwd, cmd_argv, "", ""}}));
+        std::cout << tab.nodes.at(tab.active_leaf).session_id.value << '\n';
       } else if (sub == "ls") {
         uint64_t filter_tab = 0;
         while (i < argc) {
@@ -2341,15 +2327,16 @@ int main(int argc, char **argv) {
             continue;
           flat.nodes.erase(flat.nodes.begin() + ptrdiff_t(found));
           if (flat.nodes.empty()) {
-            call(TabClose{flat.tab_id});
+            call(TabCloseIfRevision{ws.workspace_rev, flat.tab_id});
           } else {
             uint32_t next_active = flat.active_leaf;
             if (next_active > found)
               --next_active;
             else if (next_active >= flat.nodes.size())
               next_active = uint32_t(flat.nodes.size() - 1);
-            call(TabUpdate{flat.tab_id, flat.title, flat.pinned, next_active,
-                           std::move(flat.nodes), flat.labels, flat.meta_json});
+            call(TabUpdateIfRevision{
+                ws.workspace_rev, TabUpdate{flat.tab_id, flat.title, flat.pinned, next_active,
+                                            std::move(flat.nodes), flat.labels, flat.meta_json}});
           }
           break;
         }

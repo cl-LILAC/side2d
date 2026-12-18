@@ -218,6 +218,8 @@ constexpr auto build_message_table() {
       "WorkspaceStateUpdated", OpKind::Read, Scope::All, false);
   set.template operator()<SpaceCreate>("SpaceCreate", OpKind::Lifecycle,
                                        Scope::WorkspaceWrite, true);
+  set.template operator()<SpaceUpdateIfRevision>(
+      "SpaceUpdateIfRevision", OpKind::IdempotentWrite, Scope::WorkspaceWrite, true);
   set.template operator()<SpaceUpdate>("SpaceUpdate", OpKind::IdempotentWrite,
                                        Scope::WorkspaceWrite, true);
   set.template operator()<SpaceDelete>("SpaceDelete", OpKind::Lifecycle,
@@ -230,6 +232,10 @@ constexpr auto build_message_table() {
                                      Scope::WorkspaceWrite, true);
   set.template operator()<TabUpdate>("TabUpdate", OpKind::IdempotentWrite,
                                      Scope::WorkspaceWrite, true);
+  set.template operator()<TabAddShellIfRevision>(
+      "TabAddShellIfRevision", OpKind::Lifecycle, Scope::WorkspaceWrite | Scope::TermLifecycle, true);
+  set.template operator()<TabCloseIfRevision>(
+      "TabCloseIfRevision", OpKind::Lifecycle, Scope::WorkspaceWrite, true);
   set.template operator()<TabUpdateIfRevision>(
       "TabUpdateIfRevision", OpKind::IdempotentWrite, Scope::WorkspaceWrite, true);
   set.template operator()<TabReorder>("TabReorder", OpKind::IdempotentWrite,
@@ -323,7 +329,7 @@ constexpr auto build_message_table() {
 
 constexpr auto kMessageTable = build_message_table();
 
-static_assert(std::variant_size_v<Message> == 135,
+static_assert(std::variant_size_v<Message> == 138,
               "update daemon/ops.cpp message classification table when adding "
               "new Message alternatives");
 

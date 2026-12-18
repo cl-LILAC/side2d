@@ -2995,7 +2995,8 @@ struct WsV2Server::Impl {
           throw Problem(ErrorCode::Missing, "unknown space");
         SpaceUpdate su{spid, name, existing->cwd, existing->active_tab_id,
                        existing->labels, existing->meta_json};
-        dispatch_msg(std::move(su), [](const Message &reply) -> Json {
+        dispatch_msg(SpaceUpdateIfRevision{ws.workspace_rev, std::move(su)},
+                     [](const Message &reply) -> Json {
           if (const auto *s = std::get_if<SpaceState>(&reply))
             return json_space(*s);
           throw Problem(ErrorCode::Io, "unexpected reply for space.rename");
@@ -3128,8 +3129,8 @@ struct WsV2Server::Impl {
           edit_workspace();
           for (const auto &peer : peer_snapshot.peers)
             if (peer.id == eff_host &&
-                !(peer.capabilities & WireCapTabUpdateIfRevision))
-              throw Problem(ErrorCode::Version, "peer lacks revision-checked tab edits");
+                !(peer.capabilities & WireCapWorkspaceEdits))
+              throw Problem(ErrorCode::Version, "peer lacks revision-checked workspace edits");
         }
         TabId tid{req_u64(req, "tab_id")};
         if (!call_ctx.allowed_session_ids.empty()) {
@@ -3240,82 +3241,34 @@ struct WsV2Server::Impl {
               host.dispatch_local(call_ctx, std::move(m), std::move(cb));
           };
           send_step(
-              TerminalCreate{cols, rows, cwd, argv},
+              TabAddShellIfRevision{ws.workspace_rev, tid, cols, rows, pane_name,
+                  KeepSpec{argv.empty(), argv.empty() ? "shell" : "", cwd, argv, "", ""}},
               [this, cfd, cookie, req_id, call_ctx, eff_host, method,
-               scope_text, should_audit, audit_target, flat = std::move(flat),
-               pane_name, cwd, argv, send_step, revision = ws.workspace_rev](Message reply) mutable {
+               scope_text, should_audit, audit_target, pane_name](Message reply) {
                 if (const auto *err = std::get_if<ErrorResponse>(&reply)) {
-                  std::string ec = map_error_code(err->code, err->message);
+                  auto code = map_error_code(err->code, err->message);
+                  if (code == "io")
+                    code = "outcome_unknown";
                   if (should_audit)
-                    audit(call_ctx, eff_host, method, scope_text, audit_target,
-                          "allow", ec);
-                  reply_by_cookie(cfd, cookie,
-                                  make_err_response(req_id, ec, err->message));
+                    audit(call_ctx, eff_host, method, scope_text, audit_target, "allow", code);
+                  reply_by_cookie(cfd, cookie, make_err_response(req_id, code, err->message));
                   return;
                 }
-                const auto *cr = std::get_if<TerminalCreated>(&reply);
-                if (!cr) {
-                  reply_by_cookie(
-                      cfd, cookie,
-                      make_err_response(req_id, "io",
-                                        "unexpected reply for terminal.create"));
+                auto *tab = std::get_if<TabState>(&reply);
+                if (!tab || tab->active_leaf >= tab->nodes.size()) {
+                  reply_by_cookie(cfd, cookie, make_err_response(req_id, "outcome_unknown",
+                                  "unexpected reply for tab.add_shell"));
                   return;
                 }
-                SessionId sid = cr->session_id;
-                SplitNode leaf{};
-                leaf.is_split = false;
-                leaf.kind = PaneKind::Terminal;
-                leaf.session_id = sid;
-                leaf.pane_name = pane_name;
-                leaf.keep.enabled = argv.empty();
-                leaf.keep.template_name = argv.empty() ? "shell" : "";
-                leaf.keep.cwd = cwd;
-                leaf.keep.argv = argv;
-                flat.nodes.push_back(std::move(leaf));
-                uint32_t new_active = uint32_t(flat.nodes.size() - 1);
-                TabUpdate tu{flat.tab_id, flat.title, flat.pinned, new_active,
-                             std::move(flat.nodes), flat.labels,
-                             flat.meta_json};
-                send_step(
-                    TabUpdateIfRevision{revision, std::move(tu)},
-                    [this, cfd, cookie, req_id, call_ctx, eff_host, method,
-                     scope_text, should_audit, audit_target, sid, pane_name,
-                     send_step](Message reply2) mutable {
-                      if (const auto *err =
-                              std::get_if<ErrorResponse>(&reply2)) {
-                        send_step(TerminalClose{sid, SIGHUP}, [](Message) {});
-                        std::string ec =
-                            map_error_code(err->code, err->message);
-                        if (should_audit)
-                          audit(call_ctx, eff_host, method, scope_text,
-                                audit_target, "allow", ec);
-                        reply_by_cookie(
-                            cfd, cookie,
-                            make_err_response(req_id, ec, err->message));
-                        return;
-                      }
-                      const auto *updated = std::get_if<TabState>(&reply2);
-                      if (!updated) {
-                        send_step(TerminalClose{sid, SIGHUP}, [](Message) {});
-                        reply_by_cookie(
-                            cfd, cookie,
-                            make_err_response(req_id, "io",
-                                              "unexpected reply for tab.update"));
-                        return;
-                      }
-                      if (should_audit)
-                        audit(call_ctx, eff_host, method, scope_text,
-                              audit_target, "allow", "ok");
-                      reply_by_cookie(
-                          cfd, cookie,
-                          make_ok_response(
-                              req_id,
-                              {{"tab_id", u64_str(updated->tab_id.value)},
-                               {"session_id", u64_str(sid.value)},
-                               {"pane_name", pane_name},
-                               {"active_leaf", updated->active_leaf},
-                               {"active_shell_index", updated->active_leaf}}));
-                    });
+                auto sid = tab->nodes[tab->active_leaf].session_id;
+                if (should_audit)
+                  audit(call_ctx, eff_host, method, scope_text, audit_target, "allow", "ok");
+                reply_by_cookie(cfd, cookie, make_ok_response(req_id,
+                                {{"tab_id", u64_str(tab->tab_id.value)},
+                                 {"session_id", u64_str(sid.value)},
+                                 {"pane_name", pane_name},
+                                 {"active_leaf", tab->active_leaf},
+                                 {"active_shell_index", tab->active_leaf}}));
               });
         };
 

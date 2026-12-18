@@ -80,6 +80,19 @@ def run(daemon):
         safe_ok=m.tool("side2_terminal_send",session_id=sid,text="ping",submit=True,safe=True)
         assert not safe_ok["isError"] and safe_ok["structuredContent"]["submitted"],safe_ok
 
+        # A CLI send arriving between an MCP body and its deferred CR cannot
+        # concatenate the two lines, even when a third submit is already ready.
+        mix=int(subprocess.check_output([ctl,"--socket",sock,"term-new","/bin/sh","-c",
+            "read a; read b; read c; printf 'ORDER:%s/%s/%s\\n' \x22$a\x22 \x22$b\x22 \x22$c\x22; sleep 2"]))
+        assert not m.tool("side2_terminal_send",session_id=mix,text="first",submit=True)["isError"]
+        subprocess.run([ctl,"--socket",sock,"send",str(mix),"second\r"],check=True,timeout=5)
+        assert not m.tool("side2_terminal_send",session_id=mix,text="third",submit=True)["isError"]
+        for _ in range(80):
+            r=m.tool("side2_terminal_read",session_id=mix,max_rows=6)["structuredContent"]
+            if any("ORDER:first/second/third" in line for line in r["visible_lines"]): break
+            import time;time.sleep(.02)
+        assert any("ORDER:first/second/third" in line for line in r["visible_lines"]),r
+
         # Workspace / space / tab / split / close MCP tools (local)
         import os, time
         sp1=m.tool("side2_create_space",name="alpha",cwd=str(root))["structuredContent"]

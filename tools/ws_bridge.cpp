@@ -720,7 +720,8 @@ constexpr uint32_t max_tail_bytes = 1024 * 1024;
 constexpr uint32_t max_watch_bytes = 2 * 1024 * 1024;
 constexpr uint64_t phone_wire_caps =
     WireCapCompactFrames | WireCapEventReplay | WireCapTranscriptPush |
-    WireCapHeartbeat | WireCapImageFetch | WireCapTerminalRename;
+    WireCapHeartbeat | WireCapImageFetch | WireCapTerminalRename |
+    WireCapTabUpdateIfRevision | WireCapWorkspaceEdits;
 
 volatile sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
@@ -1094,7 +1095,6 @@ struct PhoneCreate {
   json id;
   SpaceId space_id;
   TabId tab_id;
-  std::optional<TabState> existing_tab;
   uint16_t cols{80}, rows{24};
   std::string title;
   SplitNode pane;
@@ -1937,7 +1937,11 @@ void Server::create_rpc(const std::shared_ptr<PhoneCreate> &op, std::vector<Mess
           return;
         }
         op->space_id = flat.space_id;
-        op->existing_tab = std::move(flat);
+        if (!((u ? u->server_capabilities : c->server_capabilities) & WireCapWorkspaceEdits)) {
+          if (c)
+            fail(*c, op->type, op->id, "version", "daemon lacks revision-checked workspace edits");
+          return;
+        }
         if (keep.cwd.empty()) {
           for (const auto &s : ws->spaces) {
             if (s.space_id == op->space_id && !s.cwd.empty()) {
@@ -1946,7 +1950,8 @@ void Server::create_rpc(const std::shared_ptr<PhoneCreate> &op, std::vector<Mess
             }
           }
         }
-        create_rpc(op, {TerminalCreate{op->cols, op->rows, keep.cwd, keep.argv}});
+        create_rpc(op, {TabAddShellIfRevision{ws->workspace_rev, op->tab_id,
+                      op->cols, op->rows, op->pane.pane_name, keep}});
         return;
       }
       auto target = std::find_if(ws->spaces.begin(), ws->spaces.end(),
@@ -1976,14 +1981,6 @@ void Server::create_rpc(const std::shared_ptr<PhoneCreate> &op, std::vector<Mess
       bool subscribed = u ? u->attached_phones.contains(sid.value) : c->policy.contains(sid.value);
       if (!attaching && !subscribed)
         internal(TerminalDetach{sid});
-      if (op->type == "tab.add_shell") {
-        TabState &tab = *op->existing_tab;
-        tab.nodes.push_back(op->pane);
-        uint32_t new_active = uint32_t(tab.nodes.size() - 1);
-        create_rpc(op, {TabUpdate{tab.tab_id, tab.title, tab.pinned, new_active,
-                                  tab.nodes, tab.labels, tab.meta_json}});
-        return;
-      }
       std::vector<Message> next{TabCreate{op->space_id, op->title, false, {op->pane},
                                           {{"template", keep.template_name}}, ""}};
       if (op->type == "space.create")
@@ -1992,6 +1989,14 @@ void Server::create_rpc(const std::shared_ptr<PhoneCreate> &op, std::vector<Mess
       return;
     } else {
       const auto &tab = std::get<TabState>(reply);
+      if (op->type == "tab.add_shell") {
+        if (tab.active_leaf >= tab.nodes.size()) {
+          if (c)
+            fail(*c, op->type, op->id, "outcome_unknown", "invalid shell reply");
+          return;
+        }
+        op->pane.session_id = tab.nodes[tab.active_leaf].session_id;
+      }
       op->result["tab"] = tagged(tab_json(tab));
       op->result["session_id"] = op->pane.session_id.value;
       if (op->type == "tab.add_shell") {
@@ -2500,7 +2505,11 @@ void Server::handle_json(Conn &c, std::string_view text) {
             }
             TabUpdate upd{it->tab_id, title, it->pinned, it->active_leaf,
                           it->nodes, it->labels, it->meta_json};
-            job(conn, type, id, {std::move(upd)},
+            if (!(conn.server_capabilities & WireCapTabUpdateIfRevision)) {
+              fail(conn, type, id, "version", "daemon lacks revision-checked workspace edits");
+              return;
+            }
+            job(conn, type, id, {TabUpdateIfRevision{ws.workspace_rev, std::move(upd)}},
                 [this, cid, tid, title](Job &jb2) {
                   auto cit2 = conns.find(cid);
                   if (cit2 == conns.end() || cit2->second->dead)
@@ -2545,7 +2554,11 @@ void Server::handle_json(Conn &c, std::string_view text) {
             }
             SpaceUpdate upd{it->space_id, name, it->cwd, it->active_tab_id,
                             it->labels, it->meta_json};
-            job(conn, type, id, {std::move(upd)},
+            if (!(conn.server_capabilities & WireCapWorkspaceEdits)) {
+              fail(conn, type, id, "version", "daemon lacks revision-checked workspace edits");
+              return;
+            }
+            job(conn, type, id, {SpaceUpdateIfRevision{ws.workspace_rev, std::move(upd)}},
                 [this, cid, spid, name](Job &jb2) {
                   auto cit2 = conns.find(cid);
                   if (cit2 == conns.end() || cit2->second->dead)
@@ -4133,8 +4146,12 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
             }
             TabUpdate upd{it->tab_id, title, it->pinned, it->active_leaf,
                           it->nodes, it->labels, it->meta_json};
+            if (!(up->server_capabilities & WireCapTabUpdateIfRevision)) {
+              fail(conn, type, id, "version", "daemon lacks revision-checked workspace edits");
+              return;
+            }
             upstream_job(
-                *up, type, id, {std::move(upd)},
+                *up, type, id, {TabUpdateIfRevision{ws.workspace_rev, std::move(upd)}},
                 [this, cid, uname, tid, title](Job &jb2) {
                   auto cit2 = conns.find(cid);
                   if (cit2 == conns.end() || cit2->second->dead)
@@ -4188,8 +4205,12 @@ void Server::handle_fleet_json(Conn &c, const std::string &type, const json &id,
             }
             SpaceUpdate upd{it->space_id, name, it->cwd, it->active_tab_id,
                             it->labels, it->meta_json};
+            if (!(up->server_capabilities & WireCapWorkspaceEdits)) {
+              fail(conn, type, id, "version", "daemon lacks revision-checked workspace edits");
+              return;
+            }
             upstream_job(
-                *up, type, id, {std::move(upd)},
+                *up, type, id, {SpaceUpdateIfRevision{ws.workspace_rev, std::move(upd)}},
                 [this, cid, uname, spid, name](Job &jb2) {
                   auto cit2 = conns.find(cid);
                   if (cit2 == conns.end() || cit2->second->dead)

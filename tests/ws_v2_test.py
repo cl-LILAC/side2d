@@ -933,11 +933,13 @@ def test_owner_revision(exe: str, root: Path, legacy=False):
                         op, rid, body = ipc_recv(src)
                         if src is front:
                             forwarded.append(op)
+                            if op == 135:  # mutate after WorkspaceGet, before the shell starts
+                                assert owner.call("tab.rename", {"tab_id": tid, "title": "race-winner"})["ok"]
                             back.sendall(ipc_encode(op, rid, body))
                         elif op != 76:  # Suppress only workspace pushes.
                             if legacy and op == 113:  # ServerCapabilities
                                 caps, = struct.unpack_from(">Q", body)
-                                body = struct.pack(">Q", caps & ~((1 << 8) | (1 << 9))) + body[8:]
+                                body = struct.pack(">Q", caps & ~((1 << 8) | (1 << 9) | (1 << 10))) + body[8:]
                             front.sendall(ipc_encode(op, rid, body))
             except (EOFError, ConnectionError):
                 return
@@ -971,7 +973,7 @@ def test_owner_revision(exe: str, root: Path, legacy=False):
         if legacy:
             assert "peer lacks" in reply["error"]["message"], reply
             assert not c.call("tab.add_shell", remote)["ok"]
-            assert 133 not in forwarded and 2 not in forwarded, forwarded
+            assert 133 not in forwarded and 135 not in forwarded and 2 not in forwarded, forwarded
             sig = c.call("terminal.signal", {"host": "peer2", "session_id": "1", "signal": "INT"})
             assert not sig["ok"] and "peer lacks" in sig["error"]["message"], sig
             assert 134 not in forwarded and 13 not in forwarded, forwarded
@@ -980,6 +982,15 @@ def test_owner_revision(exe: str, root: Path, legacy=False):
         assert 82 not in forwarded, "unexpected downgrade to unconditional TabUpdate"
         assert owner.call("workspace.get")["payload"] == winner
         assert c.call("workspace.get", {"host": "peer2"})["payload"] == dict(winner, host="peer2")
+        if not legacy:
+            marker = root / "must-not-start"
+            rejected = c.call("tab.add_shell", dict(remote, cwd=str(root),
+                              argv=["/bin/sh", "-c", "touch must-not-start"]))
+            assert not rejected["ok"] and rejected["error"]["code"] == "revision_conflict", rejected
+            assert 135 in forwarded and 2 not in forwarded and 13 not in forwarded, forwarded
+            assert not owner.call("terminal.list")["payload"]["terminals"]
+            assert owner.call("workspace.get")["payload"]["tabs"][0]["title"] == "race-winner"
+            assert not marker.exists()
         c.close()
         owner.close()
     finally:

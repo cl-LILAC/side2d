@@ -46,9 +46,10 @@ static_assert(WireCapTerminalRename == (1ULL << 6));
 static_assert(WireCapLifecycleEvents == (1ULL << 7));
 static_assert(WireCapTabUpdateIfRevision == (1ULL << 8));
 static_assert(WireCapTerminalSendSignal == (1ULL << 9));
+static_assert(WireCapWorkspaceEdits == (1ULL << 10));
 
 // --- Freeze every existing Message variant ordinal (0..133) ---
-static_assert(std::variant_size_v<Message> >= 135,
+static_assert(std::variant_size_v<Message> >= 138,
               "existing Message alternatives must never be removed");
 static_assert(variant_index<Hello, Message>() == 0);
 static_assert(variant_index<Welcome, Message>() == 1);
@@ -185,6 +186,9 @@ static_assert(variant_index<TerminalLifecycleEvent, Message>() == 131);
 static_assert(variant_index<AuthenticateToken, Message>() == 132);
 static_assert(variant_index<TabUpdateIfRevision, Message>() == 133);
 static_assert(variant_index<TerminalSendSignal, Message>() == 134);
+static_assert(variant_index<TabAddShellIfRevision, Message>() == 135);
+static_assert(variant_index<TabCloseIfRevision, Message>() == 136);
+static_assert(variant_index<SpaceUpdateIfRevision, Message>() == 137);
 
 int g_failures = 0;
 
@@ -769,6 +773,31 @@ int main() {
       "00000016 0086 0000000000000018 0000000000000007 00000002",
       [](const TerminalSendSignal &a, const TerminalSendSignal &b) {
         return a.session_id == b.session_id && a.signal == b.signal;
+      });
+
+  verify_golden(
+      "TabAddShellIfRevision", 135, 25,
+      TabAddShellIfRevision{12, TabId{4}, 80, 24, "S", {}},
+      "00000038 0087 0000000000000019 000000000000000c 0000000000000004 "
+      "0050 0018 00000001 53 00 00000000 00000000 00000000 00000000 00000000",
+      [](const TabAddShellIfRevision &a, const TabAddShellIfRevision &b) {
+        return a.workspace_rev == b.workspace_rev && a.tab_id == b.tab_id &&
+               a.pane_name == b.pane_name && a.cols == b.cols && a.rows == b.rows;
+      });
+  verify_golden(
+      "TabCloseIfRevision", 136, 26, TabCloseIfRevision{12, TabId{4}},
+      "0000001a 0088 000000000000001a 000000000000000c 0000000000000004",
+      [](const TabCloseIfRevision &a, const TabCloseIfRevision &b) {
+        return a.workspace_rev == b.workspace_rev && a.tab_id == b.tab_id;
+      });
+
+  verify_golden(
+      "SpaceUpdateIfRevision", 137, 27, SpaceUpdateIfRevision{5, SpaceUpdate{SpaceId{6}, "A", "", {}, {}, ""}},
+      "00000033 0089 000000000000001b 0000000000000005 0000000000000006 "
+      "00000001 41 00000000 0000000000000000 00000000 00000000",
+      [](const SpaceUpdateIfRevision &a, const SpaceUpdateIfRevision &b) {
+        return a.workspace_rev == b.workspace_rev && a.update.name == b.update.name &&
+               a.update.space_id == b.update.space_id;
       });
 
   // Negative codec checks: trailing bytes, unknown opcode, invalid frame length.

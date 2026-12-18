@@ -1825,6 +1825,15 @@ void spaces(Fixture &f) {
               unchanged.tabs.at(0).title == "winner" && unchanged.tabs.at(0).nodes.size() == 2,
           "late tab edit rejected by workspace owner");
 
+    auto count = peer.call<TerminalListing>(TerminalList{}).terminals.size();
+    auto add = peer.request(TabAddShellIfRevision{rev, t1_id, 80, 24, "late", {}});
+    auto close = peer.request(TabCloseIfRevision{rev, t1_id});
+    check(std::get<ErrorResponse>(add).code == ErrorCode::RevisionConflict &&
+              std::get<ErrorResponse>(close).code == ErrorCode::RevisionConflict &&
+              peer.call<TerminalListing>(TerminalList{}).terminals.size() == count &&
+              peer.call<WorkspaceState>(WorkspaceGet{}).workspace_rev == winner.workspace_rev,
+          "stale shell add starts no process and stale last-shell close preserves the tab");
+
     // Verify TabUpdate with legacy split tree auto-flattens and remaps active_leaf (2 -> 1).
     auto t1_upd = c.call<TabState>(TabUpdate{
         t1.tab_id, t1.title, t1.pinned, 2, {root_split, leaf1, leaf2}, t1.labels, t1.meta_json});

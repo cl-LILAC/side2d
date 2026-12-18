@@ -249,9 +249,15 @@ Never automatically replay input, creation, answers or deletion. After an
 acknowledged edit, a failed refresh requires only a new read. Read the workspace again after a revision conflict and ask the user to
 reapply the intended edit to the refreshed tab.
 
-For tab.update, tab.rename, tab.select_shell and tab.add_shell, the owning
-daemon checks the workspace revision immediately before replacing the tab.
-This guards against a stale hub mirror and concurrent edits. The requesting
-hub requires WireCapTabUpdateIfRevision (bit 8) from the peer. Without it,
-these operations fail before sending a replacement or creating a shell.
-Upgrade the owner or edit locally. Legacy IPC TabUpdate remains unchanged.
+The owner checks the workspace revision on tab.update, tab.rename and
+tab.select_shell using WireCapTabUpdateIfRevision (bit 8). Space renames,
+shell additions and conditional last-shell closes use WireCapWorkspaceEdits
+(bit 10). The owner checks before spawning an additional shell. A stale
+request starts no process. The hub, CLI, console and bridge report an error
+if a required capability is missing. Legacy IPC TabUpdate remains unchanged.
+
+On one session, the delayed Enter for an MCP submission precedes subsequent
+CLI, key, paste and bridge input. The daemon accepts up to 256 deferred items
+and 4 MiB per session. Queued input is discarded if the terminal exits.
+An acknowledgement confirms acceptance by the daemon, with no guarantee
+that a process acted on the input.

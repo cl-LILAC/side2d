@@ -885,7 +885,7 @@ struct FleetMesh::Impl {
           uint64_t want_caps = WireCapCompactFrames | WireCapEventReplay |
                                WireCapTranscriptPush | WireCapHeartbeat |
                                WireCapLifecycleEvents | WireCapTabUpdateIfRevision |
-                               WireCapTerminalSendSignal;
+                               WireCapTerminalSendSignal | WireCapWorkspaceEdits;
           send_internal(p, ClientNegotiate{want_caps, 0, 0, 0},
                         InflightKind::Handshake);
         } else {
@@ -1788,6 +1788,11 @@ struct FleetMesh::Impl {
     if (p->phase != Phase::Connected ||
         p->info.state != FleetPeerState::Connected)
       throw Problem(ErrorCode::Io, "fleet host not connected: " + p->info.id);
+    if ((std::holds_alternative<TabAddShellIfRevision>(msg) ||
+         std::holds_alternative<SpaceUpdateIfRevision>(msg) ||
+         std::holds_alternative<TabCloseIfRevision>(msg)) &&
+        !(p->info.capabilities & WireCapWorkspaceEdits))
+      throw Problem(ErrorCode::Version, "peer lacks revision-checked workspace edits");
     if (std::holds_alternative<TerminalSendSignal>(msg) &&
         !(p->info.capabilities & WireCapTerminalSendSignal))
       throw Problem(ErrorCode::Version, "peer lacks terminal signal support");
@@ -1826,6 +1831,16 @@ struct FleetMesh::Impl {
     }
     Peer &p = pit->second;
 
+    if ((std::holds_alternative<TabAddShellIfRevision>(pkt.message) ||
+         std::holds_alternative<SpaceUpdateIfRevision>(pkt.message) ||
+         std::holds_alternative<TabCloseIfRevision>(pkt.message)) &&
+        !(p.info.capabilities & WireCapWorkspaceEdits)) {
+      if (pkt.request_id.value)
+        deliver_to_client(client_cookie, std::make_shared<const Bytes>(encode(
+            Packet{pkt.request_id, ErrorResponse{ErrorCode::Version,
+                "peer lacks revision-checked workspace edits"}})));
+      return;
+    }
     if (std::holds_alternative<TerminalSendSignal>(pkt.message) &&
         !(p.info.capabilities & WireCapTerminalSendSignal)) {
       if (pkt.request_id.value)

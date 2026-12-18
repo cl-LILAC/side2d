@@ -35,6 +35,7 @@ enum WireCap : uint64_t {
   WireCapLifecycleEvents = 1ULL << 7,
   WireCapTabUpdateIfRevision = 1ULL << 8,
   WireCapTerminalSendSignal = 1ULL << 9,
+  WireCapWorkspaceEdits = 1ULL << 10,
 };
 constexpr size_t max_frame = 16 * 1024 * 1024;
 using Bytes = std::vector<uint8_t>;
@@ -728,6 +729,26 @@ struct TabClose {
   TabId tab_id;
   FIELDS(tab_id)
 };
+// Execute both steps at the owner. A stale revision must never start a
+// process, even briefly. The last-shell close also replaces an entire tab.
+struct TabAddShellIfRevision {
+  uint64_t workspace_rev{};
+  TabId tab_id;
+  uint16_t cols{80}, rows{24};
+  std::string pane_name;
+  KeepSpec keep;
+  FIELDS(workspace_rev, tab_id, cols, rows, pane_name, keep)
+};
+struct SpaceUpdateIfRevision {
+  uint64_t workspace_rev{};
+  SpaceUpdate update;
+  FIELDS(workspace_rev, update)
+};
+struct TabCloseIfRevision {
+  uint64_t workspace_rev{};
+  TabId tab_id;
+  FIELDS(workspace_rev, tab_id)
+};
 struct TabSelect {
   SpaceId space_id;
   TabId tab_id;
@@ -1082,7 +1103,8 @@ using Message = std::variant<
     TranscriptUpdate, FleetPeersList, FleetPeersListing, FleetPeerUpsert,
     FleetPeerRemove, FleetPeerReconnect, FleetPeerUpdated, FleetBind,
     ImageFetch, ImageData, TerminalRename, TerminalLifecycleEvent,
-    AuthenticateToken, TabUpdateIfRevision, TerminalSendSignal>;
+    AuthenticateToken, TabUpdateIfRevision, TerminalSendSignal,
+    TabAddShellIfRevision, TabCloseIfRevision, SpaceUpdateIfRevision>;
 struct Packet {
   RequestId request_id;
   Message message;

@@ -1487,8 +1487,9 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
                                 ? (focus ? new_idx : flat.active_leaf)
                                 : new_idx;
       auto updated = std::get<TabState>(call(
-          TabUpdate{flat.tab_id, flat.title, flat.pinned, new_active,
-                    std::move(flat.nodes), flat.labels, flat.meta_json}));
+          TabUpdateIfRevision{ws.workspace_rev,
+              TabUpdate{flat.tab_id, flat.title, flat.pinned, new_active,
+                        std::move(flat.nodes), flat.labels, flat.meta_json}}));
       if (focus)
         call(TabSelect{updated.space_id, updated.tab_id});
 
@@ -1617,7 +1618,7 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
     }
     flat.nodes.erase(flat.nodes.begin() + ptrdiff_t(erase_idx));
     if (flat.nodes.empty()) {
-      call(TabClose{tab_id});
+      call(TabCloseIfRevision{ws.workspace_rev, tab_id});
       if (terminate && closed_sid.value)
         close_terminal_quiet(call, closed_sid);
       return {{"host", local_label()},
@@ -1634,8 +1635,9 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
     else if (next_leaf >= flat.nodes.size())
       next_leaf = uint32_t(flat.nodes.size() - 1);
     uint32_t remaining = uint32_t(flat.nodes.size());
-    call(TabUpdate{tab_id, flat.title, flat.pinned, next_leaf,
-                   std::move(flat.nodes), flat.labels, flat.meta_json});
+    call(TabUpdateIfRevision{ws.workspace_rev,
+        TabUpdate{tab_id, flat.title, flat.pinned, next_leaf,
+                  std::move(flat.nodes), flat.labels, flat.meta_json}});
     if (terminate && closed_sid.value)
       close_terminal_quiet(call, closed_sid);
     return {{"host", local_label()},

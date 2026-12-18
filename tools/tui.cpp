@@ -345,6 +345,8 @@ struct TuiClient {
   size_t tx_offset{};
   uint64_t next_req{1};
   std::string active_host{"local"};
+  uint64_t server_caps{};
+  uint64_t confirm_close_rev{};
   std::vector<FleetPeerInfo> fleet_peers;
 
   // Workspace & terminal state
@@ -534,6 +536,9 @@ struct TuiClient {
       } else if (pkt.request_id.value == 0) {
         handle_push(std::move(pkt.message));
       } else {
+        if (auto *err = std::get_if<ErrorResponse>(&pkt.message);
+            err && err->code == ErrorCode::RevisionConflict)
+          set_notice("workspace changed elsewhere, selection not saved");
         // Unawaited async reply: still absorb useful state if any
         if (std::holds_alternative<TerminalFrame>(pkt.message) ||
             std::holds_alternative<CompactTerminalFrame>(pkt.message))
@@ -683,10 +688,14 @@ struct TuiClient {
       if (!wr || std::holds_alternative<ErrorResponse>(*wr))
         return false;
     }
+    server_caps = 0;
     if (auto *w = std::get_if<Welcome>(&*wr)) {
       if (w->version >= wire_v5_server_revision) {
-        (void)sync_call(ClientNegotiate{
-            WireCapCompactFrames | WireCapFleetMesh, 16, 1024 * 1024, 0});
+        auto reply = sync_call(ClientNegotiate{
+            WireCapCompactFrames | WireCapFleetMesh | WireCapTabUpdateIfRevision |
+                WireCapWorkspaceEdits, 16, 1024 * 1024, 0});
+        if (reply && std::holds_alternative<ServerCapabilities>(*reply))
+          server_caps = std::get<ServerCapabilities>(*reply).capabilities;
       }
     }
     active_host = resolved;
@@ -1670,9 +1679,13 @@ struct TuiClient {
                 flatten_tab_nodes(flat);
                 if (item.shell_index < flat.nodes.size() &&
                     flat.active_leaf != item.shell_index) {
-                  send_async(TabUpdate{flat.tab_id, flat.title, flat.pinned,
-                                       item.shell_index, flat.nodes,
-                                       flat.labels, flat.meta_json});
+                  if (!(server_caps & WireCapTabUpdateIfRevision)) {
+                    set_notice("server lacks revision-checked tab edits");
+                  } else {
+                    send_async(TabUpdateIfRevision{ws.workspace_rev,
+                        TabUpdate{flat.tab_id, flat.title, flat.pinned, item.shell_index,
+                                  flat.nodes, flat.labels, flat.meta_json}});
+                  }
                 }
                 break;
               }
@@ -1690,6 +1703,7 @@ struct TuiClient {
         if (!opts.readonly && !sb_rows.empty() &&
             sb_rows[sb_cursor].tab_id.value) {
           confirm_close_tab = sb_rows[sb_cursor].tab_id;
+          confirm_close_rev = ws.workspace_rev;
           confirm_close_title = sb_rows[sb_cursor].label;
           focus = Focus::ConfirmClose;
           dirty_render = true;
@@ -1847,15 +1861,25 @@ struct TuiClient {
                 if (!n.is_split && n.kind == PaneKind::Terminal &&
                     n.session_id.value)
                   to_close.push_back(n.session_id);
-          send_async(TabClose{confirm_close_tab});
-          for (auto sid : to_close)
-            send_async(TerminalClose{sid, SIGHUP});
-          if (current_tab_id == confirm_close_tab) {
-            attached_sid = {};
-            current_tab_id = {};
-            has_screen = false;
+          if (!(server_caps & WireCapWorkspaceEdits)) {
+            set_notice("server lacks revision-checked tab close");
+          } else {
+            auto reply = sync_call(TabCloseIfRevision{confirm_close_rev, confirm_close_tab});
+            if (reply && std::holds_alternative<Ack>(*reply)) {
+              for (auto sid : to_close)
+                send_async(TerminalClose{sid, SIGHUP});
+              if (current_tab_id == confirm_close_tab) {
+                attached_sid = {};
+                current_tab_id = {};
+                has_screen = false;
+              }
+              set_notice("closed tab \"" + confirm_close_title + "\"");
+            } else if (reply && std::holds_alternative<ErrorResponse>(*reply)) {
+              set_notice("tab close failed: " + std::get<ErrorResponse>(*reply).message);
+            } else {
+              set_notice("tab close not confirmed, check workspace before retrying");
+            }
           }
-          set_notice("closed tab \"" + confirm_close_title + "\"");
         }
         confirm_close_tab = {};
         focus = Focus::Sidebar;
