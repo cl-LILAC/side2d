@@ -34,6 +34,7 @@ enum WireCap : uint64_t {
   WireCapTerminalRename = 1ULL << 6,
   WireCapLifecycleEvents = 1ULL << 7,
   WireCapTabUpdateIfRevision = 1ULL << 8,
+  WireCapTerminalSendSignal = 1ULL << 9,
 };
 constexpr size_t max_frame = 16 * 1024 * 1024;
 using Bytes = std::vector<uint8_t>;
@@ -203,6 +204,13 @@ struct ScrollbackRows {
   FIELDS(session_id, total, rows)
 };
 struct TerminalClose {
+  SessionId session_id;
+  int32_t signal{};
+  FIELDS(session_id, signal)
+};
+// A process signal never removes a terminal. TerminalSignal below is an
+// existing shell integration event, not this request.
+struct TerminalSendSignal {
   SessionId session_id;
   int32_t signal{};
   FIELDS(session_id, signal)
@@ -1074,7 +1082,7 @@ using Message = std::variant<
     TranscriptUpdate, FleetPeersList, FleetPeersListing, FleetPeerUpsert,
     FleetPeerRemove, FleetPeerReconnect, FleetPeerUpdated, FleetBind,
     ImageFetch, ImageData, TerminalRename, TerminalLifecycleEvent,
-    AuthenticateToken, TabUpdateIfRevision>;
+    AuthenticateToken, TabUpdateIfRevision, TerminalSendSignal>;
 struct Packet {
   RequestId request_id;
   Message message;

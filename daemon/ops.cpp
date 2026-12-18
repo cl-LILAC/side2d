@@ -73,6 +73,8 @@ constexpr auto build_message_table() {
                                               true);
   set.template operator()<TerminalBlocks>("TerminalBlocks", OpKind::Read,
                                           Scope::All, false);
+  set.template operator()<TerminalSendSignal>(
+      "TerminalSendSignal", OpKind::NonIdempotentWrite, Scope::TermSignal, true);
   set.template operator()<TerminalClose>("TerminalClose", OpKind::Lifecycle,
                                          Scope::TermLifecycle, true);
   set.template operator()<TerminalFrame>("TerminalFrame", OpKind::Read,
@@ -321,7 +323,7 @@ constexpr auto build_message_table() {
 
 constexpr auto kMessageTable = build_message_table();
 
-static_assert(std::variant_size_v<Message> == 134,
+static_assert(std::variant_size_v<Message> == 135,
               "update daemon/ops.cpp message classification table when adding "
               "new Message alternatives");
 

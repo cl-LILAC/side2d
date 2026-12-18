@@ -133,7 +133,7 @@ indices. Desktop methods require local peer credentials at the hub.
 | tab.select_shell | tab_id, session_id or index | selected shell |
 | terminal.list | — | host, terminals[] |
 | terminal.create | argv[]?, cwd?, cols?, rows? | session_id |
-| terminal.attach | session_id, binary_frames?, stream_id?, sizing_policy?, cols?, rows?, cell_w_px?, cell_h_px? | host, session_id, attached, binary_frames, then snapshot |
+| terminal.attach | session_id, binary_frames?, stream_id?, sizing_policy?, cols?, rows?, cell_w_px?, cell_h_px? | host, session_id, attached, cols, rows, generation, binary_frames, then snapshot |
 | terminal.detach | session_id | host, session_id, detached |
 | terminal.input | session_id, data or bytes or text | session_id |
 | terminal.key | session_id, key, action?, mods?, utf8? | session_id |
@@ -210,8 +210,16 @@ a unique nonzero u64 stream_id on each binary attach. Bind it to the requested
 peer and session before polling. Retire the binding on replacement, detach,
 failure, removal or disconnect. Ignore unmatched IDs. For older peers use
 separate connections per host or host-tagged JSON when session IDs overlap.
-A remote attach acknowledges forwarding. Wait for the snapshot before treating
-the stream as ready.
+A remote attach completes only when the owner returns the matching session
+snapshot. Its dimensions and generation appear in the success response just
+before that frame. A replacement or detach cancels an outstanding request.
+A missing session, disconnection or four-second timeout returns an error
+and retires the binding. Wait for the snapshot before drawing the stream.
+
+Local and remote `terminal.signal` require `term:signal`. The owner rejects
+zero and exited terminals and preserves their history. A peer must negotiate
+`WireCapTerminalSendSignal` (bit 9). An older peer returns a version error
+and receives no close request.
 
 Binary messages begin with a 32-byte little-endian S2F2 header. Offsets 0–3
 contain ASCII S2F2. Byte 4 holds snapshot, alternate screen, cursor visible

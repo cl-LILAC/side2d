@@ -937,7 +937,7 @@ def test_owner_revision(exe: str, root: Path, legacy=False):
                         elif op != 76:  # Suppress only workspace pushes.
                             if legacy and op == 113:  # ServerCapabilities
                                 caps, = struct.unpack_from(">Q", body)
-                                body = struct.pack(">Q", caps & ~(1 << 8)) + body[8:]
+                                body = struct.pack(">Q", caps & ~((1 << 8) | (1 << 9))) + body[8:]
                             front.sendall(ipc_encode(op, rid, body))
             except (EOFError, ConnectionError):
                 return
@@ -972,6 +972,9 @@ def test_owner_revision(exe: str, root: Path, legacy=False):
             assert "peer lacks" in reply["error"]["message"], reply
             assert not c.call("tab.add_shell", remote)["ok"]
             assert 133 not in forwarded and 2 not in forwarded, forwarded
+            sig = c.call("terminal.signal", {"host": "peer2", "session_id": "1", "signal": "INT"})
+            assert not sig["ok"] and "peer lacks" in sig["error"]["message"], sig
+            assert 134 not in forwarded and 13 not in forwarded, forwarded
         else:
             assert 133 in forwarded and reply["error"]["code"] == "revision_conflict", reply
         assert 82 not in forwarded, "unexpected downgrade to unconditional TabUpdate"
@@ -1337,6 +1340,18 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         _ = c_scoped.wait_binary(lambda f: f["session_id"] == int(sid_peer))
         c_scoped.close()
 
+        # The signal grant must not need terminal lifecycle permissions.
+        signal_grant = c.call("token.issue", {"label": "signal-only",
+            "scopes": "term:signal,fleet:route"})
+        signal_client = UnixWsClient(ws_hub, protocol="side2.v2", extra_headers={
+            "Authorization": "Bearer " + signal_grant["payload"]["token"]})
+        signal_client.recv_json()
+        target = {"host": "peer2", "session_id": sid_peer, "signal": "CONT"}
+        assert not signal_client.call("terminal.close", target)["ok"]
+        assert not signal_client.call("terminal.signal", dict(target, signal=0))["ok"]
+        signaled = signal_client.call("terminal.signal", target)
+        assert signaled["ok"], signaled
+
         # 3. Verify abrupt WS disconnect cleanly unbinds peer stream without crash or leak
         c_drop = UnixWsClient(ws_hub, protocol="side2.v2")
         assert c_drop.status == 101
@@ -1365,6 +1380,11 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
             and e["payload"]["session_id"] == sid_peer
         )
         assert ev_ex["host"] == "peer2", ev_ex
+        failed = signal_client.call("terminal.signal", target)
+        assert not failed["ok"] and "exited" in failed["error"]["message"], failed
+        signal_client.close()
+        remaining = c.call("terminal.list", {"host": "peer2"})["payload"]["terminals"]
+        assert any(t["session_id"] == sid_peer and not t["alive"] for t in remaining), remaining
         assert c.call("terminal.close", {"session_id": sid_hub, "signal": "SIGKILL"})["ok"] is True
         p_peer.send_signal(signal.SIGSTOP)
         try:

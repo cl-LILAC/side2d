@@ -45,9 +45,10 @@ static_assert(WireCapImageFetch == (1ULL << 5));
 static_assert(WireCapTerminalRename == (1ULL << 6));
 static_assert(WireCapLifecycleEvents == (1ULL << 7));
 static_assert(WireCapTabUpdateIfRevision == (1ULL << 8));
+static_assert(WireCapTerminalSendSignal == (1ULL << 9));
 
 // --- Freeze every existing Message variant ordinal (0..133) ---
-static_assert(std::variant_size_v<Message> >= 134,
+static_assert(std::variant_size_v<Message> >= 135,
               "existing Message alternatives must never be removed");
 static_assert(variant_index<Hello, Message>() == 0);
 static_assert(variant_index<Welcome, Message>() == 1);
@@ -183,6 +184,7 @@ static_assert(variant_index<TerminalRename, Message>() == 130);
 static_assert(variant_index<TerminalLifecycleEvent, Message>() == 131);
 static_assert(variant_index<AuthenticateToken, Message>() == 132);
 static_assert(variant_index<TabUpdateIfRevision, Message>() == 133);
+static_assert(variant_index<TerminalSendSignal, Message>() == 134);
 
 int g_failures = 0;
 
@@ -760,6 +762,13 @@ int main() {
         return a.workspace_rev == b.workspace_rev &&
                a.update.tab_id == b.update.tab_id && a.update.title == b.update.title &&
                a.update.pinned == b.update.pinned;
+      });
+
+  verify_golden(
+      "TerminalSendSignal", 134, 24, TerminalSendSignal{SessionId{7}, 2},
+      "00000016 0086 0000000000000018 0000000000000007 00000002",
+      [](const TerminalSendSignal &a, const TerminalSendSignal &b) {
+        return a.session_id == b.session_id && a.signal == b.signal;
       });
 
   // Negative codec checks: trailing bytes, unknown opcode, invalid frame length.

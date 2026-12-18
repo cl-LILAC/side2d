@@ -458,7 +458,8 @@ class Server {
   static constexpr uint64_t supported_wire_caps =
       WireCapCompactFrames | WireCapEventReplay | WireCapTranscriptPush |
       WireCapFleetMesh | WireCapHeartbeat | WireCapImageFetch |
-      WireCapTerminalRename | WireCapLifecycleEvents | WireCapTabUpdateIfRevision;
+      WireCapTerminalRename | WireCapLifecycleEvents | WireCapTabUpdateIfRevision |
+      WireCapTerminalSendSignal;
   Store store;
   AuthStore auth_store;
   AuditLog audit_log;
@@ -1517,6 +1518,16 @@ class Server {
                 /*allow_retry_after_io=*/true);
             if (changed)
               notify_frame(t);
+            return Ack{};
+          } else if constexpr (std::is_same_v<T, TerminalSendSignal>) {
+            if (m.signal <= 0 || m.signal >= NSIG)
+              throw Problem(ErrorCode::Invalid, "invalid signal");
+            auto &t = term(m.session_id);
+            if (t.is_held() && t.summary.alive && t.fd.fd < 0)
+              try_reconnect_holder(t);
+            if (!t.summary.alive)
+              throw Problem(ErrorCode::Invalid, "terminal has already exited");
+            with_holder_write(t, [&] { t.send_signal(m.signal); });
             return Ack{};
           } else if constexpr (std::is_same_v<T, TerminalClose>) {
             auto &t = term(m.session_id);
@@ -2880,16 +2891,6 @@ public:
           }
         }
         return reboot_recovery_status();
-      };
-      ws_host.signal_terminal = [this](SessionId sid, int sig) {
-        if (sig <= 0 || sig >= NSIG)
-          throw Problem(ErrorCode::Invalid, "invalid signal");
-        auto &t = term(sid);
-        if (t.is_held() && t.summary.alive && t.fd.fd < 0)
-          try_reconnect_holder(t);
-        if (!t.summary.alive)
-          throw Problem(ErrorCode::Invalid, "terminal has already exited");
-        with_holder_write(t, [&] { t.send_signal(sig); });
       };
       ws_host.resume_ring = [this](uint64_t req_epoch, uint64_t req_cursor) {
         WsV2ResumeResult res;

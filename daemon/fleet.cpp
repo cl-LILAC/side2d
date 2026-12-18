@@ -884,7 +884,8 @@ struct FleetMesh::Impl {
           p.phase = Phase::WaitNegotiate;
           uint64_t want_caps = WireCapCompactFrames | WireCapEventReplay |
                                WireCapTranscriptPush | WireCapHeartbeat |
-                               WireCapLifecycleEvents | WireCapTabUpdateIfRevision;
+                               WireCapLifecycleEvents | WireCapTabUpdateIfRevision |
+                               WireCapTerminalSendSignal;
           send_internal(p, ClientNegotiate{want_caps, 0, 0, 0},
                         InflightKind::Handshake);
         } else {
@@ -1787,6 +1788,9 @@ struct FleetMesh::Impl {
     if (p->phase != Phase::Connected ||
         p->info.state != FleetPeerState::Connected)
       throw Problem(ErrorCode::Io, "fleet host not connected: " + p->info.id);
+    if (std::holds_alternative<TerminalSendSignal>(msg) &&
+        !(p->info.capabilities & WireCapTerminalSendSignal))
+      throw Problem(ErrorCode::Version, "peer lacks terminal signal support");
     if (std::holds_alternative<TabUpdateIfRevision>(msg) &&
         !(p->info.capabilities & WireCapTabUpdateIfRevision))
       throw Problem(ErrorCode::Version, "peer lacks revision-checked tab edits");
@@ -1822,6 +1826,14 @@ struct FleetMesh::Impl {
     }
     Peer &p = pit->second;
 
+    if (std::holds_alternative<TerminalSendSignal>(pkt.message) &&
+        !(p.info.capabilities & WireCapTerminalSendSignal)) {
+      if (pkt.request_id.value)
+        deliver_to_client(client_cookie, std::make_shared<const Bytes>(encode(
+            Packet{pkt.request_id, ErrorResponse{ErrorCode::Version,
+                "peer lacks terminal signal support"}})));
+      return;
+    }
     if (std::holds_alternative<TabUpdateIfRevision>(pkt.message) &&
         !(p.info.capabilities & WireCapTabUpdateIfRevision)) {
       if (pkt.request_id.value)

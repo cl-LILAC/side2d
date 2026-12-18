@@ -72,7 +72,6 @@ struct WsV2Host {
   std::function<bool(SessionId)> ensure_session_recovered;
   std::function<RebootRecoveryStatus(std::optional<SessionId>, bool dry_run)>
       recover_sessions;
-  std::function<void(SessionId, int sig)> signal_terminal;
   std::function<WsV2ResumeResult(uint64_t req_epoch, uint64_t req_cursor)>
       resume_ring;
   std::function<TranscriptPath(SessionId, const std::string &harness)>

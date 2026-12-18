@@ -3811,20 +3811,11 @@ struct WsV2Server::Impl {
         SessionId sid{req_u64(req, "session_id")};
         check_session_access(sid);
         int sig = parse_signal_value(req, "signal");
-        if (remote_host) {
-          dispatch_msg(TerminalClose{sid, sig},
-                       [sid, sig](const Message &) -> Json {
-                         return {{"session_id", u64_str(sid.value)},
-                                 {"signal", sig}};
-                       });
-          return;
-        }
-        host.signal_terminal(sid, sig);
-        audit(call_ctx, eff_host, method, scope_text, audit_target, "allow",
-              "ok");
-        send_json(c, make_ok_response(req_id,
-                                      {{"session_id", u64_str(sid.value)},
-                                       {"signal", sig}}));
+        dispatch_msg(TerminalSendSignal{sid, sig}, [sid, sig](const Message &reply) -> Json {
+          if (!std::holds_alternative<Ack>(reply))
+            throw Problem(ErrorCode::Io, "unexpected terminal signal response");
+          return {{"session_id", u64_str(sid.value)}, {"signal", sig}};
+        });
         return;
       }
 
