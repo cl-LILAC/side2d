@@ -1,4 +1,5 @@
 #include "daemon/ws_v2.hpp"
+#include "daemon/accept_ready.hpp"
 #include "daemon/log.hpp"
 #include "daemon/mesh_server.hpp"
 #include "daemon/transcript_parser.hpp"
@@ -5034,9 +5035,8 @@ struct WsV2Server::Impl {
   }
 
   void accept_client() {
-    for (;;) {
-      Fd s(accept4(listener.fd, nullptr, nullptr,
-                   SOCK_NONBLOCK | SOCK_CLOEXEC));
+    for (unsigned accepted = 0; accepted < 32; ++accepted) {
+      auto s = accept_ready(listener.fd);
       if (s.fd < 0) {
         if (errno == EINTR)
           continue;
@@ -5065,8 +5065,7 @@ struct WsV2Server::Impl {
 
   void accept_tcp_client(int listen_fd, bool use_tls) {
     for (unsigned accepted = 0; accepted < 32; ++accepted) {
-      Fd s(accept4(listen_fd, nullptr, nullptr,
-                   SOCK_NONBLOCK | SOCK_CLOEXEC));
+      auto s = accept_ready(listen_fd);
       if (s.fd < 0) {
         if (errno == EINTR)
           continue;

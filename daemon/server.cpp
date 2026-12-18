@@ -6,6 +6,7 @@
 #include "daemon/fleet.hpp"
 #include "daemon/holder.hpp"
 #include "daemon/image_fetch.hpp"
+#include "daemon/accept_ready.hpp"
 #include "daemon/log.hpp"
 #include "daemon/lsp.hpp"
 #include "daemon/mcp.hpp"
@@ -2251,7 +2252,7 @@ class Server {
     }
   }
   void accept_client() {
-    Fd s(accept4(listener.fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
+    auto s = accept_ready(listener.fd);
     if (s.fd < 0 && (errno == EINTR || errno == EAGAIN))
       return;
     sys_check(s.fd >= 0, "accept");
@@ -3115,22 +3116,87 @@ public:
     if (bound)
       unlink(path.c_str());
   }
+  std::map<int, uint64_t> paused_listeners;
+  std::map<std::string_view, uint64_t> source_failures;
+
+  // Guard only the event boundary. Storage and request handlers propagate
+  // failures to their caller. Never translate an unsuccessful write to Ack.
+  template <class F> bool isolate(std::string_view source, F &&work) {
+    try {
+      work();
+      return true;
+    } catch (const std::bad_alloc &) {
+      throw;
+    } catch (const AcceptPressure &e) {
+      watch(e.listener, 0);
+      paused_listeners[e.listener] = now_ms() + 250;
+    } catch (const std::exception &) {
+      // The exception may contain a client payload or a private path.
+    }
+    auto failures = ++source_failures[source];
+    if ((failures & (failures - 1)) == 0)
+      SIDE2_LOG_WARN("event", source << " failed (count=" << failures << ")");
+    return false;
+  }
+  void dispatch_event(int fd, uint32_t flags) {
+    if (fd == listener.fd)
+      isolate("ipc accept", [&] { accept_client(); });
+    else if (fd == activity.fd())
+      isolate("activity", [&] { activity.serve(activity_snapshot()); });
+    else if (fd == watcher.fd.fd)
+      isolate("watcher", [&] { reconcile(); });
+    else if (fd == transcript_watcher.fd())
+      isolate("transcript", [&] { flush_transcript_updates(); });
+    else if (fd == signals.fd)
+      isolate("signal", [&] { handle_signal(); });
+    else if (fleet && fleet->owns_fd(fd)) {
+      isolate("fleet", [&] {
+        fleet->handle_fd(fd, flags);
+        flush_fleet_updates();
+      });
+    } else if (ws_v2 && ws_v2->owns_fd(fd))
+      isolate("websocket", [&] { ws_v2->handle_fd(fd, flags); });
+    else if (mesh_server && mesh_server->owns_fd(fd))
+      isolate("mesh", [&] { mesh_server->handle_fd(fd, flags); });
+    else if (auto it = masters.find(fd); it != masters.end()) {
+      auto sid = it->second;
+      if (!isolate("terminal", [&] { handle_pty(fd, flags); })) {
+        auto current = terminals.find(sid);
+        if (current != terminals.end() && current->second->is_held()) {
+          masters.erase(fd);
+          try_reconnect_holder(*current->second);
+        }
+      }
+    } else if (auto it = clients.find(fd); it != clients.end()) {
+      auto &c = it->second;
+      if (!isolate("ipc client", [&] {
+            if (!c.drop && !c.closing && (flags & (EPOLLIN | EPOLLRDHUP)))
+              read_client(c);
+            if (!c.drop && (flags & EPOLLOUT))
+              write_client(c);
+          }) || (flags & (EPOLLHUP | EPOLLERR)))
+        c.drop = true;
+    } else {
+      isolate("lsp", [&] { lsp->event(fd, flags); });
+    }
+  }
   void run() {
     std::array<epoll_event, 64> events;
     while (running) {
-      drain_submit_queues();
+      isolate("queued input", [&] { drain_submit_queues(); });
       bool any_pending = false;
       int pending_wait_ms = 50;
       int expiry_wait_ms = -1;
       uint64_t loop_now = now_ms();
-      if (fleet) {
-        fleet->tick(loop_now);
-        flush_fleet_updates();
-      }
+      if (fleet)
+        isolate("fleet tick", [&] {
+          fleet->tick(loop_now);
+          flush_fleet_updates();
+        });
       if (ws_v2)
-        ws_v2->tick(loop_now);
+        isolate("websocket tick", [&] { ws_v2->tick(loop_now); });
       if (mesh_server)
-        mesh_server->tick(loop_now);
+        isolate("mesh tick", [&] { mesh_server->tick(loop_now); });
       if (recovery_cfg.mode == RebootRecoveryMode::Eager &&
           !pending_recoveries.empty() &&
           auto_recovered_count < recovery_cfg.max_auto) {
@@ -3148,7 +3214,9 @@ public:
         }
       }
       if (transcript_watcher.has_pending_work())
-        flush_transcript_updates(/*pending_only=*/true);
+        isolate("transcript tick", [&] {
+          flush_transcript_updates(/*pending_only=*/true);
+        });
       for (auto &[fd, c] : clients) {
         if (c.caller.expires_at_ms && !c.drop) {
           uint64_t now = wall_now_ms();
@@ -3162,7 +3230,10 @@ public:
             expiry_wait_ms = wait;
         }
         if (!c.pending_frames.empty() && !c.drop && !c.closing) {
-          flush_client_frames(c);
+          if (!isolate("frame output", [&] { flush_client_frames(c); })) {
+            c.drop = true;
+            continue;
+          }
           if (!c.pending_frames.empty()) {
             any_pending = true;
             if (c.queued < c.max_queued_bytes) {
@@ -3178,6 +3249,16 @@ public:
         }
       }
       int timeout = lsp->timeout();
+      for (auto it = paused_listeners.begin(); it != paused_listeners.end();) {
+        if (it->second <= loop_now) {
+          watch(it->first, EPOLLIN);
+          it = paused_listeners.erase(it);
+        } else {
+          int wait = int(it->second - loop_now);
+          timeout = timeout < 0 ? wait : std::min(timeout, wait);
+          ++it;
+        }
+      }
       if (expiry_wait_ms >= 0 && (timeout < 0 || expiry_wait_ms < timeout))
         timeout = expiry_wait_ms;
       if (!terminals.empty()) {
@@ -3185,14 +3266,16 @@ public:
         uint64_t rpc_soonest = UINT64_MAX;
         for (auto &[sid, t] : terminals) {
           if (t->is_held() && t->has_pending_rpcs()) {
-            t->expire_rpcs(now);
+            isolate("holder expiry", [&] { t->expire_rpcs(now); });
             rpc_soonest = std::min(rpc_soonest, t->next_rpc_deadline_ms());
           } else if (!t->is_held()) {
             uint64_t hdl = t->next_local_hold_deadline_ms();
             if (hdl > 0) {
               if (now >= hdl) {
-                auto hres = t->flush_local_hold_if_expired(now);
-                apply_pump_result(*t, hres);
+                isolate("pty flush", [&] {
+                  auto hres = t->flush_local_hold_if_expired(now);
+                  apply_pump_result(*t, hres);
+                });
               } else {
                 rpc_soonest = std::min(rpc_soonest, hdl);
               }
@@ -3207,14 +3290,16 @@ public:
             if (t->is_held() && t->fd.fd < 0)
               try_reconnect_holder(*t);
             if (t->summary.alive) {
-              publish_agent(*t, true);
-              identity_tick_ms =
-                  std::min(identity_tick_ms, probes[sid].next_probe_ms);
+              isolate("identity", [&] {
+                publish_agent(*t, true);
+                identity_tick_ms =
+                    std::min(identity_tick_ms, probes[sid].next_probe_ms);
+              });
             }
           }
-          reap_dead_terminals();
+          isolate("reaper", [&] { reap_dead_terminals(); });
         }
-        int wait = static_cast<int>(identity_tick_ms - now);
+        int wait = identity_tick_ms <= now ? 1 : int(identity_tick_ms - now);
         timeout = timeout < 0 ? wait : std::min(timeout, wait);
         if (rpc_soonest != UINT64_MAX) {
           int wait_ms = rpc_soonest <= now
@@ -3224,17 +3309,18 @@ public:
         }
       }
       if (!reconnecting.empty() || !reconnect_queue.empty()) {
-        poll_reconnects();
+        isolate("holder reconnect", [&] { poll_reconnects(); });
         if (!reconnecting.empty())
           timeout = timeout < 0 ? 5 : std::min(timeout, 5);
       }
       if (!late_holders.empty()) {
-        int wait = poll_late_holders(now_ms());
+        int wait = 250;
+        isolate("holder adoption", [&] { wait = poll_late_holders(now_ms()); });
         if (wait >= 0)
           timeout = timeout < 0 ? wait : std::min(timeout, wait);
       }
       if (activity.timeout(loop_now) == 0)
-        activity.publish(activity_snapshot(), loop_now);
+        isolate("activity tick", [&] { activity.publish(activity_snapshot(), loop_now); });
       if (int wait = activity.timeout(loop_now); wait >= 0)
         timeout = timeout < 0 ? wait : std::min(timeout, wait);
       if (any_pending)
@@ -3284,47 +3370,17 @@ public:
       if (n < 0 && errno == EINTR)
         continue;
       sys_check(n >= 0, "epoll_wait");
-      for (int i = 0; i < n && running; i++) {
-        int fd = events[i].data.fd;
-        auto flags = events[i].events;
-        if (fd == listener.fd)
-          accept_client();
-        else if (fd == activity.fd())
-          activity.serve(activity_snapshot());
-        else if (fd == watcher.fd.fd)
-          reconcile();
-        else if (fd == transcript_watcher.fd())
-          flush_transcript_updates();
-        else if (fd == signals.fd)
-          handle_signal();
-        else if (lsp->event(fd, flags))
-          continue;
-        else if (fleet && fleet->owns_fd(fd)) {
-          fleet->handle_fd(fd, flags);
-          flush_fleet_updates();
-        } else if (ws_v2 && ws_v2->owns_fd(fd)) {
-          ws_v2->handle_fd(fd, flags);
-        } else if (mesh_server && mesh_server->owns_fd(fd)) {
-          mesh_server->handle_fd(fd, flags);
-        } else if (masters.contains(fd))
-          handle_pty(fd, flags);
-        else if (auto it = clients.find(fd); it != clients.end()) {
-          auto &c = it->second;
-          if (!c.drop && !c.closing && (flags & (EPOLLIN | EPOLLRDHUP)))
-            read_client(c);
-          if (!c.drop && (flags & EPOLLOUT))
-            write_client(c);
-          if (flags & (EPOLLHUP | EPOLLERR))
-            c.drop = true;
-        }
-      }
-      lsp->tick();
+      for (int i = 0; i < n && running; i++)
+        dispatch_event(events[i].data.fd, events[i].events);
+      isolate("lsp tick", [&] { lsp->tick(); });
       for (auto &[fd, c] : clients) {
         if (c.drop) {
-          mcp->disconnected(c.cookie);
+          isolate("mcp cleanup", [&] { mcp->disconnected(c.cookie); });
           if (c.fleet_bound && fleet)
-            fleet->unbind_client(c.cookie);
-          transcript_watcher.remove_client(c.cookie);
+            isolate("fleet cleanup", [&] { fleet->unbind_client(c.cookie); });
+          isolate("transcript cleanup", [&] {
+            transcript_watcher.remove_client(c.cookie);
+          });
         }
       }
       std::erase_if(clients, [this](const auto &entry) {
@@ -3333,7 +3389,7 @@ public:
         // A forked peer can retain the socket until exec, keeping its epoll
         // registration alive after close. Remove it before the descriptor
         // number can be reused by another IPC or WebSocket connection.
-        watch(entry.first, 0, EPOLL_CTL_DEL);
+        epoll_ctl(loop.fd, EPOLL_CTL_DEL, entry.first, nullptr);
         return true;
       });
     }

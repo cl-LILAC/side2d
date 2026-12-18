@@ -74,7 +74,7 @@ add_custom_command(TARGET side2d POST_BUILD
 include(CTest)
 if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
-  foreach(suite activity mcp_server mcp_benchmark mcp_failover_test cli_and_resume phone_ws_test tui_test install_release_test ws_v2_test ws_tls_test phase3_auth_mesh_test reboot_recovery_test)
+  foreach(suite activity mcp_server mcp_benchmark mcp_failover_test cli_and_resume phone_ws_test tui_test install_release_test ws_v2_test ws_tls_test event_pressure_test phase3_auth_mesh_test reboot_recovery_test)
     add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:side2d>)
     set_tests_properties(${suite} PROPERTIES TIMEOUT 40 ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
   endforeach()

@@ -1,4 +1,5 @@
 #include "daemon/mesh_server.hpp"
+#include "daemon/accept_ready.hpp"
 #include "daemon/log.hpp"
 #include "shared/io.hpp"
 #include <algorithm>
@@ -1134,9 +1135,8 @@ struct MeshServer::Impl {
 
   void accept_clients() {
     uint64_t now = now_ms_fn ? now_ms_fn() : monotonic_ms();
-    for (;;) {
-      Fd s(accept4(listener.fd, nullptr, nullptr,
-                   SOCK_NONBLOCK | SOCK_CLOEXEC));
+    for (unsigned accepted = 0; accepted < 32; ++accepted) {
+      auto s = accept_ready(listener.fd);
       if (s.fd < 0) {
         if (errno == EINTR)
           continue;
