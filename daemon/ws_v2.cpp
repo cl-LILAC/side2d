@@ -1586,13 +1586,20 @@ struct WsV2Server::Impl {
     uint64_t snapshot_request{};
   };
 
+  struct PendingAttach {
+    SessionId sid;
+    uint64_t deadline_ms;
+    Json req_id;
+    std::string scope;
+  };
+
   struct PeerBinding {
     uint64_t peer_cookie{};
     std::string peer_id;
     uint64_t next_req_id{1};
     bool has_lifecycle_events{false};
     std::map<SessionId, RemoteAttachedTerm> attached;
-    std::map<uint64_t, SessionId> pending_attach_reqs;
+    std::map<uint64_t, PendingAttach> pending_attach_reqs;
     std::map<uint64_t, std::function<void(const Message &)>> transcript_replies;
   };
 
@@ -2261,6 +2268,49 @@ struct WsV2Server::Impl {
     return pit;
   }
 
+  // Only the correlated owner snapshot can commit an attachment. Consume
+  // before replying or forwarding a detach (either may close the binding).
+  void finish_attach(Client &c, PeerBinding &pb, uint64_t rid,
+                     const TerminalFrame *frame, std::string code = "io",
+                     std::string_view reason = "peer disconnected during attach",
+                     bool release = true) {
+    auto entry = pb.pending_attach_reqs.extract(rid);
+    if (entry.empty())
+      return;
+    auto &pending = entry.mapped();
+    auto sid = pending.sid;
+    auto active = pb.attached.find(sid);
+    bool current = active != pb.attached.end() &&
+                   active->second.snapshot_request == rid;
+    CallerContext ctx = c.caller;
+    if (pending.req_id.is_number_unsigned())
+      ctx.req_id = pending.req_id.get<uint64_t>();
+    else if (pending.req_id.is_string())
+      ctx.op_id = pending.req_id.get<std::string>();
+    bool success = current && frame && frame->session_id == sid;
+    audit(ctx, pb.peer_id, "terminal.attach", pending.scope,
+          "session:" + u64_str(sid.value),
+          !success && code == "permission_denied" ? "deny" : "allow",
+          success ? "ok" : code);
+    if (success) {
+      active->second.snapshot_request = 0;
+      send_json(c, make_ok_response(pending.req_id,
+                                    {{"session_id", u64_str(sid.value)},
+                                     {"host", pb.peer_id}, {"attached", true},
+                                     {"cols", frame->cols}, {"rows", frame->rows},
+                                     {"generation", u64_str(frame->generation.value)},
+                                     {"binary_frames", active->second.binary_frames}}));
+    } else {
+      if (!c.drop && !c.closing)
+        send_json(c, make_err_response(pending.req_id, code, reason));
+      if (current) {
+        pb.attached.erase(active);
+        if (release && host.forward_peer_packet)
+          host.forward_peer_packet(pb.peer_cookie, Packet{RequestId{0}, TerminalDetach{sid}});
+      }
+    }
+  }
+
   void handle_peer_closed(int cfd, uint64_t client_cookie,
                           const std::string &peer_id, uint64_t peer_cookie) {
     auto cit = clients.find(cfd);
@@ -2272,7 +2322,11 @@ struct WsV2Server::Impl {
       // A peer can disappear while the hub WebSocket remains connected.
       // Retire only this binding's watches and finish both stages of any
       // outstanding transcript.subscribe, even if no reply can arrive.
-      auto pending = std::move(pit->second.transcript_replies);
+      auto &binding = pit->second;
+      while (!binding.pending_attach_reqs.empty())
+        finish_attach(cit->second, binding, binding.pending_attach_reqs.begin()->first,
+                      nullptr, "io", "peer disconnected during attach", false);
+      auto pending = std::move(binding.transcript_replies);
       cit->second.peer_bindings.erase(pit);
       std::vector<uint64_t> retired;
       for (const auto &[id, sub] : transcript_subs) {
@@ -2331,44 +2385,40 @@ struct WsV2Server::Impl {
       return;
     }
 
-    if (std::holds_alternative<ErrorResponse>(pkt.message)) {
-      if (pkt.request_id.value != 0) {
-        if (auto rit = pb.pending_attach_reqs.find(pkt.request_id.value);
-            rit != pb.pending_attach_reqs.end()) {
-          auto active = pb.attached.find(rit->second);
-          if (active != pb.attached.end() &&
-              active->second.snapshot_request == pkt.request_id.value)
-            pb.attached.erase(active);
-          pb.pending_attach_reqs.erase(rit);
-        }
-      }
+    // A push for the same session cannot stand in for the snapshot. While
+    // waiting, withhold live frames and reject mismatched owner replies.
+    auto rid = pkt.request_id.value;
+    auto pending = pb.pending_attach_reqs.find(rid);
+    if (rid && pending == pb.pending_attach_reqs.end())
       return;
-    }
-
-    if (!allows_host(c.caller, peer_id))
-      return;
-
-    // Terminal frames (both initial TerminalAttach snapshot replies and live pushes)
     std::optional<TerminalFrame> unpacked;
     const TerminalFrame *tf = std::get_if<TerminalFrame>(&pkt.message);
-    if (!tf) {
-      if (const auto *cf = std::get_if<CompactTerminalFrame>(&pkt.message)) {
-        unpacked = unpack_frame(*cf);
-        tf = &(*unpacked);
+    if (const auto *cf = std::get_if<CompactTerminalFrame>(&pkt.message)) {
+      unpacked = unpack_frame(*cf);
+      tf = &*unpacked;
+    }
+    if (rid) {
+      if (const auto *err = std::get_if<ErrorResponse>(&pkt.message)) {
+        finish_attach(c, pb, rid, nullptr, map_error_code(err->code, err->message),
+                      err->message);
+        return;
+      }
+      if (!tf || tf->session_id != pending->second.sid) {
+        finish_attach(c, pb, rid, nullptr, "io", "invalid terminal snapshot from owner");
+        return;
       }
     }
+    if (!allows_host(c.caller, peer_id))
+      return;
     if (tf) {
-      if (pkt.request_id.value != 0)
-        pb.pending_attach_reqs.erase(pkt.request_id.value);
-      if (!has_scopes(c.caller, Scope::TermRead))
-        return;
-      if (!allows_session(c.caller, tf->session_id.value, std::nullopt))
+      if (!has_scopes(c.caller, Scope::TermRead) ||
+          !allows_session(c.caller, tf->session_id.value, std::nullopt))
         return;
       auto ait = pb.attached.find(tf->session_id);
-      if (ait == pb.attached.end() ||
-          ait->second.snapshot_request != pkt.request_id.value)
+      if (ait == pb.attached.end() || ait->second.snapshot_request != rid)
         return;
-      ait->second.snapshot_request = 0;
+      if (rid)
+        finish_attach(c, pb, rid, tf);
       if (ait->second.binary_frames) {
         Bytes payload = stream_frame(*tf, ait->second.stream_id);
         auto ws_blob =
@@ -2383,9 +2433,15 @@ struct WsV2Server::Impl {
       return;
     }
 
-    // Only forward push events (request_id == 0) beyond this point.
-    if (pkt.request_id.value != 0)
-      return;
+    // Session removal also invalidates pending snapshots for readers
+    // without a metadata subscription.
+    if (auto *lc = std::get_if<TerminalLifecycleEvent>(&pkt.message);
+        lc && lc->kind == TerminalLifecycleKind::Removed) {
+      auto removed = pb.attached.extract(lc->session_id);
+      if (!removed.empty() && removed.mapped().snapshot_request)
+        finish_attach(c, pb, removed.mapped().snapshot_request, nullptr,
+                      "not_found", "terminal removed during attach");
+    }
 
     uint64_t cur = host.current_cursor ? host.current_cursor() : 0;
     if (const auto *ex = std::get_if<TerminalExited>(&pkt.message)) {
@@ -2432,8 +2488,6 @@ struct WsV2Server::Impl {
       translated->payload["host"] = peer_id;
     } else if (const auto *lc =
                    std::get_if<TerminalLifecycleEvent>(&pkt.message)) {
-      if (lc->kind == TerminalLifecycleKind::Removed)
-        pb.attached.erase(lc->session_id);
       if (constrained &&
           !allows_session(c.caller, lc->session_id.value, std::nullopt))
         return;
@@ -3579,10 +3633,19 @@ struct WsV2Server::Impl {
           }
 
           auto pit = ensure_peer_binding(c, eff_host);
+          if (auto old = pit->second.attached.find(sid);
+              old != pit->second.attached.end() && old->second.snapshot_request) {
+            finish_attach(c, pit->second, old->second.snapshot_request, nullptr,
+                          "cancelled", "superseded by another attach");
+            pit = ensure_peer_binding(c, eff_host);
+          }
+          if (pit->second.pending_attach_reqs.size() >= 64)
+            throw Problem(ErrorCode::Limit, "too many pending terminal attachments");
           uint64_t pcookie = pit->second.peer_cookie;
           uint64_t att_rid = pit->second.next_req_id++;
           pit->second.attached[sid] = RemoteAttachedTerm{binary_frames, stream_id, att_rid};
-          pit->second.pending_attach_reqs[att_rid] = sid;
+          pit->second.pending_attach_reqs.emplace(
+              att_rid, PendingAttach{sid, host.now_ms() + 4000, req_id, scope_text});
 
           if (want_resize) {
             host.forward_peer_packet(
@@ -3594,17 +3657,7 @@ struct WsV2Server::Impl {
           host.forward_peer_packet(
               pcookie,
               Packet{RequestId{att_rid}, TerminalAttach{sid, Generation{0}}});
-          if (!c.peer_bindings.contains(eff_host))
-            throw Problem(ErrorCode::Io, "peer disconnected during attach");
-
-          audit(call_ctx, eff_host, method, scope_text, audit_target, "allow",
-                "ok");
-          send_json(c, make_ok_response(
-                           req_id,
-                           {{"session_id", u64_str(sid.value)},
-                            {"host", eff_host},
-                            {"attached", true},
-                            {"binary_frames", binary_frames}}));
+          // A synchronous peer close already completed the pending request.
           return;
         }
         if (host.ensure_session_recovered)
@@ -3649,7 +3702,10 @@ struct WsV2Server::Impl {
           if (auto pit = c.peer_bindings.find(eff_host);
               pit != c.peer_bindings.end()) {
             uint64_t pcookie = pit->second.peer_cookie;
-            pit->second.attached.erase(sid);
+            auto removed = pit->second.attached.extract(sid);
+            if (!removed.empty() && removed.mapped().snapshot_request)
+              finish_attach(c, pit->second, removed.mapped().snapshot_request, nullptr,
+                            "cancelled", "detached before snapshot");
             if (host.forward_peer_packet) {
               host.forward_peer_packet(
                   pcookie, Packet{RequestId{0}, TerminalDetach{sid}});
@@ -5634,6 +5690,17 @@ struct WsV2Server::Impl {
         c.drop = true;
         continue;
       }
+      if (!c.drop && !c.closing && !c.peer_bindings.empty()) {
+        // Detach may synchronously drop a binding. Resolve it again each time.
+        std::vector<std::pair<std::string, uint64_t>> overdue;
+        for (const auto &[peer, pb] : c.peer_bindings)
+          for (const auto &[rid, pending] : pb.pending_attach_reqs)
+            if (now_ms >= pending.deadline_ms)
+              overdue.emplace_back(peer, rid);
+        for (const auto &[peer, rid] : overdue)
+          if (auto it = c.peer_bindings.find(peer); it != c.peer_bindings.end())
+            finish_attach(c, it->second, rid, nullptr, "io", "remote attach timed out");
+      }
       if (!c.drop && !c.closing && c.ping_at && now_ms >= c.ping_at) {
         c.ping_at = 0;
         c.pong_by = now_ms + std::min<uint64_t>(host.idle_ping_ms, 30000);
@@ -5653,6 +5720,10 @@ struct WsV2Server::Impl {
         best = wait;
     };
     for (const auto &[fd, c] : clients) {
+      if (!c.closing && !c.drop)
+        for (const auto &[peer, pb] : c.peer_bindings)
+          for (const auto &[rid, pending] : pb.pending_attach_reqs)
+            schedule(pending.deadline_ms, now_ms);
       if (!c.upgraded)
         schedule(c.handshake_deadline, now_ms);
       if (c.ping_at && !c.closing)

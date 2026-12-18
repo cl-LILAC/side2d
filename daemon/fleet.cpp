@@ -1066,6 +1066,10 @@ struct FleetMesh::Impl {
       p.cached_welcome.layout = lu->layout;
     } else if (const auto *lc = std::get_if<TerminalLifecycleEvent>(&msg)) {
       if (lc->kind == TerminalLifecycleKind::Removed) {
+        p.attach_refcount.erase(lc->session_id);
+        for (auto cookie : p.bound_cookies)
+          if (auto bound = bound_clients.find(cookie); bound != bound_clients.end())
+            bound->second.attached_sessions.erase(lc->session_id);
         std::erase_if(p.info.terminals, [&](const TerminalSummary &t) {
           return t.session_id == lc->session_id;
         });
@@ -1890,6 +1894,20 @@ struct FleetMesh::Impl {
     // 5. TerminalDetach: only forward upstream when the LAST bound client detaches.
     if (auto *det = std::get_if<TerminalDetach>(&pkt.message)) {
       SessionId sid = det->session_id;
+      // A cancelled snapshot must not tear down a newer attach on a late
+      // error. The downstream has explicitly released this session.
+      for (auto it = p.inflight.begin(); it != p.inflight.end();) {
+        auto &pending = it->second;
+        if (pending.is_attach && pending.client_cookie == client_cookie &&
+            pending.attach_sid == sid) {
+          pending.newly_attached = false;
+          if (!pkt.request_id.value) { // one-way release, no waiter remains
+            it = p.inflight.erase(it);
+            continue;
+          }
+        }
+        ++it;
+      }
       bool forward_detach = false;
       if (bc.attached_sessions.erase(sid) > 0) {
         if (auto rc = p.attach_refcount.find(sid);

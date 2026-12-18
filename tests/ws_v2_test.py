@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -1086,6 +1087,46 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
             for t in tl_b["payload"]["terminals"]
         ), tl_b
 
+        missing = c.call("terminal.attach", {"host": "peer2", "session_id": "10001"})
+        assert not missing["ok"] and missing["error"]["code"] == "not_found", missing
+
+        # Pipeline changes while only the private owner is stopped. The hub
+        # must keep serving local traffic and reply once to every request.
+        def submit(rid, method="terminal.attach"):
+            req = {"type": method, "host": "peer2", "id": rid, "session_id": sid_peer}
+            c.send_frame(1, json.dumps(req).encode())
+
+        def response(timeout=2):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                msg = c.recv_json(max(.05, deadline - time.monotonic()))
+                if msg.get("type") == "response":
+                    return msg
+            raise AssertionError("expected correlated response")
+
+        p_peer.send_signal(signal.SIGSTOP)
+        try:
+            submit("first")
+            submit("second")
+            submit("detach", "terminal.detach")
+            for rid in ("first", "second"):
+                err = response()
+                assert err["id"] == rid and err["error"]["code"] == "cancelled", err
+            detached = response()
+            assert detached["id"] == "detach" and detached["ok"], detached
+            submit("stalled")
+            c.send_frame(1, b'{"type":"ping","id":"progress"}')
+            pong = response()
+            assert pong["ok"] and pong["id"] == "progress", pong
+            timeout = response(6)
+            assert timeout["id"] == "stalled" and "timed out" in timeout["error"]["message"], timeout
+        finally:
+            p_peer.send_signal(signal.SIGCONT)
+        # Fresh owner RPC is a barrier for stale frames from all three snapshots.
+        submit("fresh")
+        fresh = response()
+        assert fresh["id"] == "fresh" and fresh["ok"] and "generation" in fresh["payload"], fresh
+
         # 2. Remote terminal.attach with binary_frames: true + follow-active resize on Peer B
         att = c.call(
             "terminal.attach",
@@ -1103,6 +1144,7 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         assert att["payload"]["host"] == "peer2", att
         assert att["payload"]["attached"] is True, att
         assert att["payload"]["binary_frames"] is True, att
+        assert (att["payload"]["cols"], att["payload"]["rows"]) == (92, 26), att
 
         def screen_contains(frame_dict, needle):
             return any(needle in txt for txt in frame_dict["dirty_rows"].values())
@@ -1324,6 +1366,19 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         )
         assert ev_ex["host"] == "peer2", ev_ex
         assert c.call("terminal.close", {"session_id": sid_hub, "signal": "SIGKILL"})["ok"] is True
+        p_peer.send_signal(signal.SIGSTOP)
+        try:
+            submit("lost-peer")
+            c.send_frame(1, b'{"type":"ping","id":"ready"}')
+            assert response()["id"] == "ready"
+            p_peer.kill()
+            lost = response(3)
+            assert lost["id"] == "lost-peer" and not lost["ok"], lost
+            assert "disconnect" in lost["error"]["message"], lost
+            assert c.call("ping")["ok"]
+        finally:
+            if p_peer.poll() is None:
+                p_peer.send_signal(signal.SIGCONT)
         c.close()
     finally:
         stop_daemon(p_hub)
