@@ -281,3 +281,32 @@ CLI, key, paste and bridge input. The daemon accepts up to 256 deferred items
 and 4 MiB per session. Queued input is discarded if the terminal exits.
 An acknowledgement confirms acceptance by the daemon, with no guarantee
 that a process acted on the input.
+
+### Delayed operations
+
+Match replies by request ID. A later read can finish before an earlier one.
+One daemon can run one outbound mesh operation at a time. A concurrent join,
+ping, release publication, release sync or config sync may return
+`mesh operation busy`. Local terminal I/O, health checks and revocation stay
+available during network waits. DNS resolution can keep the worker occupied
+until the system resolver returns.
+
+Disconnecting abandons any unfinished local commit. Revoking a peer cancels
+the outbound operation. New release candidates remain private to the local
+verifier until acceptance. The daemon rechecks trust before self-check and
+before acceptance. It sends best-effort announcements after local publication.
+A lost reply can therefore follow publication, a consumed invitation or a
+started updater. Check `mesh.list`, `mesh.update_status` or `mesh.config_status`
+as appropriate before retrying a change.
+
+Transcript discovery by session shares an eight-request queue across local
+IPC and WebSocket clients. The two-second budget starts on admission.
+Unsubscribe by session to cancel a pending local subscription. Discovery
+rechecks session identity before binding a path. A changed session can
+produce `not_found` and a subsequent subscription can resolve its new identity.
+
+MCP terminal reads share one 2.5-second deadline across the holder queries.
+Workspace context snapshots editor state before asking the file worker for
+Git status. File search and Git status share a four-request queue. These
+limits cover the named operations. Compound workspace writes and reboot
+recovery still serialize some shell launches on the daemon loop.
