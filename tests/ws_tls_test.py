@@ -137,6 +137,69 @@ def run(binary, root):
             stop_proc(proc)
 
 
+    # The per-host installation enables WSS in place on BOTH original
+    # ports. The key never belongs to the client or mesh trust database.
+    env = clean_env({"HOME": str(root), "XDG_CONFIG_HOME": str(root)})
+    ctl = binary.with_name("side2ctl")
+    legacy = root / "phone"
+    legacy.write_text(os.urandom(32).hex())
+    legacy.chmod(0o600)
+    bridge_args = [ctl, "--socket", sock, "ws-serve", "--token-file", legacy,
+                   "--state-dir", state, "--listen"]
+    for cmd in ([binary, "--socket", sock, "--state-dir", state, "--ws-v2-listen"],
+                bridge_args):
+        result = subprocess.run([*cmd, "0.0.0.0:0"], env=env, capture_output=True, timeout=5)
+        assert result.returncode > 0 and b"require WSS" in result.stderr
+    installed = root / "side2/wss"
+    installed.mkdir(mode=0o700, parents=True)
+    (installed / "chain.pem").write_bytes(cert.read_bytes())
+    for cmd in ([binary, "--socket", sock, "--state-dir", state, "--ws-v2-listen"],
+                bridge_args):
+        result = subprocess.run([*cmd, f"{addr}:{port}"], env=env,
+                                capture_output=True, timeout=5)
+        assert result.returncode > 0 and b"private key" in result.stderr
+    (installed / "key.pem").write_bytes(key.read_bytes())
+    (installed / "key.pem").chmod(0o600)
+    proc = start_daemon(binary, sock, state, plain, env)
+    bridge = None
+    try:
+        wait_for_tcp(port)  # A rejected configuration may leave stale Unix socket names.
+        admin = WsClient(unix_path=ws)
+        assert admin.recv_json()["listeners"] == [{"address": f"{addr}:{port}", "tls": True}]
+        record = admin.call("token.issue", {"label": "wss", "scopes": "workspace:read"})["payload"]
+        admin.close()
+        peer = WsClient(tcp_port=port, tls=context, bearer=record["token"])
+        assert peer.status == 101 and peer.recv_json()["type"] == "welcome"
+        assert peer.call("ping")["ok"]
+        peer.close()
+        bridge = subprocess.Popen([*bridge_args, f"{addr}:{secure}", "--fleet"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        wait_for_tcp(secure)
+        for tcp in (port, secure):
+            with socket.create_connection((addr, tcp), timeout=2) as raw:
+                raw.sendall(b"GET /v1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                try:
+                    assert not raw.recv(128).startswith(b"HTTP")
+                except ConnectionResetError:
+                    pass
+        for token, status in ((None, 401), (record["token"], 401), (legacy.read_text(), 101)):
+            phone = WsClient(tcp_port=secure, tls=context, path="/v1",
+                             protocol="side2.phone.v1", bearer=token)
+            try:
+                assert phone.status == status
+                if status == 101:
+                    assert phone.sock.version() == "TLSv1.3"
+                    assert phone.recv_json()["type"] == "welcome"
+                    assert phone.call("ping")["ok"]
+                    legacy.write_text(os.urandom(32).hex())
+                    assert phone.recv_json(timeout=3).get("code") == 1008
+            finally:
+                phone.close()
+    finally:
+        stop_proc(bridge)
+        stop_proc(proc)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="side2-wss-") as path:
         run(Path(sys.argv[1]).resolve(), Path(path))

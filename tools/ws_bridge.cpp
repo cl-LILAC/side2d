@@ -1,6 +1,7 @@
 // `side2ctl ws-serve` — Phone Protocol v1 bridge. See docs/PHONE_PROTOCOL.md.
 #include "tools/ws_bridge.hpp"
 #include "daemon/config_store.hpp"
+#include "daemon/crypto.hpp"
 #include "daemon/ops.hpp"
 #include "shared/fleet_config.hpp"
 #include "shared/io.hpp"
@@ -735,7 +736,8 @@ struct Options {
   std::string listen = "127.0.0.1:8782";
   std::string token, token_file, socket, state_dir;
   bool print_token{};
-  bool allow_query_token{};
+  bool allow_query_token{}, allow_cleartext{};
+  std::string tls_cert, tls_key;
   bool fleet{};
   std::vector<PeerSpec> cli_peers;
 };
@@ -1047,8 +1049,13 @@ struct Answer {
 
 struct Conn {
   V1Grant grant;
+  TlsChannel tls;
+  size_t write_retry{};
+  uint64_t upgrade_by{}, drain_by{};
   bool expired() const {
-    return grant.expires_at_ms && token_clock_ms() >= grant.expires_at_ms;
+    return (!upgraded && now_ms() >= upgrade_by) ||
+           (drain_by && now_ms() >= drain_by) ||
+           (grant.expires_at_ms && token_clock_ms() >= grant.expires_at_ms);
   }
   uint64_t cid{};
   Fd tcp, daemon;
@@ -1173,6 +1180,7 @@ private:
   }
 
   Fd ep, listener;
+  MeshTlsContext tls;
   uint64_t next_cid{1};
   std::map<uint64_t, std::unique_ptr<Conn>> conns;
   std::map<int, uint64_t> by_fd;
@@ -1191,9 +1199,13 @@ private:
     epoll_ctl(ep.fd, op, fd, &ev);
   }
   void rearm(Conn &c) {
-    if (c.tcp.fd >= 0)
-      watch(c.tcp.fd, EPOLLIN | EPOLLRDHUP | (c.out.empty() ? 0u : unsigned(EPOLLOUT)),
-            EPOLL_CTL_MOD);
+    if (c.tcp.fd >= 0) {
+      uint32_t ev = EPOLLIN | EPOLLRDHUP;
+      if (c.tls.want_write() || (!c.out.empty() &&
+          (!c.write_retry || !c.tls.want_read())))
+        ev |= EPOLLOUT;
+      watch(c.tcp.fd, ev, EPOLL_CTL_MOD);
+    }
     if (c.daemon.fd >= 0) {
       uint32_t ev = c.dout.empty() ? 0u : unsigned(EPOLLOUT);
       if (!c.daemon_paused)
@@ -1266,6 +1278,10 @@ private:
 };
 
 void Server::bind_listener() {
+  if (!opt.tls_cert.empty() || !opt.tls_key.empty())
+    tls = MeshTlsContext::make_tls_server_files(opt.tls_cert, opt.tls_key);
+  else if (auto files = installed_websocket_identity(side2_config_dir().string()))
+    tls = MeshTlsContext::make_tls_server_files(files->certificate, files->private_key);
   std::string host = opt.listen, port;
   if (!host.empty() && host[0] == '[') {
     auto close = host.find(']');
@@ -1294,6 +1310,10 @@ void Server::bind_listener() {
                              gai_strerror(rc));
   std::string last = "no address";
   for (auto *ai = res; ai; ai = ai->ai_next) {
+    if (!tls.valid() && !opt.allow_cleartext && !is_loopback_address(ai->ai_addr)) {
+      last = "network WebSockets require WSS or explicit --allow-cleartext-ws";
+      continue;
+    }
     Fd s(socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK,
                 ai->ai_protocol));
     if (s.fd < 0)
@@ -1330,16 +1350,17 @@ void Server::bind_listener() {
     tailnet = addr[0] == 'f' && addr[1] == 'd' && addr[2] == '7' && addr[3] == 'a';
   }
   std::string shown = ss.ss_family == AF_INET6 ? "[" + std::string(addr) + "]" : addr;
-  std::cout << "side2 phone bridge: listening on ws://" << shown << ":" << actual
+  std::cout << "side2 phone bridge: listening on "
+            << (tls.valid() ? "wss://" : "ws://") << shown << ":" << actual
             << "/v1 (daemon " << opt.socket << ")" << std::endl;
-  if (!loopback && !tailnet)
+  if (!tls.valid() && !loopback && !tailnet)
     std::cerr << "side2 phone bridge: warning: " << shown
               << " is not loopback or Tailscale; traffic is plain ws:// — keep it "
                  "on a trusted network or put TLS in front\n";
 }
 
 void Server::accept_all() {
-  for (;;) {
+  for (unsigned count = 0; count < 32; ++count) {
     sockaddr_storage ss{};
     socklen_t n = sizeof ss;
     int fd = accept4(listener.fd, reinterpret_cast<sockaddr *>(&ss), &n,
@@ -1352,7 +1373,8 @@ void Server::accept_all() {
     if (conns.size() >= max_clients) {
       const char busy[] = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: "
                           "0\r\nConnection: close\r\n\r\n";
-      (void)!send(fd, busy, sizeof busy - 1, MSG_NOSIGNAL);
+      if (!tls.valid())
+        (void)!send(fd, busy, sizeof busy - 1, MSG_NOSIGNAL);
       close(fd);
       continue;
     }
@@ -1361,6 +1383,14 @@ void Server::accept_all() {
     auto c = std::make_unique<Conn>();
     c->cid = next_cid++;
     c->tcp = Fd(fd);
+    c->upgrade_by = now_ms() + 5000;
+    if (tls.valid()) {
+      try {
+        c->tls = tls.accept(fd);
+      } catch (const std::exception &) {
+        continue;
+      }
+    }
     by_fd[fd] = c->cid;
     watch(fd, EPOLLIN | EPOLLRDHUP, EPOLL_CTL_ADD);
     conns.emplace(c->cid, std::move(c));
@@ -1380,6 +1410,10 @@ void Server::handle_http(Conn &c) {
   if (end == c.in.npos) {
     if (c.in.size() > max_http_header)
       http_reply(c, "431 Request Header Fields Too Large", "headers too large\n");
+    return;
+  }
+  if (end + 4 > max_http_header) {
+    http_reply(c, "431 Request Header Fields Too Large", "headers too large\n");
     return;
   }
   std::string head = c.in.substr(0, end);
@@ -2715,34 +2749,75 @@ void Server::flush_daemon(Conn &c) {
 
 void Server::flush_tcp(Conn &c) {
   while (!c.out.empty()) {
-    auto n = send(c.tcp.fd, c.out.data(), c.out.size(), MSG_NOSIGNAL);
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n < 0 && errno == EAGAIN)
-      break;
+    if (!c.drain_by)
+      c.drain_by = now_ms() + 30000;
+    ssize_t n;
+    if (c.tls.valid()) {
+      // OpenSSL accepts a relocated buffer, but a retry must have the
+      // same data and length even when more output has been appended.
+      if (!c.write_retry)
+        c.write_retry = std::min<size_t>(16384, c.out.size());
+      auto result = c.tls.write({reinterpret_cast<const uint8_t *>(c.out.data()),
+                                 c.write_retry});
+      if (result.status == TlsStepResult::WantRead ||
+          result.status == TlsStepResult::WantWrite)
+        break;
+      c.write_retry = 0;
+      n = result.status == TlsStepResult::Ok ? ssize_t(result.bytes) : -1;
+    } else {
+      n = send(c.tcp.fd, c.out.data(), c.out.size(), MSG_NOSIGNAL);
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n < 0 && errno == EAGAIN)
+        break;
+    }
     if (n <= 0) {
       drop(c);
       return;
     }
     c.out.erase(0, size_t(n));
+    c.drain_by = c.out.empty() ? 0 : now_ms() + 30000;
   }
-  if (c.out.empty() && c.close_after_flush)
+  if (c.out.empty() && c.close_after_flush) {
+    if (c.tls.valid())
+      (void)c.tls.shutdown();
     drop(c);
+  }
   if (c.daemon_paused && c.out.size() <= pause_daemon_at / 2)
     c.daemon_paused = false;
 }
 
 void Server::on_tcp(Conn &c, uint32_t events) {
-  if (events & EPOLLOUT)
+  if (c.tls.valid() && !c.tls.handshake_done()) {
+    auto progress = c.tls.handshake_step();
+    if (progress == TlsStepResult::WantRead || progress == TlsStepResult::WantWrite)
+      return;
+    if (progress != TlsStepResult::Ok)
+      return drop(c);
+    events |= EPOLLIN;
+  }
+  if ((events & EPOLLOUT) || c.write_retry)
     flush_tcp(c);
-  if (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) {
+  if (c.dead || c.write_retry || c.close_after_flush)
+    return;
+  if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) ||
+      (c.tls.valid() && c.tls.want_write())) {
     char block[65536];
-    for (;;) {
-      auto n = recv(c.tcp.fd, block, sizeof block, 0);
-      if (n < 0 && errno == EINTR)
-        continue;
-      if (n < 0 && errno == EAGAIN)
-        break;
+    for (unsigned i = 0; i < 4 || (c.tls.valid() && c.tls.has_pending_read()); ++i) {
+      ssize_t n;
+      if (c.tls.valid()) {
+        auto result = c.tls.read({reinterpret_cast<uint8_t *>(block), sizeof block});
+        if (result.status == TlsStepResult::WantRead ||
+            result.status == TlsStepResult::WantWrite)
+          break;
+        n = result.status == TlsStepResult::Ok ? ssize_t(result.bytes) : -1;
+      } else {
+        n = recv(c.tcp.fd, block, sizeof block, 0);
+        if (n < 0 && errno == EINTR)
+          continue;
+        if (n < 0 && errno == EAGAIN)
+          break;
+      }
       if (n <= 0) {
         drop(c);
         return;
@@ -2757,6 +2832,8 @@ void Server::on_tcp(Conn &c, uint32_t events) {
         break;
       }
     }
+    if (c.close_after_flush || c.dead)
+      return;
     if (!c.upgraded)
       handle_http(c);
     else
@@ -4335,6 +4412,7 @@ void usage() {
                "--token-file PATH]\n"
                "                        [--socket SIDE2D_SOCKET] [--fleet] "
                "[--peer NAME=unix:SOCK|ssh:TARGET] [--print-token] [--allow-query-token]\n"
+               "  [--tls-cert CHAIN --tls-key KEY] [--allow-cleartext-ws]\n"
                "  default listen 127.0.0.1:8782 (pass your Tailscale IP or "
                "0.0.0.0 explicitly)\n"
                "  --fleet aggregates local side2d + peers from fleet.lua/hosts.lua\n"
@@ -4365,6 +4443,12 @@ int ws_serve_main(int argc, char **argv, const std::string &socket_path) {
         o.socket = value();
       else if (a == "--state-dir")
         o.state_dir = value();
+      else if (a == "--tls-cert")
+        o.tls_cert = value();
+      else if (a == "--tls-key")
+        o.tls_key = value();
+      else if (a == "--allow-cleartext-ws")
+        o.allow_cleartext = true;
       else if (a == "--allow-query-token")
         o.allow_query_token = true;
       else if (a == "--print-token")

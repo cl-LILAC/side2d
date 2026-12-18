@@ -3334,6 +3334,10 @@ int main(int argc, char **argv) {
         disable_ws_unix = true;
         continue;
       }
+      if (opt == "--allow-cleartext-ws") {
+        ws_tls.allow_cleartext = true;
+        continue;
+      }
       if (opt == "--ws-v2-tls") {
         ws_v2_tls = true;
         continue;
@@ -3515,6 +3519,14 @@ int main(int argc, char **argv) {
       default_env(ws_tls.listen_addr, "SIDE2_WS_V2_TLS_LISTEN");
       default_env(ws_tls.cert_path, "SIDE2_WS_V2_TLS_CERT");
       default_env(ws_tls.key_path, "SIDE2_WS_V2_TLS_KEY");
+      if (auto identity = side2::installed_websocket_identity(update_policy.config_dir)) {
+        // Installing a service identity requires encryption on every port.
+        ws_v2_tls = true;
+        if (ws_tls.cert_path.empty() && ws_tls.key_path.empty()) {
+          ws_tls.cert_path = identity->certificate;
+          ws_tls.key_path = identity->private_key;
+        }
+      }
     }
     if ((!ws_tls.cert_path.empty() || !ws_tls.key_path.empty()) &&
         ws_tls.listen_addr.empty() && !(ws_v2_tls && !ws_v2_listen.empty()))

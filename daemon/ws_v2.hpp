@@ -39,6 +39,7 @@ struct WsV2TlsOptions {
   std::string listen_addr;
   std::string cert_path;
   std::string key_path;
+  bool allow_cleartext{};
 };
 
 struct WsV2Host {

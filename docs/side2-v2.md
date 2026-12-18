@@ -20,6 +20,26 @@ before sending HTTP headers on every candidate route. Never retry a failed
 WSS connection with cleartext WS. See [RFC 6455 section 10.6](https://www.rfc-editor.org/rfc/rfc6455.html#section-10.6)
 and [RFC 9525](https://www.rfc-editor.org/rfc/rfc9525.html).
 
+## TLS deployment
+
+To secure both TCP protocols on their existing ports, install a private
+directory `$XDG_CONFIG_HOME/side2/wss` (default `~/.config/side2/wss`)
+owned by the service user, mode `0700`. Put the PEM chain in
+`chain.pem` and the private service key in `key.pem`, mode `0600`.
+Stage the directory on the same filesystem, verify the SANs, chain,
+matching key and expiry, then rename it into place and restart the
+daemon and any v1 bridge. Neither service creates new listeners from this
+directory alone. With this directory present both services require TLS
+on all configured TCP ports, including loopback. Explicit certificate
+paths override the installed pair. An incomplete pair stops startup.
+Supply clients with the **public** issuer certificate separately. Do
+not distribute the issuer's key or a server's key to clients.
+
+Without this installation, cleartext sockets are restricted to loopback
+by default. A separate encrypted tunnel can explicitly opt in to
+`--allow-cleartext-ws` on its protected interface. This option never
+overrides an installed WSS identity.
+
 For a WSS-only listener, supply a PEM leaf certificate followed by its
 intermediates, and a separate, unencrypted, user-owned private key with
 mode `0600`. The service key is separate from mesh credentials. The
@@ -31,7 +51,8 @@ side2d daemon --ws-v2-tls-listen 0.0.0.0:8787 \
 ```
 
 A migration may also set `--ws-v2-listen` for a second listener. That
-listener is **cleartext** unless `--ws-v2-tls` is set. Protect it with a
+listener uses TLS if the service identity is installed or
+`--ws-v2-tls` is set. Otherwise it is **cleartext**. Protect it with a
 separately authenticated encrypted route and retire it after migration.
 For services already using an explicit TCP listener, the environment
 variables `SIDE2_WS_V2_TLS_LISTEN`, `SIDE2_WS_V2_TLS_CERT` and
@@ -53,6 +74,8 @@ time out after 30 seconds. Idle TCP clients receive an empty Ping after
 120 seconds and must return an empty Pong within 30 seconds. The optional
 `--ws-v2-idle-ping-ms` interval accepts 100 through 86400000 ms. Shorter
 intervals reduce the Pong deadline to at most one interval.
+
+## Requests and replies
 
 Use decimal strings for unsigned 64-bit IDs, generations, revisions, epochs
 and cursors to avoid precision loss. Requests also accept JSON unsigned

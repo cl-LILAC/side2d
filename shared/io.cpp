@@ -5,10 +5,21 @@
 #include <filesystem>
 #include <sys/file.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
 #include <sys/stat.h>
 #include <system_error>
 
 namespace side2 {
+bool is_loopback_address(const sockaddr *addr) {
+  if (!addr)
+    return false;
+  if (addr->sa_family == AF_INET)
+    return (ntohl(reinterpret_cast<const sockaddr_in *>(addr)->sin_addr.s_addr) >> 24) == 127;
+  if (addr->sa_family == AF_INET6)
+    return IN6_IS_ADDR_LOOPBACK(&reinterpret_cast<const sockaddr_in6 *>(addr)->sin6_addr);
+  return false;
+}
+
 void sys_check(bool ok, const char *what) {
   if (!ok)
     throw std::system_error(errno, std::generic_category(), what);

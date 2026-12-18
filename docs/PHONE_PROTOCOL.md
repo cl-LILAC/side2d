@@ -20,6 +20,7 @@ The bridge is a translator only. Every request maps onto side2d's binary RPC
 ```sh
 side2ctl ws-serve [--listen ADDR:PORT] [--token TOKEN | --token-file PATH]
                   [--socket SOCK] [--print-token] [--allow-query-token]
+                  [--tls-cert CHAIN --tls-key KEY] [--allow-cleartext-ws]
 ```
 
 | flag | default | notes |
@@ -30,9 +31,11 @@ side2ctl ws-serve [--listen ADDR:PORT] [--token TOKEN | --token-file PATH]
 | `--socket` | side2ctl's usual socket | The `side2d` to bridge to (`side2ctl --socket S ws-serve` also works). |
 | `--print-token` | off | Prints `side2 phone bridge: token TOKEN` to stdout (for pairing, e.g. as a QR code). |
 
-On startup it prints `side2 phone bridge: listening on ws://HOST:PORT/v1 (daemon SOCK)`.
-It warns on stderr when listening on an address that is neither loopback nor a
-tailnet address. SIGINT/SIGTERM stop it.
+With a [service identity](side2-v2.md#tls-deployment) or an explicit
+`--tls-cert` and `--tls-key` pair, the bridge listens on
+`wss://HOST:PORT/v1` using TLS 1.3. It prints the effective scheme
+and bind address on startup. Complete TLS and the HTTP upgrade within
+five seconds. SIGINT and SIGTERM stop the service.
 
 Limits: 32 phones at once, 16 KiB of HTTP headers, 1 MiB per message. A phone
 that stops reading is paused at 4 MiB of queued output, which also stops
@@ -44,9 +47,10 @@ so attaches, sizing policy and subscriptions are per phone.
 
 ## Security
 
-* **Transport.** `ws://` is plain text. Use it over Tailscale (WireGuard
-  encrypted, ACL-gated) or behind a TLS terminator (`tailscale serve`, Caddy,
-  ...) that forwards to a loopback listener. Do not expose it to the open internet.
+* **Transport.** Verify the WSS certificate chain and host identity
+  before sending headers. Without a service identity the bridge allows
+  cleartext on loopback only. An independently protected tunnel can use
+  `--allow-cleartext-ws` for an explicit network bind.
 * **Authentication.** Use an `Authorization: Bearer TOKEN` header. The
   bridge rejects query credentials by default. The temporary compatibility
   option `--allow-query-token` enables `?token=TOKEN` for old browser

@@ -1133,6 +1133,9 @@ struct MeshTlsContext::Impl {
       if (!pem)
         throw Problem(ErrorCode::Invalid, "WSS private key is missing");
       pkey = parse_private_key_pem(*pem, /*require_ed25519=*/false);
+      struct stat cert_stat {};
+      if (stat(cert_path.c_str(), &cert_stat) < 0 || !S_ISREG(cert_stat.st_mode))
+        throw Problem(ErrorCode::Invalid, "expected WSS certificate file");
       SSL_CTX_set_default_passwd_cb(ctx, &no_password_cb);
       if (SSL_CTX_use_certificate_chain_file(ctx, cert_path.c_str()) != 1)
         throw Problem(ErrorCode::Invalid,
@@ -1207,6 +1210,21 @@ struct TlsChannel::Impl {
     return TlsStepResult::Error;
   }
 };
+
+std::optional<WebSocketIdentity> installed_websocket_identity(
+    const std::string &config_dir) {
+  auto dir = fs::path(config_dir) / "wss";
+  struct stat st {};
+  if (lstat(dir.c_str(), &st) < 0) {
+    if (errno == ENOENT)
+      return std::nullopt;
+    throw Problem(ErrorCode::Io, "cannot inspect WSS service directory");
+  }
+  if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077))
+    throw Problem(ErrorCode::Invalid, "expected private user-owned WSS directory");
+  return WebSocketIdentity{(dir / "chain.pem").string(),
+                           (dir / "key.pem").string()};
+}
 
 MeshTlsContext::MeshTlsContext() = default;
 MeshTlsContext::~MeshTlsContext() = default;

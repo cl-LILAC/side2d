@@ -1,6 +1,7 @@
 #pragma once
 #include "shared/protocol.hpp"
 #include <sys/types.h>
+#include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <utility>
@@ -32,6 +33,7 @@ std::string default_socket();
 std::string default_state();
 sockaddr_un address(const std::string &path);
 bool peer_is(int fd, uid_t uid);
+bool is_loopback_address(const sockaddr *addr);
 Fd connect_local(const std::string &path);
 void send_packet(int fd, const Packet &);
 Packet receive_packet(int fd);

@@ -219,6 +219,14 @@ struct TlsIoResult {
   std::string error;
 };
 
+// Both WebSocket services use the same explicit per-host TLS installation.
+struct WebSocketIdentity {
+  std::string certificate;
+  std::string private_key;
+};
+std::optional<WebSocketIdentity> installed_websocket_identity(
+    const std::string &config_dir);
+
 class MeshTlsContext;
 
 // Lightweight non-blocking TLS 1.3 channel wrapper for epoll integration.

@@ -198,7 +198,7 @@ std::string format_tcp_sockaddr(const sockaddr_storage &ss, socklen_t len) {
 }
 
 Fd bind_ws_tcp_listener(const std::string &listen_addr,
-                        std::string &out_bound) {
+                        std::string &out_bound, bool allow_network) {
   std::string host, port;
   if (!parse_host_port(listen_addr, host, port))
     throw Problem(ErrorCode::Invalid,
@@ -217,8 +217,13 @@ Fd bind_ws_tcp_listener(const std::string &listen_addr,
                       "': " + gai_strerror(rc));
   }
   Fd sock;
+  bool blocked = false;
   int last_errno = 0;
   for (addrinfo *p = res; p; p = p->ai_next) {
+    if (!allow_network && !is_loopback_address(p->ai_addr)) {
+      blocked = true;
+      continue;
+    }
     Fd s(socket(p->ai_family, p->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
                 p->ai_protocol));
     if (s.fd < 0) {
@@ -244,6 +249,9 @@ Fd bind_ws_tcp_listener(const std::string &listen_addr,
     last_errno = errno;
   }
   freeaddrinfo(res);
+  if (sock.fd < 0 && blocked)
+    throw Problem(ErrorCode::Invalid,
+                  "network WebSockets require WSS or explicit --allow-cleartext-ws");
   if (sock.fd < 0)
     throw Problem(ErrorCode::Io, "bind --ws-v2-listen '" + listen_addr +
                                      "': " + std::strerror(last_errno));
@@ -1729,12 +1737,13 @@ struct WsV2Server::Impl {
       tls_ctx = MeshTlsContext::make_tls_server(*host.host_identity);
     }
     if (!host.tls.listen_addr.empty()) {
-      tls_listener = bind_ws_tcp_listener(host.tls.listen_addr, bound_tls_addr);
+      tls_listener = bind_ws_tcp_listener(host.tls.listen_addr, bound_tls_addr, true);
       epoll_ctl_fd(tls_listener.fd, EPOLLIN, EPOLL_CTL_ADD);
       SIDE2_LOG_INFO("ws_v2", "listening on WSS " << bound_tls_addr << " (TLS 1.3)");
     }
     if (!host.tcp_listen_addr.empty()) {
-      tcp_listener = bind_ws_tcp_listener(host.tcp_listen_addr, bound_tcp_addr);
+      tcp_listener = bind_ws_tcp_listener(host.tcp_listen_addr, bound_tcp_addr,
+                                          host.tcp_tls || host.tls.allow_cleartext);
       epoll_ctl_fd(tcp_listener.fd, EPOLLIN, EPOLL_CTL_ADD);
       SIDE2_LOG_INFO("ws_v2", "listening on network TCP "
                                   << bound_tcp_addr
