@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+base="$HOME/.local/share/side2-atom"
+case "${1:-status}" in
+    start|stop|restart) exec systemctl --user "$1" side2-atom.service ;;
+    pair|forget)
+        case " $* " in *" -h "*|*" --help "*) exec "$base/tools/bin/python" "$base/atom.py" "$@" ;; esac
+        if systemctl --user is-active --quiet side2-atom.service; then
+            systemctl --user stop side2-atom.service
+            trap 'systemctl --user start side2-atom.service' EXIT
+        fi
+        "$base/tools/bin/python" "$base/atom.py" "$@" ;;
+    *) exec "$base/tools/bin/python" "$base/atom.py" "$@" ;;
+esac

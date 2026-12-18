@@ -1,0 +1,9 @@
+# For the inspected 4 MiB Atom only. See README before using.
+# Name,       Type, SubType, Offset,   Size
+original_nvs, data, 0x40,    0x9000,   0x5000
+otadata,      data, ota,     0xe000,   0x2000
+factory,      app,  factory, 0x10000,  0x1f0000
+app0,         app,  ota_0,   0x200000, 0x100000
+nvs,          data, nvs,     0x300000, 0x5000
+spiffs,       data, spiffs,  0x310000, 0xe0000
+coredump,     data, coredump,0x3f0000, 0x10000

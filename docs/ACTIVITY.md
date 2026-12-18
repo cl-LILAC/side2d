@@ -33,6 +33,13 @@ the activity socket or the filtered HTTPS output.
 * One snapshot supports 64 hosts and 256 agents. A larger view is
   unavailable to avoid silently omitting input requests.
 
+## Atom Matrix display
+
+The [Atom Matrix bridge](../tools/atom-matrix/README.md) reads this
+socket to light one pixel per agent over USB or paired Wi-Fi. It needs
+no access to the control socket. The firmware and host tools live
+together and build independently of the daemon.
+
 ## Optional HTTPS delivery
 
 To feed an authenticated consumer such as Familiar, configure the

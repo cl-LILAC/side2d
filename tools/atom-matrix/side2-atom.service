@@ -1,0 +1,17 @@
+[Unit]
+Description=SIDE2 read-only agent lights for M5Stack Atom Matrix
+After=side2d.service
+
+[Service]
+EnvironmentFile=%h/.config/side2-atom/usb.env
+ExecStart=%h/.local/share/side2-atom/tools/bin/python %h/.local/share/side2-atom/atom.py serve --port ${ATOM_PORT}
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=side2-atom
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+
+[Install]
+WantedBy=default.target

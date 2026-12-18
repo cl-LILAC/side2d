@@ -1,0 +1,12 @@
+.pio/
+.ruff_cache/
+.venv/
+*.bin
+*.elf
+*.log
+*.pem
+*.key
+*.env
+.env
+wifi.json
+backups/
