@@ -4,7 +4,10 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fnmatch.h>
-#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <sys/stat.h>
+#include <sys/pidfd.h>
 #include <poll.h>
 #include <set>
 #include <spawn.h>
@@ -15,6 +18,29 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 namespace {
+// Keep the main SIGCHLD reaper from racing pidfd acquisition. After that
+// point a deadline or a cancellation only signals this exact process.
+std::mutex reap_gate;
+
+std::string read_regular(const fs::path &path, size_t limit) {
+  Fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+  struct stat st {};
+  if (fd.fd < 0 || fstat(fd.fd, &st) || !S_ISREG(st.st_mode) ||
+      uint64_t(st.st_size) > limit)
+    return {};
+  std::string data;
+  char buf[8192];
+  while (data.size() < limit) {
+    auto n = read(fd.fd, buf, std::min(sizeof(buf), limit - data.size()));
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      break;
+    data.append(buf, n);
+  }
+  return data;
+}
+
 int score(std::string_view target, std::string_view query) {
   int result = 0;
   size_t j = 0;
@@ -45,7 +71,8 @@ uint32_t column(std::string_view line, size_t byte) {
   return col;
 }
 std::optional<std::string> ripgrep(const std::string &root,
-                                   const std::string &q, unsigned limit) {
+                                   const std::string &q, unsigned limit,
+                                   std::stop_token cancel) {
   std::string count = std::to_string(limit);
   const char *args[] = {"rg",
                         "--no-config",
@@ -71,13 +98,18 @@ std::optional<std::string> ripgrep(const std::string &root,
                         q.c_str(),
                         root.c_str(),
                         nullptr};
-  return capture_command(args, limit);
+  return capture_command(args, limit, cancel);
 }
 } // namespace
+pid_t reap_child(int *status) {
+  std::lock_guard guard(reap_gate);
+  return waitpid(-1, status, WNOHANG);
+}
+
 // Use a pipe with a wall-clock and byte budget, including a child that produces
 // no output.
 std::optional<std::string> capture_command(const char *const args[],
-                                           unsigned limit) {
+                                           unsigned limit, std::stop_token cancel) {
   int fds[2];
   sys_check(pipe2(fds, O_CLOEXEC) == 0, "search pipe");
   Fd in(fds[0]), out(fds[1]);
@@ -86,6 +118,7 @@ std::optional<std::string> capture_command(const char *const args[],
   posix_spawn_file_actions_adddup2(&act, out.fd, 1);
   posix_spawn_file_actions_addopen(&act, 2, "/dev/null", O_WRONLY, 0);
   pid_t pid;
+  std::unique_lock guard(reap_gate);
   int rc = posix_spawnp(&pid, args[0], &act, nullptr, const_cast<char **>(args),
                         environ);
   posix_spawn_file_actions_destroy(&act);
@@ -94,32 +127,36 @@ std::optional<std::string> capture_command(const char *const args[],
   if (rc)
     throw Problem(ErrorCode::Io, "cannot start subprocess");
   out = Fd{};
+  Fd process(pidfd_open(pid, 0));
+  if (process.fd < 0) {
+    // The child cannot have been reaped while the gate is held.
+    kill(pid, SIGKILL);
+    throw Problem(ErrorCode::Io, "cannot monitor subprocess");
+  }
+  guard.unlock();
   std::string data;
   char block[8192];
   auto deadline = Clock::now() + 250ms;
-  bool eof = false;
   size_t lines = 0;
   while (Clock::now() < deadline && data.size() < 1024 * 1024 &&
-         lines < limit) {
+         lines < limit && !cancel.stop_requested()) {
     pollfd p{in.fd, POLLIN, 0};
-    if (poll(&p, 1,
-             std::max<int>(
-                 1, std::chrono::duration_cast<std::chrono::milliseconds>(
-                        deadline - Clock::now())
-                        .count())) <= 0)
+    auto rc = poll(&p, 1, 10);
+    if (!rc || (rc < 0 && errno == EINTR))
+      continue;
+    if (rc < 0)
       break;
     auto n = read(in.fd, block, sizeof block);
-    if (n <= 0) {
-      eof = n == 0;
+    if (n <= 0)
       break;
-    }
     data.append(block, n);
     lines += std::count(block, block + n, '\n');
   }
-  if (!eof)
-    kill(pid, SIGKILL);
-  while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
-  }
+  // Closing stdout is not proof of process exit. Never block on waitpid.
+  // The normal SIGCHLD path reaps the child even if it exits after return.
+  pollfd done{process.fd, POLLIN, 0};
+  if (poll(&done, 1, 0) != 1)
+    pidfd_send_signal(process.fd, SIGKILL, nullptr, 0);
   return data;
 }
 
@@ -163,7 +200,7 @@ void Search::index(const std::string &dir) {
   };
   std::vector<Rule> rules;
   auto load = [&](const fs::path &p, std::string prefix) {
-    std::ifstream f(p / ".gitignore");
+    std::istringstream f(read_regular(p / ".gitignore", 256 * 1024));
     std::string s;
     while (rules.size() < 4096 && std::getline(f, s)) {
       if (s.empty() || s[0] == '#')
@@ -182,7 +219,8 @@ void Search::index(const std::string &dir) {
   for (fs::recursive_directory_iterator
            it(dir, fs::directory_options::skip_permission_denied, ec),
        end;
-       it != end && files.size() < 50000 && Clock::now() < until;
+       it != end && files.size() < 50000 && Clock::now() < until &&
+       !cancel.stop_requested();
        it.increment(ec)) {
     auto name = it->path().filename().string(),
          rel = it->path().lexically_relative(dir).string();
@@ -212,11 +250,25 @@ void Search::index(const std::string &dir) {
     else if (it->is_regular_file(ec) && valid_utf8(rel))
       files.push_back(rel);
   }
-  indexed = Clock::now();
+  indexed = cancel.stop_requested() ? Clock::time_point{} : Clock::now();
 }
 WorkspaceSearchResult
 Search::run(const WorkspaceSearch &q, const Store &store,
             const std::vector<TerminalSummary> &sessions) {
+  return collect(q, &store, sessions);
+}
+
+WorkspaceSearchResult Search::run_files(const WorkspaceSearch &q,
+                                        std::stop_token stop) {
+  if (q.mode != SearchMode::Files && q.mode != SearchMode::Grep)
+    throw Problem(ErrorCode::Invalid, "expected a file search");
+  cancel = stop;
+  return collect(q, nullptr, {});
+}
+
+WorkspaceSearchResult
+Search::collect(const WorkspaceSearch &q, const Store *store,
+                const std::vector<TerminalSummary> &sessions) {
   WorkspaceSearchResult result;
   auto &items = result.items;
   auto max = std::clamp(q.max_results, 1u, 200u);
@@ -235,7 +287,7 @@ Search::run(const WorkspaceSearch &q, const Store &store,
       add({"Terminal " + std::to_string(t.session_id.value),
            t.alive ? "running" : "exited", "", 1, 1, t.session_id});
   } else if (q.mode == SearchMode::Buffers) {
-    for (auto &b : store.list())
+    for (auto &b : store->list())
       add({b.path.empty() ? "Scratch" : fs::path(b.path).filename().string(),
            b.path,
            b.path,
@@ -257,10 +309,10 @@ Search::run(const WorkspaceSearch &q, const Store &store,
              {},
              b.buffer_id});
     };
-    for (auto &summary : store.list()) {
-      auto &b = store.get(summary.buffer_id);
+    for (auto &summary : store->list()) {
+      auto &b = store->get(summary.buffer_id);
       seen.insert(b.path);
-      collect(b, store.syntax(b.buffer_id));
+      collect(b, store->syntax(b.buffer_id));
     }
     if (q.scan_workspace) {
       index(dir);
@@ -275,8 +327,7 @@ Search::run(const WorkspaceSearch &q, const Store &store,
           continue;
         BufferSnapshot b;
         b.path = path;
-        std::ifstream in(path);
-        b.text.assign(std::istreambuf_iterator<char>(in), {});
+        b.text = read_regular(path, 128 * 1024);
         Syntax syntax;
         syntax.open(b);
         collect(b, syntax);
@@ -285,10 +336,13 @@ Search::run(const WorkspaceSearch &q, const Store &store,
     }
   } else if (q.mode == SearchMode::Files) {
     index(dir);
-    for (auto &f : files)
+    for (auto &f : files) {
+      if (cancel.stop_requested())
+        break;
       add({f, "file", (fs::path(dir) / f).string(), 1, 1});
+    }
   } else if (q.mode == SearchMode::Grep && !q.query.empty()) {
-    auto found = ripgrep(dir, q.query, max);
+    auto found = ripgrep(dir, q.query, max, cancel);
     if (found) {
       std::string_view data = *found;
       while (items.size() < max) {
@@ -326,13 +380,13 @@ Search::run(const WorkspaceSearch &q, const Store &store,
       };
       bool insensitive = fold(q.query) == q.query;
       for (auto &f : files) {
-        if (items.size() >= max || Clock::now() > until)
+        if (cancel.stop_requested() || items.size() >= max || Clock::now() > until)
           break;
         auto path = (fs::path(dir) / f).string();
         std::error_code ec;
         if (fs::file_size(path, ec) > 1024 * 1024 || ec)
           continue;
-        std::ifstream in(path);
+        std::istringstream in(read_regular(path, 1024 * 1024));
         std::string line;
         uint32_t n = 0;
         while (items.size() < max && Clock::now() < until &&

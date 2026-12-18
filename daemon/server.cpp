@@ -472,7 +472,15 @@ class Server {
   std::vector<std::string> unavailable;
   UpdatePolicyConfig update_cfg;
   std::string current_exe_sha256;
-  Search search;
+  Search search, file_search;
+  struct FileQuery {
+    uint64_t cookie;
+    WorkspaceSearch query;
+    HeldTerminal::RpcReply reply;
+  };
+  std::deque<FileQuery> file_queries;
+  std::stop_source file_stop;
+  std::future<WorkspaceSearchResult> file_result;
   Watcher watcher;
   TranscriptWatcher transcript_watcher;
   std::unique_ptr<FleetMesh> fleet;
@@ -2178,6 +2186,14 @@ class Server {
               continue;
             }
           }
+          if (auto *q = std::get_if<WorkspaceSearch>(&packet.message);
+              c.ready && q && (q->mode == SearchMode::Files ||
+                               q->mode == SearchMode::Grep)) {
+            if (file_queries.size() >= 4)
+              throw Problem(ErrorCode::Limit, "file search queue full");
+            file_queries.push_back({c.cookie, std::move(*q), respond});
+            continue;
+          }
           if (c.ready && lsp->request(packet.message, respond))
             continue;
           if (c.ready && dispatch_async_holder(packet.message, respond)) {
@@ -2322,7 +2338,7 @@ class Server {
     }
     int status;
     pid_t pid;
-    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+    while ((pid = reap_child(&status)) > 0) {
       activity.reaped(pid, status);
       lsp->reaped(pid);
       if (fleet)
@@ -2737,6 +2753,7 @@ public:
                      "could not hash running executable: " << e.what());
     }
     search.exclude_dir(state_dir);
+    file_search.exclude_dir(state_dir);
     try {
       if (auth_store.import_legacy_phone_token(default_phone_token_path(),
                                                wall_now_ms())) {
@@ -3116,6 +3133,52 @@ public:
     if (bound)
       unlink(path.c_str());
   }
+  void poll_file_queries() {
+    using namespace std::chrono_literals;
+    if (file_result.valid()) {
+      if (file_result.wait_for(0ms) != std::future_status::ready)
+        return;
+      auto reply = std::move(file_queries.front().reply);
+      file_queries.pop_front();
+      Message result;
+      try {
+        result = file_result.get();
+      } catch (const Problem &e) {
+        result = ErrorResponse{e.code, e.what()};
+      } catch (const std::exception &) {
+        result = ErrorResponse{ErrorCode::Io, "search failed"};
+      }
+      if (reply)
+        reply(std::move(result));
+    }
+    if (file_queries.empty())
+      return;
+    file_stop = std::stop_source{};
+    try {
+      file_result = std::async(std::launch::async,
+          [worker = &file_search, q = std::move(file_queries.front().query),
+           cancel = file_stop.get_token()] {
+            return worker->run_files(q, cancel);
+          });
+    } catch (const std::system_error &) {
+      auto reply = std::move(file_queries.front().reply);
+      file_queries.pop_front();
+      reply(ErrorResponse{ErrorCode::Io, "file search unavailable"});
+    }
+  }
+  void cancel_file_queries(uint64_t cookie) {
+    for (auto it = file_queries.begin(); it != file_queries.end();) {
+      if (it->cookie != cookie)
+        ++it;
+      else if (it == file_queries.begin() && file_result.valid()) {
+        file_stop.request_stop();
+        it->reply = {};
+        ++it;
+      } else
+        it = file_queries.erase(it);
+    }
+  }
+
   std::map<int, uint64_t> paused_listeners;
   std::map<std::string_view, uint64_t> source_failures;
 
@@ -3308,6 +3371,10 @@ public:
           timeout = timeout < 0 ? wait_ms : std::min(timeout, wait_ms);
         }
       }
+      if (!file_queries.empty()) {
+        isolate("file search", [&] { poll_file_queries(); });
+        timeout = timeout < 0 ? 5 : std::min(timeout, 5);
+      }
       if (!reconnecting.empty() || !reconnect_queue.empty()) {
         isolate("holder reconnect", [&] { poll_reconnects(); });
         if (!reconnecting.empty())
@@ -3375,6 +3442,7 @@ public:
       isolate("lsp tick", [&] { lsp->tick(); });
       for (auto &[fd, c] : clients) {
         if (c.drop) {
+          cancel_file_queries(c.cookie);
           isolate("mcp cleanup", [&] { mcp->disconnected(c.cookie); });
           if (c.fleet_bound && fleet)
             isolate("fleet cleanup", [&] { fleet->unbind_client(c.cookie); });

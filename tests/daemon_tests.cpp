@@ -1189,6 +1189,49 @@ void search(Fixture &f) {
   check(syms.size() == 1 && syms[0].label == "render_scene" &&
             syms[0].line == 2,
         "AST symbols");
+
+  // Use a local rg stand-in that delays its first byte, closes stdout,
+  // then hangs. Neither step can block other clients or hold the worker.
+  f.stop();
+  std::ofstream(f.root + "/rg")
+      << "#!/bin/sh\n: > \"$0.started\"\nsleep 0.18\nexec 1>&-\nexec sleep 4\n";
+  check(chmod((f.root + "/rg").c_str(), 0700) == 0, "make fixture executable");
+  std::string saved_path = getenv("PATH");
+  setenv("PATH", (f.root + ":" + saved_path).c_str(), 1);
+  f.start();
+  setenv("PATH", saved_path.c_str(), 1);
+  Client healthy(f.socket);
+  auto begin_search = [&](Client &client) {
+    send_packet(client.fd.fd,
+                {{++client.seq}, WorkspaceSearch{f.root, SearchMode::Grep,
+                                                "delayed", 20}});
+    for (int i = 0; i < 100 && !fs::exists(f.root + "/rg.started"); ++i)
+      std::this_thread::sleep_for(3ms);
+    check(fs::exists(f.root + "/rg.started"), "slow search began");
+  };
+  Client slow(f.socket);
+  begin_search(slow);
+  auto started = std::chrono::steady_clock::now();
+  healthy.call<BufferListing>(BufferList{});
+  check(std::chrono::steady_clock::now() - started < 100ms,
+        "unrelated IPC while file search is waiting");
+  auto response = receive_packet(slow.fd.fd);
+  while (!response.request_id.value)
+    response = receive_packet(slow.fd.fd);
+  check(response.request_id.value == slow.seq &&
+            std::holds_alternative<WorkspaceSearchResult>(response.message) &&
+            std::chrono::steady_clock::now() - started < 600ms,
+        "early EOF does not cause unbounded child wait");
+  fs::remove(f.root + "/rg.started");
+  {
+    Client canceled(f.socket);
+    begin_search(canceled);
+  }
+  started = std::chrono::steady_clock::now();
+  auto next = healthy.call<WorkspaceSearchResult>(
+      WorkspaceSearch{f.root, SearchMode::Files, "src/rend", 30});
+  check(next.items.size() == 1 && std::chrono::steady_clock::now() - started < 150ms,
+        "disconnect cancels the worker before its deadline");
 }
 void folding(Client &c, const std::string &root) {
   using K = FoldKind;
