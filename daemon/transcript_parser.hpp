@@ -32,6 +32,7 @@ struct TranscriptMeta {
   uint64_t lines_processed{0};
   uint64_t bad_lines{0};
   uint64_t dropped_entries{0};
+  bool history_truncated{};
 
   bool operator==(const TranscriptMeta &) const = default;
 };
@@ -89,6 +90,8 @@ struct TranscriptStreamOptions {
   size_t max_json_depth{64};
   size_t max_text_bytes{60000};
   size_t max_result_bytes{60000};
+  // Leave space in the 4 MiB client frame for metadata and the envelope.
+  size_t max_window_bytes{3 * 1024 * 1024};
 };
 
 std::string canonical_harness(std::string_view harness);
@@ -101,11 +104,6 @@ nlohmann::json to_json(const ChatDelta &delta);
 nlohmann::json to_json(const TranscriptSnapshot &snap);
 
 class TranscriptStream {
-  struct ChangeRecord {
-    uint64_t cursor{0};
-    ChatEntry entry;
-  };
-
   std::string harness_;
   std::string path_;
   TranscriptStreamOptions opts_;
@@ -119,20 +117,17 @@ class TranscriptStream {
 
   TranscriptMeta meta_;
   std::deque<ChatEntry> entries_;
-  std::deque<ChangeRecord> change_ring_;
+  std::deque<size_t> encoded_sizes_;
+  size_t window_bytes_{};
+  uint64_t batch_start_cursor_{1};
   std::unordered_map<std::string, uint64_t> by_call_;
   std::unordered_map<int64_t, uint64_t> agy_steps_;
   std::deque<uint64_t> agy_pending_;
-  std::unordered_map<std::string, TranscriptImageRef> image_refs_;
 
   std::string partial_line_;
   bool discarding_oversized_line_{false};
   size_t oversized_discarded_bytes_{0};
   std::string cur_timestamp_;
-
-  // Per-ingest batch change accumulator (ordered by latest change_cursor).
-  std::vector<uint64_t> batch_changed_cursors_;
-  std::unordered_map<std::string, ChatEntry> batch_changed_by_uid_;
 
   void reset_epoch();
   void process_line(std::string_view raw_line);
@@ -142,7 +137,7 @@ class TranscriptStream {
   const ChatEntry *find_entry(uint64_t display_pos) const;
   ChatEntry &push_entry(ChatEntry entry);
   void touch_entry(ChatEntry &entry);
-  void record_change(const ChatEntry &entry);
+  void trim_window();
 
   ChatEntry *push_text(std::string role, std::string_view text,
                        std::vector<TranscriptImageRef> images = {},
@@ -177,7 +172,8 @@ public:
   TranscriptStream(std::string harness, std::string path,
                    TranscriptStreamOptions opts = {});
 
-  ChatDelta ingest_bytes(std::string_view bytes, bool truncated_or_reset = false);
+  ChatDelta ingest_bytes(std::string_view bytes, bool truncated_or_reset = false,
+                         bool history_truncated = false);
   ChatDelta flush_partial();
 
   TranscriptSnapshot snapshot(uint64_t from_epoch = 0, uint64_t from_cursor = 0,
@@ -233,7 +229,8 @@ public:
 
   std::vector<SubscriberDelta> ingest_bytes(const std::string &path,
                                             std::string_view bytes,
-                                            bool truncated_or_reset = false);
+                                            bool truncated_or_reset = false,
+                                            bool history_truncated = false);
 
   std::vector<SubscriberDelta> flush_partial(const std::string &path);
 

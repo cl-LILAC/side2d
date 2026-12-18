@@ -855,6 +855,15 @@ def test_transcript_stream_live(c: UnixWsClient, home_dir: Path):
     assert e0["role"] == "tool" and e0["status"] == "running" and e0["rev"] == 1, e0
     uid = e0["uid"]
 
+    for _ in range(4):
+        refresh = c.call("transcript.subscribe", {"session_id": "999", "harness": "claude",
+                         "path": str(tfile), "epoch": p["epoch"], "cursor": p["cursor"]})
+        assert refresh["payload"]["subscription_id"] == sub_id, refresh
+        assert not refresh["payload"]["entries"] and not refresh["payload"]["reset"]
+    shared = c.call("transcript.subscribe", {"session_id": "998", "path": str(tfile)})
+    other = shared["payload"]["subscription_id"]
+    assert other != sub_id
+
     # Append matching tool_result live and assert in-place rev=2 running->complete push!
     c.events.clear()
     line2 = json.dumps({
@@ -882,8 +891,33 @@ def test_transcript_stream_live(c: UnixWsClient, home_dir: Path):
     assert e1["uid"] == uid and e1["rev"] == 2 and e1["status"] == "complete", e1
     assert "hi" in e1["tool_result"], e1
 
-    unsub = c.call("transcript.unsubscribe", {"subscription_id": sub_id})
+    shared_update = c.wait_event(lambda e: e["event"] == "transcript.entries"
+                                 and e["payload"]["subscription_id"] == other)
+    assert shared_update["payload"]["entries"] == ep["entries"]
+    unsub = c.call("transcript.unsubscribe", {"session_id": "999"})
     assert unsub["ok"] is True and unsub["payload"]["removed"] == 1, unsub
+    assert not any(e.get("event") == "transcript.entries" for e in c.events)
+    with tfile.open("a") as out:
+        out.write(line1)
+    assert c.wait_event(lambda e: e["event"] == "transcript.entries")["payload"]["subscription_id"] == other
+    assert c.call("transcript.unsubscribe", {"session_id": "998"})["payload"]["removed"] == 1
+    # Skip history without parsing the middle of a JSONL line, and force a
+    # new snapshot even if an old cursor could fit the rebuilt stream.
+    def entry(n):
+        return json.dumps({"type": "assistant", "uuid": str(n), "message": {
+            "role": "assistant", "content": [{"type": "text", "text": "record-" + str(n)}]}}) + "\n"
+    tfile.write_text("a" * (3 * 1024 * 1024) + "\n" + "".join(entry(n) for n in range(1001)))
+    fresh = c.call("transcript.subscribe", {"path": str(tfile), "session_id": "999",
+                   "epoch": p["epoch"], "cursor": p["cursor"]})["payload"]
+    assert fresh["reset"] and fresh["resync_required"] and fresh["meta"]["history_truncated"]
+    assert fresh["meta"]["bad_lines"] == 0 and fresh["meta"]["dropped_entries"] == 401
+    assert len(fresh["entries"]) == 600 and fresh["entries"][0]["markdown"] == "record-401"
+    assert fresh["entries"][-1]["markdown"] == "record-1000"
+    with tfile.open("a") as out:
+        out.write(entry(1001))
+    delta = c.wait_event(lambda e: e["event"] == "transcript.entries")["payload"]
+    assert delta["meta"]["first_display_pos"] == 402 and len(delta["entries"]) == 1
+    assert c.call("transcript.unsubscribe", {"session_id": "999"})["payload"]["removed"] == 1
 
 
 def register_peer(exe, sock_hub, sock_peer):
@@ -1264,11 +1298,25 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         path.write_text(entry("remote-a"))
         sub = c.call("transcript.subscribe", {"host": "peer2", "session_id": sid_peer, "harness": "claude"})
         assert sub["ok"] and sub["payload"]["entries"], sub
+        refresh = c.call("transcript.subscribe", {"host": "peer2", "session_id": sid_peer, "harness": "claude"})
+        assert sub["payload"]["subscription_id"] == refresh["payload"]["subscription_id"]
         with path.open("a") as out:
             out.write(entry("remote-b"))
         ev = c.wait_event(lambda e: e["event"] == "transcript.entries" and e["host"] == "peer2")
         assert "remote-b" in json.dumps(ev["payload"]["entries"]), ev
-        assert c.call("transcript.unsubscribe", {"host": "peer2", "session_id": sid_peer})["ok"]
+        assert c.call("transcript.unsubscribe", {"host": "peer2", "session_id": sid_peer})["payload"]["removed"] == 1
+        assert not any(e.get("event") == "transcript.entries" for e in c.events)
+        p_peer.send_signal(signal.SIGSTOP)
+        try:
+            submit("waiting", "transcript.subscribe")
+            submit("release", "transcript.unsubscribe")
+            err = response()
+            assert err["id"] == "waiting" and err["error"]["code"] == "cancelled", err
+            assert response()["id"] == "release"
+        finally:
+            p_peer.send_signal(signal.SIGCONT)
+        assert c.call("workspace.get", {"host": "peer2"})["ok"]
+        assert c.call("transcript.unsubscribe", {"host": "peer2", "session_id": sid_peer})["payload"]["removed"] == 0
 
         # Test JSON terminal.frame event mode (binary_frames: false) on Peer B
         att_json = c.call(

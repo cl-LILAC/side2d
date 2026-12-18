@@ -20,6 +20,8 @@ class TranscriptWatcher {
     ino_t ino{};
     uint64_t last_size{};
     bool saw_missing{false};
+    bool recent_only{};
+    bool skipping_fragment{};
   };
   struct DirWatch {
     int wd{-1};
@@ -44,6 +46,8 @@ class TranscriptWatcher {
 
 public:
   static constexpr size_t max_watches_per_client = 32;
+  // Opt in to the latest complete records without replaying an entire log.
+  static constexpr uint64_t recent_offset = UINT64_MAX;
   static constexpr uint32_t min_chunk_bytes = 4;
   static constexpr uint32_t max_chunk_bytes = 2 * 1024 * 1024;
   static constexpr uint64_t default_tick_budget_bytes = 4 * 1024 * 1024;

@@ -107,12 +107,23 @@ OpenedTranscript open_transcript_pinned(const fs::path &home,
 TranscriptUpdate read_incremental(int fd, uint64_t file_size, uint64_t offset,
                                   uint32_t max_bytes,
                                   const std::string &client_path,
-                                  bool force_reset) {
+                                  bool force_reset, uint32_t recent_window,
+                                  bool &skipping_fragment) {
   TranscriptUpdate out;
   out.path = client_path;
   out.file_size = file_size;
-  out.truncated = force_reset || (file_size < offset);
-  uint64_t read_off = out.truncated ? 0 : offset;
+  bool tail = recent_window && offset == TranscriptWatcher::recent_offset;
+  out.truncated = force_reset || (!tail && file_size < offset);
+  uint64_t read_off = out.truncated || tail ? 0 : offset;
+  if (out.truncated || tail) {
+    skipping_fragment = false;
+    if (recent_window && file_size > recent_window) {
+      read_off = file_size - recent_window;
+      char previous{};
+      skipping_fragment = pread(fd, &previous, 1, off_t(read_off - 1)) != 1 ||
+                          previous != '\n';
+    }
+  }
   uint64_t avail = file_size > read_off ? (file_size - read_off) : 0;
   uint64_t want = std::min<uint64_t>(max_bytes, avail);
   out.data.resize(size_t(want));
@@ -132,6 +143,15 @@ TranscriptUpdate read_incremental(int fd, uint64_t file_size, uint64_t offset,
   }
   out.data.resize(used);
   out.next_offset = read_off + used;
+  if (skipping_fragment) {
+    size_t newline = out.data.find('\n');
+    if (newline == std::string::npos)
+      out.data.clear();
+    else {
+      out.data.erase(0, newline + 1);
+      skipping_fragment = false;
+    }
+  }
   return out;
 }
 
@@ -269,12 +289,14 @@ TranscriptUpdate TranscriptWatcher::watch(uint64_t client_cookie,
   Subscription sub;
   sub.client_path = path;
   sub.max_bytes = limit;
+  sub.recent_only = offset == recent_offset;
 
   try {
     auto file = open_transcript_pinned(home, real);
     uint64_t file_size = uint64_t(file.info.st_size);
     initial = read_incremental(file.fd.fd, file_size, offset, limit, path,
-                               /*force_reset=*/false);
+                               /*force_reset=*/false, sub.recent_only ? limit : 0,
+                               sub.skipping_fragment);
     sub.offset = initial.next_offset;
     sub.has_identity = true;
     sub.dev = file.info.st_dev;
@@ -292,7 +314,7 @@ TranscriptUpdate TranscriptWatcher::watch(uint64_t client_cookie,
     initial.path = path;
     initial.file_size = 0;
     initial.next_offset = 0;
-    initial.truncated = offset > 0;
+    initial.truncated = !sub.recent_only && offset > 0;
     sub.offset = 0;
     sub.has_identity = false;
     sub.dev = 0;
@@ -554,7 +576,8 @@ TranscriptWatcher::drain_pending(uint64_t tick_budget_bytes) {
             (sub.saw_missing || sub.dev != f.file.info.st_dev ||
              sub.ino != f.file.info.st_ino);
         bool shrank = f.size < sub.offset;
-        bool force_reset = replaced || shrank;
+        bool force_reset = replaced || shrank ||
+                           (!sub.has_identity && sub.recent_only && f.size > sub.max_bytes);
         bool needs_read = force_reset || (sub.offset < f.size);
         if (!needs_read) {
           // Record identity on first successful stat even if empty.
@@ -586,8 +609,11 @@ TranscriptWatcher::drain_pending(uint64_t tick_budget_bytes) {
 
         try {
           auto upd = read_incremental(f.file.fd.fd, f.size, sub.offset,
-                                      step_limit, sub.client_path, force_reset);
-          uint64_t bytes_read = upd.data.size();
+                                      step_limit, sub.client_path, force_reset,
+                                      sub.recent_only ? sub.max_bytes : 0,
+                                      sub.skipping_fragment);
+          uint64_t bytes_read = upd.truncated ? std::min<uint64_t>(step_limit, f.size)
+                                              : upd.next_offset - sub.offset;
           sub.has_identity = true;
           sub.dev = f.file.info.st_dev;
           sub.ino = f.file.info.st_ino;

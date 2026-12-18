@@ -885,13 +885,15 @@ json to_json(const TranscriptImageRef &ref) {
 json to_json(const TranscriptMeta &meta) {
   return json{
       {"harness", meta.harness},
-      {"model", meta.model},
-      {"session_id", meta.session_id},
-      {"cwd", meta.cwd},
-      {"status_hint", meta.status_hint},
+      {"model", cap_utf8(meta.model, 8192)},
+      {"session_id", cap_utf8(meta.session_id, 8192)},
+      {"cwd", cap_utf8(meta.cwd, 8192)},
+      {"status_hint", cap_utf8(meta.status_hint, 8192)},
       {"lines_processed", meta.lines_processed},
       {"bad_lines", meta.bad_lines},
       {"dropped_entries", meta.dropped_entries},
+      {"first_display_pos", meta.dropped_entries},
+      {"history_truncated", meta.history_truncated},
   };
 }
 
@@ -991,11 +993,12 @@ void TranscriptStream::reset_epoch() {
   next_uid_seq_ = 1;
   next_image_seq_ = 1;
   entries_.clear();
-  change_ring_.clear();
+  batch_start_cursor_ = 1;
+  encoded_sizes_.clear();
+  window_bytes_ = 0;
   by_call_.clear();
   agy_steps_.clear();
   agy_pending_.clear();
-  image_refs_.clear();
   partial_line_.clear();
   discarding_oversized_line_ = false;
   oversized_discarded_bytes_ = 0;
@@ -1022,17 +1025,6 @@ const ChatEntry *TranscriptStream::find_entry(uint64_t display_pos) const {
   return &entries_[static_cast<size_t>(display_pos - base)];
 }
 
-void TranscriptStream::record_change(const ChatEntry &entry) {
-  change_ring_.push_back(ChangeRecord{entry.change_cursor, entry});
-  while (change_ring_.size() > opts_.max_change_ring) {
-    change_ring_.pop_front();
-    if (!change_ring_.empty())
-      oldest_retained_cursor_ = change_ring_.front().cursor;
-  }
-  batch_changed_cursors_.push_back(entry.change_cursor);
-  batch_changed_by_uid_[entry.uid] = entry;
-}
-
 ChatEntry &TranscriptStream::push_entry(ChatEntry entry) {
   entry.epoch = epoch_;
   entry.display_pos = next_display_pos_++;
@@ -1050,25 +1042,34 @@ ChatEntry &TranscriptStream::push_entry(ChatEntry entry) {
   if (stored.role == "tool" && !stored.tool_call_id.empty())
     by_call_[stored.tool_call_id] = stored.display_pos;
 
-  record_change(stored);
+  encoded_sizes_.push_back(0);
+  trim_window();
+  return entries_.back();
+}
 
-  while (entries_.size() > opts_.max_entries) {
+void TranscriptStream::trim_window() {
+  while (entries_.size() > 1 && (entries_.size() > opts_.max_entries ||
+                                window_bytes_ > opts_.max_window_bytes)) {
     const ChatEntry &old = entries_.front();
     if (!old.tool_call_id.empty()) {
       auto it = by_call_.find(old.tool_call_id);
       if (it != by_call_.end() && it->second == old.display_pos)
         by_call_.erase(it);
     }
+    if (!agy_steps_.empty())
+      std::erase_if(agy_steps_, [&](const auto &step) { return step.second <= old.display_pos; });
+    while (!agy_pending_.empty() && agy_pending_.front() <= old.display_pos)
+      agy_pending_.pop_front();
+    window_bytes_ -= encoded_sizes_.front();
+    encoded_sizes_.pop_front();
     entries_.pop_front();
     ++meta_.dropped_entries;
   }
-  return entries_.back();
 }
 
 void TranscriptStream::touch_entry(ChatEntry &entry) {
   entry.rev += 1;
   entry.change_cursor = next_change_cursor_++;
-  record_change(entry);
 }
 
 ChatEntry *TranscriptStream::push_text(std::string role, std::string_view text,
@@ -1155,7 +1156,6 @@ TranscriptStream::register_image_path(std::string_view raw_path,
   if (ref.label.empty())
     ref.label = fs::path(validated->resolved_path).filename().string();
   ref.resolved_path = std::move(validated->resolved_path);
-  image_refs_[ref.ref_id] = ref;
   return ref;
 }
 
@@ -1172,7 +1172,6 @@ TranscriptStream::register_inline_image(std::string_view mime,
   ref.mime = std::move(low_mime);
   ref.label = label.empty() ? "inline-image" : sanitize_utf8(label);
   ref.resolved_path.clear();
-  image_refs_[ref.ref_id] = ref;
   return ref;
 }
 
@@ -1950,29 +1949,63 @@ ChatDelta TranscriptStream::build_batch_delta(bool reset) {
   delta.epoch = epoch_;
   delta.change_cursor = watermark_cursor();
   delta.reset = reset;
-  delta.meta = meta_;
-
-  if (!batch_changed_by_uid_.empty()) {
-    delta.entries.reserve(batch_changed_by_uid_.size());
-    for (auto &[_, entry] : batch_changed_by_uid_)
-      delta.entries.push_back(std::move(entry));
+  // A resume needs only the newest revision per retained UID. The last
+  // change cursor on each entry gives us that without keeping up to 2,048
+  // more (possibly large) copies. Charge JSON escaping as well as text.
+  if (delta.change_cursor >= batch_start_cursor_) {
+    if (delta.change_cursor >= opts_.max_change_ring)
+      oldest_retained_cursor_ = delta.change_cursor - opts_.max_change_ring + 1;
+    for (size_t i = 0; i < entries_.size(); ++i) {
+      auto &entry = entries_[i];
+      if (entry.change_cursor < batch_start_cursor_)
+        continue;
+      auto size = to_json(entry).dump().size() + 1;
+      if (size > opts_.max_window_bytes) {
+        // Even a single record with a huge tool identifier or image list
+        // must not make every future subscribe fail at the frame limit.
+        if (auto it = by_call_.find(entry.tool_call_id);
+            it != by_call_.end() && it->second == entry.display_pos)
+          by_call_.erase(it);
+        ChatEntry marker;
+        marker.uid = entry.uid;
+        marker.display_pos = entry.display_pos;
+        marker.epoch = entry.epoch;
+        marker.change_cursor = entry.change_cursor;
+        marker.rev = entry.rev;
+        marker.role = "system";
+        marker.subtype = "truncated";
+        marker.markdown = "[Transcript entry omitted: exceeded window size]";
+        marker.status = "unknown";
+        marker.truncated_line = true;
+        entry = std::move(marker);
+        ++meta_.bad_lines;
+        size = to_json(entry).dump().size() + 1;
+      }
+      window_bytes_ -= encoded_sizes_[i];
+      window_bytes_ += size;
+      encoded_sizes_[i] = size;
+    }
+    trim_window();
+    for (const auto &entry : entries_)
+      if (entry.change_cursor >= batch_start_cursor_)
+        delta.entries.push_back(entry);
     std::sort(delta.entries.begin(), delta.entries.end(),
               [](const ChatEntry &a, const ChatEntry &b) {
                 return a.change_cursor < b.change_cursor;
               });
   }
-  batch_changed_cursors_.clear();
-  batch_changed_by_uid_.clear();
+  delta.meta = meta_;
   return delta;
 }
 
 ChatDelta TranscriptStream::ingest_bytes(std::string_view bytes,
-                                         bool truncated_or_reset) {
-  batch_changed_cursors_.clear();
-  batch_changed_by_uid_.clear();
+                                         bool truncated_or_reset, bool history_truncated) {
+  batch_start_cursor_ = next_change_cursor_;
 
   if (truncated_or_reset)
     reset_epoch();
+  if (history_truncated)
+    meta_.history_truncated = true;
 
   size_t pos = 0;
   const size_t n = bytes.size();
@@ -2032,8 +2065,7 @@ ChatDelta TranscriptStream::ingest_bytes(std::string_view bytes,
 }
 
 ChatDelta TranscriptStream::flush_partial() {
-  batch_changed_cursors_.clear();
-  batch_changed_by_uid_.clear();
+  batch_start_cursor_ = next_change_cursor_;
 
   if (discarding_oversized_line_) {
     ++meta_.lines_processed;
@@ -2088,7 +2120,7 @@ TranscriptSnapshot TranscriptStream::snapshot(uint64_t from_epoch,
     return snap;
   }
 
-  // Check whether change_ring_ still covers (from_cursor + 1 .. watermark).
+  // Keep the same resume horizon even when changes are coalesced.
   if (from_cursor + 1 < oldest_retained_cursor_) {
     snap.resync_required = true;
     fill_latest_snapshot();
@@ -2098,16 +2130,10 @@ TranscriptSnapshot TranscriptStream::snapshot(uint64_t from_epoch,
   // Incremental resume: collect all changes with cursor > from_cursor,
   // deduplicated by uid keeping the latest revision (including in-place updates
   // to entries at earlier display_pos!).
-  std::unordered_map<std::string, ChatEntry> latest_by_uid;
-  for (const auto &rec : change_ring_) {
-    if (rec.cursor > from_cursor)
-      latest_by_uid[rec.entry.uid] = rec.entry;
-  }
-
   std::vector<ChatEntry> ordered;
-  ordered.reserve(latest_by_uid.size());
-  for (auto &[_, e] : latest_by_uid)
-    ordered.push_back(std::move(e));
+  for (const auto &entry : entries_)
+    if (entry.change_cursor > from_cursor)
+      ordered.push_back(entry);
   std::sort(ordered.begin(), ordered.end(),
             [](const ChatEntry &a, const ChatEntry &b) {
               return a.change_cursor < b.change_cursor;
@@ -2124,10 +2150,12 @@ TranscriptSnapshot TranscriptStream::snapshot(uint64_t from_epoch,
 
 std::optional<TranscriptImageRef>
 TranscriptStream::resolve_image_ref(const std::string &ref_id) const {
-  auto it = image_refs_.find(ref_id);
-  if (it == image_refs_.end())
-    return std::nullopt;
-  return it->second;
+  // Only expose references still attached to retained entries.
+  for (const auto &entry : entries_)
+    for (const auto &image : entry.images)
+      if (image.ref_id == ref_id)
+        return image;
+  return std::nullopt;
 }
 
 // ---------------------------------------------------------------------------
@@ -2166,13 +2194,13 @@ TranscriptSnapshot TranscriptStreamManager::subscribe(
 std::vector<TranscriptStreamManager::SubscriberDelta>
 TranscriptStreamManager::ingest_bytes(const std::string &path,
                                       std::string_view bytes,
-                                      bool truncated_or_reset) {
+                                      bool truncated_or_reset, bool history_truncated) {
   std::vector<SubscriberDelta> out;
   auto sit = streams_.find(path);
   if (sit == streams_.end())
     return out;
 
-  ChatDelta delta = sit->second.ingest_bytes(bytes, truncated_or_reset);
+  ChatDelta delta = sit->second.ingest_bytes(bytes, truncated_or_reset, history_truncated);
   if (!delta.reset && delta.entries.empty())
     return out;
 

@@ -781,6 +781,28 @@ void test_malformed_oversized_and_images() {
   }
 }
 
+void test_encoded_window() {
+  TranscriptStreamOptions opts;
+  opts.max_window_bytes = 2048;
+  TranscriptStream s("claude", "test", opts);
+  auto line = [](size_t n) {
+    return nlohmann::json{{"type", "user"},
+                          {"message", {{"role", "user"}, {"content", std::string(n, '"')}}}}.dump() + "\n";
+  };
+  auto d = s.ingest_bytes(line(400) + line(400) + line(400));
+  CHECK(d.entries.size() == 1 && d.meta.dropped_entries == 2,
+        "window charges escaped bytes and omits older entries");
+  auto resume = s.snapshot(1, 1);
+  CHECK(resume.entries.size() == 1 && resume.entries.front().display_pos == 2,
+        "a resume cannot resurrect entries outside the byte window");
+  auto huge = s.ingest_bytes(line(2000));
+  CHECK(huge.entries.size() == 1 && huge.entries.front().truncated_line,
+        "a single oversized entry is replaced with a marker");
+  auto reset = s.ingest_bytes(line(10), true);
+  CHECK(reset.reset && reset.meta.dropped_entries == 0 && reset.entries.size() == 1,
+        "a reset also clears the byte window and resume horizon");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -793,6 +815,7 @@ int main(int argc, char **argv) {
   test_agy_fixture(fixtures_dir);
   test_chunk_splitting_and_crlf(fixtures_dir);
   test_mid_tool_reconnect_resume();
+  test_encoded_window();
   test_transcript_watcher_hardening();
   test_malformed_oversized_and_images();
 

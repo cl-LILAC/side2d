@@ -1593,6 +1593,14 @@ struct WsV2Server::Impl {
     std::string scope;
   };
 
+  struct TranscriptRequest {
+    Json req_id;
+    uint64_t sid{}, from_epoch{}, from_cursor{};
+    size_t limit{};
+    std::string harness, peer, path;
+    uint64_t deadline_ms{};
+  };
+
   struct PeerBinding {
     uint64_t peer_cookie{};
     std::string peer_id;
@@ -1600,7 +1608,7 @@ struct WsV2Server::Impl {
     bool has_lifecycle_events{false};
     std::map<SessionId, RemoteAttachedTerm> attached;
     std::map<uint64_t, PendingAttach> pending_attach_reqs;
-    std::map<uint64_t, std::function<void(const Message &)>> transcript_replies;
+    std::map<uint64_t, std::vector<TranscriptRequest>> transcript_replies;
   };
 
   struct Client {
@@ -2335,8 +2343,10 @@ struct WsV2Server::Impl {
       }
       for (auto id : retired)
         remove_transcript_sub(id);
-      for (auto &[id, reply] : pending)
-        reply(ErrorResponse{});
+      for (auto &[id, waiting] : pending)
+        for (const auto &r : waiting)
+          reply_by_cookie(cfd, client_cookie, make_err_response(
+              r.req_id, "io", "peer disconnected during transcript subscription"));
     }
   }
 
@@ -2369,7 +2379,14 @@ struct WsV2Server::Impl {
 
     if (auto pending = pb.transcript_replies.extract(pkt.request_id.value);
         !pending.empty()) {
-      pending.mapped()(pkt.message);
+      auto requests = std::move(pending.mapped());
+      for (auto &r : requests) {
+        auto current = c.peer_bindings.find(peer_id);
+        if (current == c.peer_bindings.end() || current->second.peer_cookie != peer_cookie)
+          send_json(c, make_err_response(r.req_id, "io", "peer disconnected during subscribe"));
+        else
+          handle_transcript_reply(c, current->second, r, pkt.message);
+      }
       return;
     }
     if (const auto *update = std::get_if<TranscriptUpdate>(&pkt.message)) {
@@ -3921,51 +3938,15 @@ struct WsV2Server::Impl {
           if (c.is_network || call_ctx.auth_kind != "uds_peercred" ||
               !sid || !req_path.empty())
             throw PermissionDenied("remote transcript requires a local desktop and session");
-          auto pit = ensure_peer_binding(c, eff_host);
-          auto &pb = pit->second;
+          auto &pb = ensure_peer_binding(c, eff_host)->second;
+          size_t waiting = 0;
+          for (const auto &[rid, requests] : pb.transcript_replies)
+            waiting += requests.size();
+          if (waiting >= TranscriptWatcher::max_watches_per_client)
+            throw Problem(ErrorCode::Limit, "too many transcript requests");
           auto rid = pb.next_req_id++;
-          pb.transcript_replies[rid] =
-              [this, cfd, cookie, eff_host, req_id, sid, from_epoch,
-               from_cursor, limit](const Message &result) {
-            const auto *found = std::get_if<TranscriptPath>(&result);
-            if (!found || found->path.empty()) {
-              reply_by_cookie(cfd, cookie, make_err_response(
-                  req_id, "not_found", "no transcript found for peer session"));
-              return;
-            }
-            auto &peer = clients.at(cfd).peer_bindings.at(eff_host);
-            auto watch_id = peer.next_req_id++;
-            peer.transcript_replies[watch_id] =
-                [this, cfd, cookie, eff_host, req_id, sid, from_epoch,
-                 from_cursor, limit, kind = found->harness](const Message &msg) {
-              const auto *initial = std::get_if<TranscriptUpdate>(&msg);
-              if (!initial) {
-                reply_by_cookie(cfd, cookie, make_err_response(
-                    req_id, "io", "remote transcript watch failed"));
-                return;
-              }
-              auto key = peer_transcript_key(cookie, eff_host, initial->path);
-              auto id = next_transcript_sub_id++;
-              auto harness = kind.empty() ? "claude" : kind;
-              transcript_mgr.subscribe(id, harness, key, 0, 0, 0, cookie);
-              if (transcript_path_refs[key]++ == 0)
-                transcript_mgr.ingest_bytes(key, initial->data, initial->truncated);
-              transcript_subs[id] = TranscriptSubInfo{
-                  id, cookie, sid, harness, key, eff_host, initial->path};
-              auto snap = transcript_mgr.resume(id, from_epoch, from_cursor, limit);
-              auto payload = to_json(snap);
-              payload["subscription_id"] = u64_str(id);
-              payload["session_id"] = u64_str(sid);
-              payload["host"] = eff_host;
-              payload["epoch"] = u64_str(snap.epoch);
-              payload["cursor"] = u64_str(snap.watermark_cursor);
-              payload["path"] = initial->path;
-              reply_by_cookie(cfd, cookie, make_ok_response(req_id, std::move(payload)));
-            };
-            host.forward_peer_packet(peer.peer_cookie, Packet{
-                RequestId{watch_id}, TranscriptWatch{found->path, 0,
-                                                     TranscriptWatcher::max_chunk_bytes}});
-          };
+          pb.transcript_replies[rid].push_back(
+              {req_id, sid, from_epoch, from_cursor, limit, harness, eff_host, {}, host.now_ms() + 5000});
           host.forward_peer_packet(pb.peer_cookie, Packet{
               RequestId{rid}, TranscriptFind{SessionId{sid}, harness, {}, {}}});
           return;
@@ -4001,65 +3982,16 @@ struct WsV2Server::Impl {
         if (ec || canon.empty())
           canon = req_path;
 
-        uint64_t sub_id = next_transcript_sub_id++;
-        bool first_for_path = (transcript_path_refs[canon] == 0);
-        if (first_for_path) {
-          auto initial = host.watch_transcript(
-              kWsV2TranscriptCookie, req_path, 0,
-              TranscriptWatcher::max_chunk_bytes);
-          (void)transcript_mgr.subscribe(sub_id, harness, canon, 0, 0, 0,
-                                         c.cookie);
-          if (!initial.data.empty() || initial.truncated) {
-            (void)transcript_mgr.ingest_bytes(canon, initial.data,
-                                              initial.truncated);
-          }
-          transcript_path_refs[canon] = 1;
-          auto snap = transcript_mgr.resume(sub_id, from_epoch, from_cursor,
-                                            limit);
-          transcript_subs[sub_id] =
-              TranscriptSubInfo{sub_id, c.cookie, sid, harness, canon, {}, {}};
-          audit(call_ctx, eff_host, method, scope_text,
-                sid ? ("session:" + u64_str(sid)) : "transcript:path", "allow",
-                "ok");
-          Json sj = to_json(snap);
-          send_json(c, make_ok_response(
-                           req_id,
-                           {{"subscription_id", u64_str(sub_id)},
-                            {"session_id", u64_str(sid)},
-                            {"harness", snap.harness},
-                            {"path", snap.path},
-                            {"epoch", u64_str(snap.epoch)},
-                            {"cursor", u64_str(snap.watermark_cursor)},
-                            {"watermark_cursor",
-                             u64_str(snap.watermark_cursor)},
-                            {"resync_required", snap.resync_required},
-                            {"meta", sj["meta"]},
-                            {"entries", sj["entries"]}}));
+        TranscriptRequest r{req_id, sid, from_epoch, from_cursor, limit, harness, {}, canon};
+        if (transcript_path_refs.contains(canon)) {
+          install_transcript(c, r, nullptr);
         } else {
-          auto snap = transcript_mgr.subscribe(sub_id, harness, canon,
-                                               from_epoch, from_cursor, limit,
-                                               c.cookie);
-          transcript_path_refs[canon]++;
-          transcript_subs[sub_id] =
-              TranscriptSubInfo{sub_id, c.cookie, sid, harness, canon, {}, {}};
-          audit(call_ctx, eff_host, method, scope_text,
-                sid ? ("session:" + u64_str(sid)) : "transcript:path", "allow",
-                "ok");
-          Json sj = to_json(snap);
-          send_json(c, make_ok_response(
-                           req_id,
-                           {{"subscription_id", u64_str(sub_id)},
-                            {"session_id", u64_str(sid)},
-                            {"harness", snap.harness},
-                            {"path", snap.path},
-                            {"epoch", u64_str(snap.epoch)},
-                            {"cursor", u64_str(snap.watermark_cursor)},
-                            {"watermark_cursor",
-                             u64_str(snap.watermark_cursor)},
-                            {"resync_required", snap.resync_required},
-                            {"meta", sj["meta"]},
-                            {"entries", sj["entries"]}}));
+          auto initial = host.watch_transcript(kWsV2TranscriptCookie, canon,
+              TranscriptWatcher::recent_offset, TranscriptWatcher::max_chunk_bytes);
+          install_transcript(c, r, &initial);
         }
+        audit(call_ctx, eff_host, method, scope_text,
+              sid ? ("session:" + u64_str(sid)) : "transcript:path", "allow", "ok");
         return;
       }
 
@@ -4067,6 +3999,14 @@ struct WsV2Server::Impl {
         uint64_t sub_id = req_u64(req, "subscription_id", 0);
         uint64_t sid = req_u64(req, "session_id", 0);
         std::string req_path = req_str(req, "path", "");
+        if (remote_host && !sub_id && sid)
+          cancel_transcript_requests(c, eff_host, sid, 0);
+        if (!req_path.empty() && !remote_host) {
+          std::error_code ec;
+          auto canonical = std::filesystem::weakly_canonical(req_path, ec);
+          if (!ec)
+            req_path = canonical.string();
+        }
         std::vector<uint64_t> to_remove;
         for (const auto &[id, info] : transcript_subs) {
           if (info.client_cookie != c.cookie ||
@@ -5320,6 +5260,124 @@ struct WsV2Server::Impl {
     cleanup_dropped();
   }
 
+  // One view per client/peer/session. Path-only views use the canonical
+  // filename. A refresh reads the same stream without rewinding its watcher.
+  void install_transcript(Client &c, const TranscriptRequest &r,
+                          const TranscriptUpdate *initial) {
+    const auto key = r.peer.empty() ? r.path : peer_transcript_key(c.cookie, r.peer, r.path);
+    uint64_t id = 0, previous = 0;
+    for (const auto &[sub_id, sub] : transcript_subs) {
+      if (sub.client_cookie != c.cookie || sub.peer != r.peer || sub.session_id != r.sid)
+        continue;
+      if (sub.canonical_path == key)
+        id = sub_id;
+      else if (r.sid)
+        previous = sub_id;
+    }
+    const bool fresh = !transcript_path_refs.contains(key);
+    if (!id) {
+      if (fresh && !initial) {
+        send_json(c, make_err_response(r.req_id, "io", "transcript snapshot missing"));
+        return;
+      }
+      id = next_transcript_sub_id++;
+      // The requested snapshot is taken once below after the initial data.
+      transcript_mgr.subscribe(id, r.harness, key, 0, 0, 1, c.cookie);
+      transcript_path_refs[key]++;
+      transcript_subs[id] = TranscriptSubInfo{id, c.cookie, r.sid, r.harness,
+                                             key, r.peer, r.peer.empty() ? "" : r.path};
+      if (fresh)
+        transcript_mgr.ingest_bytes(key, initial->data, initial->truncated,
+                                    initial->next_offset > initial->data.size());
+    }
+    if (previous)
+      remove_transcript_sub(previous);
+    // A stream recreated after the last unsubscribe has a new UID namespace,
+    // even if its numeric epoch and cursor happen to match the old values.
+    const bool replace = fresh || previous || !r.from_epoch;
+    auto snap = transcript_mgr.resume(id, replace ? 0 : r.from_epoch,
+                                      replace ? 0 : r.from_cursor, r.limit);
+    if (replace && r.from_epoch)
+      snap.resync_required = true;
+    auto payload = to_json(snap);
+    payload["subscription_id"] = u64_str(id);
+    payload["session_id"] = u64_str(r.sid);
+    payload["path"] = r.path;
+    payload["host"] = r.peer.empty() ? local_host_id() : r.peer;
+    payload["epoch"] = u64_str(snap.epoch);
+    payload["cursor"] = payload["watermark_cursor"] = u64_str(snap.watermark_cursor);
+    payload["reset"] = replace || snap.resync_required;
+    send_json(c, make_ok_response(r.req_id, std::move(payload)));
+  }
+
+  void handle_transcript_reply(Client &c, PeerBinding &peer, TranscriptRequest &r,
+                               const Message &msg) {
+    if (r.path.empty()) {
+      auto *found = std::get_if<TranscriptPath>(&msg);
+      if (!found || found->path.empty()) {
+        send_json(c, make_err_response(r.req_id, "not_found", "no transcript found for peer session"));
+        return;
+      }
+      r.path = found->path;
+      r.harness = found->harness.empty() ? "claude" : found->harness;
+      if (transcript_path_refs.contains(peer_transcript_key(c.cookie, r.peer, r.path))) {
+        install_transcript(c, r, nullptr);
+        return;
+      }
+      for (auto &[rid, waiting] : peer.transcript_replies) {
+        if (waiting.front().path == r.path) {
+          waiting.push_back(r);
+          return;
+        }
+      }
+      auto rid = peer.next_req_id++;
+      peer.transcript_replies[rid].push_back(r);
+      host.forward_peer_packet(peer.peer_cookie, Packet{RequestId{rid},
+          TranscriptWatch{r.path, TranscriptWatcher::recent_offset,
+                          TranscriptWatcher::max_chunk_bytes}});
+      return;
+    }
+    auto *initial = std::get_if<TranscriptUpdate>(&msg);
+    if (!initial || initial->path != r.path) {
+      send_json(c, make_err_response(r.req_id, "io", "remote transcript watch failed"));
+      if (!transcript_path_refs.contains(peer_transcript_key(c.cookie, r.peer, r.path)))
+        host.forward_peer_packet(peer.peer_cookie, Packet{
+            RequestId{peer.next_req_id++}, TranscriptUnwatch{r.path}});
+      return;
+    }
+    install_transcript(c, r, initial);
+  }
+
+  void cancel_transcript_requests(Client &c, const std::string &peer_id,
+                                  uint64_t sid, uint64_t deadline) {
+    auto it = c.peer_bindings.find(peer_id);
+    if (it == c.peer_bindings.end())
+      return;
+    auto &peer = it->second;
+    auto cookie = peer.peer_cookie;
+    std::vector<Packet> releases;
+    for (auto iter = peer.transcript_replies.begin(); iter != peer.transcript_replies.end();) {
+      auto &waiting = iter->second;
+      std::string path = waiting.front().path;
+      std::erase_if(waiting, [&](const auto &r) {
+        if (deadline ? r.deadline_ms > deadline : r.sid != sid)
+          return false;
+        send_json(c, make_err_response(r.req_id, deadline ? "io" : "cancelled",
+                  deadline ? "transcript request timed out" : "subscription cancelled"));
+        return true;
+      });
+      if (!waiting.empty()) {
+        ++iter;
+        continue;
+      }
+      if (!path.empty())
+        releases.push_back(Packet{RequestId{peer.next_req_id++}, TranscriptUnwatch{path}});
+      iter = peer.transcript_replies.erase(iter);
+    }
+    for (auto &packet : releases)
+      host.forward_peer_packet(cookie, std::move(packet));
+  }
+
   void remove_transcript_sub(uint64_t sub_id) {
     auto it = transcript_subs.find(sub_id);
     if (it == transcript_subs.end())
@@ -5381,7 +5439,8 @@ struct WsV2Server::Impl {
     } else {
       canon = peer_transcript_key(cookie, peer, upd.path);
     }
-    auto deltas = transcript_mgr.ingest_bytes(canon, upd.data, upd.truncated);
+    auto deltas = transcript_mgr.ingest_bytes(canon, upd.data, upd.truncated,
+                                               upd.truncated && upd.next_offset > upd.data.size());
     if (deltas.empty())
       return;
     const std::string source = peer.empty() ? local_host_id() : peer;
@@ -5637,10 +5696,18 @@ struct WsV2Server::Impl {
       if (!c.drop && !c.closing && !c.peer_bindings.empty()) {
         // Detach may synchronously drop a binding. Resolve it again each time.
         std::vector<std::pair<std::string, uint64_t>> overdue;
-        for (const auto &[peer, pb] : c.peer_bindings)
+        std::set<std::string> expired;
+        for (const auto &[peer, pb] : c.peer_bindings) {
           for (const auto &[rid, pending] : pb.pending_attach_reqs)
             if (now_ms >= pending.deadline_ms)
               overdue.emplace_back(peer, rid);
+          for (const auto &[rid, waiting] : pb.transcript_replies)
+            for (const auto &r : waiting)
+              if (now_ms >= r.deadline_ms)
+                expired.insert(peer);
+        }
+        for (const auto &peer : expired)
+          cancel_transcript_requests(c, peer, 0, now_ms);
         for (const auto &[peer, rid] : overdue)
           if (auto it = c.peer_bindings.find(peer); it != c.peer_bindings.end())
             finish_attach(c, it->second, rid, nullptr, "io", "remote attach timed out");
@@ -5665,9 +5732,13 @@ struct WsV2Server::Impl {
     };
     for (const auto &[fd, c] : clients) {
       if (!c.closing && !c.drop)
-        for (const auto &[peer, pb] : c.peer_bindings)
+        for (const auto &[peer, pb] : c.peer_bindings) {
           for (const auto &[rid, pending] : pb.pending_attach_reqs)
             schedule(pending.deadline_ms, now_ms);
+          for (const auto &[rid, waiting] : pb.transcript_replies)
+            for (const auto &r : waiting)
+              schedule(r.deadline_ms, now_ms);
+        }
       if (!c.upgraded)
         schedule(c.handshake_deadline, now_ms);
       if (c.ping_at && !c.closing)
