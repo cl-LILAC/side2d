@@ -3119,7 +3119,8 @@ void holder_write_no_replay(Fixture &f) {
       Fd conn(accept4(listener.fd, nullptr, nullptr, SOCK_CLOEXEC));
       if (conn.fd < 0)
         continue;
-      connections.fetch_add(1);
+      if (connections.fetch_add(1) == 1)
+        std::this_thread::sleep_for(320ms);
       while (!stop_mock.load()) {
         pollfd cp{conn.fd, POLLIN, 0};
         int cr = poll(&cp, 1, 20);
@@ -3288,6 +3289,23 @@ void holder_write_no_replay(Fixture &f) {
             "error message must report unknown write outcome");
     };
 
+    auto wait_connected = [&] {
+      for (int i = 0; i < 150; ++i) {
+        auto reply = c.request(TerminalAttach{kSid, {}});
+        if (std::holds_alternative<TerminalFrame>(reply))
+          return;
+        auto *err = std::get_if<ErrorResponse>(&reply);
+        check(err && err->code == ErrorCode::Io, "waiting for reconnect");
+        std::this_thread::sleep_for(10ms);
+      }
+      throw std::runtime_error("mock holder failed to reconnect");
+    };
+    Client other(f.socket);
+    auto good = other.call<TerminalCreated>(TerminalCreate{
+        80, 14, f.root, {"/bin/sh", "-c",
+          "stty -echo; echo PTY_READY; read line; echo HEALTHY_$line"}});
+    if (!contains(good.frame, "PTY_READY"))
+      see(other, "PTY_READY");
     // Baseline healthy write succeeds once.
     c.call<Ack>(TerminalInputBytes{kSid, "BASELINE\n"});
     wait_input_seen("BASELINE\n");
@@ -3302,6 +3320,22 @@ void holder_write_no_replay(Fixture &f) {
     assert_outcome_unknown(
         inp_resp, "TerminalInputBytes mid-write drop must return Io error");
 
+    for (int i = 0; i < 100 && connections.load() == 1; ++i)
+      std::this_thread::sleep_for(2ms);
+    check(connections.load() == 2, "second handshake started");
+    auto t0 = std::chrono::steady_clock::now();
+    (void)other.call<BufferListing>(BufferList{});
+    other.call<Ack>(TerminalInputBytes{good.session_id, "PTY\n"});
+    see(other, "HEALTHY_PTY");
+    auto elapsed = std::chrono::steady_clock::now() - t0;
+    std::cerr << "IPC and independent PTY while reconnecting: "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
+              << " ms\n";
+    check(elapsed < 150ms, "unrelated IPC and PTY during slow handshake");
+    check(std::holds_alternative<ErrorResponse>(
+              c.request(TerminalInputBytes{kSid, "DISCONNECTED\n"})),
+          "input while disconnected must not be queued");
+    wait_connected();
     // Subsequent fresh write must succeed on the reconnected holder, and
     // ordering proves NEVER_DOUBLE_SEND was never replayed onto the new conn.
     c.call<Ack>(TerminalInputBytes{kSid, "AFTER_INPUT_DROP\n"});
@@ -3309,7 +3343,7 @@ void holder_write_no_replay(Fixture &f) {
     {
       std::lock_guard lk(mu);
       for (const auto &s : inputs)
-        check(s != "NEVER_DOUBLE_SEND\n",
+        check(s != "NEVER_DOUBLE_SEND\n" && s != "DISCONNECTED\n",
               "TerminalInputBytes must NOT be silently replayed after I/O drop");
     }
     check(connections.load() >= 2,
@@ -3325,6 +3359,7 @@ void holder_write_no_replay(Fixture &f) {
     assert_outcome_unknown(
         key_resp, "TerminalKeyEvent mid-write drop must return Io error");
 
+    wait_connected();
     // 3. TerminalPaste mid-write disconnect: MUST NOT replay!
     drop_on_next_blocks.store(true);
     auto [tf3, paste_resp] = send_pipelined(
@@ -3335,6 +3370,7 @@ void holder_write_no_replay(Fixture &f) {
     assert_outcome_unknown(
         paste_resp, "TerminalPaste mid-write drop must return Io error");
 
+    wait_connected();
     // 4. TerminalClose (signal) mid-write disconnect: MUST NOT replay!
     drop_on_next_blocks.store(true);
     auto [tf4, sig_resp] = send_pipelined(
@@ -3344,6 +3380,7 @@ void holder_write_no_replay(Fixture &f) {
     assert_outcome_unknown(
         sig_resp, "TerminalClose signal mid-write drop must return Io error");
 
+    wait_connected();
     // Flush a marker on the reconnected socket to synchronize before checking
     // that none of key/paste/signal were replayed.
     c.call<Ack>(TerminalInputBytes{kSid, "SYNC_MARKER\n"});

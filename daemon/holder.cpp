@@ -781,39 +781,15 @@ HeldTerminal::HeldTerminal(SessionId id, Fd conn, std::string sock_path,
   init_connected_holder(std::move(conn), handshake_timeout_ms);
 }
 
-bool HeldTerminal::reconnect(bool *gone) {
-  if (gone)
-    *gone = false;
-  if (local_ || sock_path_.empty())
-    return false;
-  fd = Fd{};
-  incoming_.clear();
-  outgoing_.clear();
-  out_offset_ = 0;
-  out_bytes_ = 0;
-  pushes_.clear();
-  deferred_replies_.clear();
-
-  Fd s;
-  auto outcome = connect_holder_socket(sock_path_, s);
-  if (outcome != ConnectOutcome::Connected) {
-    if (gone && outcome == ConnectOutcome::ConfirmedDead)
-      *gone = true;
-    return false;
-  }
-  try {
-    init_connected_holder(std::move(s), kHandshakeTimeoutMs);
-    return true;
-  } catch (...) {
-    fd = Fd{};
-    incoming_.clear();
-    outgoing_.clear();
-    out_offset_ = 0;
-    out_bytes_ = 0;
-    pushes_.clear();
-    deferred_replies_.clear();
-    return false;
-  }
+void HeldTerminal::resume_from(HeldTerminal &old) {
+  // The new channel already has a matching list and a fresh snapshot. Only
+  // carry over UI metadata and independently retryable RPCs, never bytes
+  // from the old send queue or a partially received packet.
+  attention = old.attention;
+  unread = old.unread;
+  pending_rpcs_ = std::move(old.pending_rpcs_);
+  if (agent_status_.source == "unknown")
+    agent_status_ = std::move(old.agent_status_);
 }
 
 HeldTerminal::~HeldTerminal() {
@@ -922,6 +898,10 @@ HeldTerminal::reconnect_held(SessionId id, const std::string &sock_path,
 Message HeldTerminal::sync_rpc(const Message &req, uint64_t deadline_ms) {
   if (fd.fd < 0)
     throw Problem(ErrorCode::Io, "holder disconnected");
+  // A nested MCP read or missing transcript cwd can reach this fallback.
+  // Share one short budget across the entire exchange, including pushes.
+  if (!deadline_ms)
+    deadline_ms = holder_now_ms() + 40;
   // Flush any pending async outgoing writes first so ordering is preserved!
   while (!outgoing_.empty()) {
     auto &b = outgoing_.front();
@@ -1014,6 +994,11 @@ void HeldTerminal::enqueue_async(const Message &m) {
 void HeldTerminal::start_rpc(Message req, uint64_t due_ms, RpcReply reply) {
   if (fd.fd < 0)
     throw Problem(ErrorCode::Io, "holder disconnected");
+  if (auto *resize = std::get_if<TerminalResize>(&req)) {
+    validate_dimensions(resize->cols, resize->rows);
+    if (!summary.alive)
+      throw Problem(ErrorCode::Invalid, "terminal closed");
+  }
   if (pending_rpcs_.size() >= 128)
     throw Problem(ErrorCode::Limit, "too many pending holder requests");
   RequestId rid{next_req_++};
@@ -1022,6 +1007,13 @@ void HeldTerminal::start_rpc(Message req, uint64_t due_ms, RpcReply reply) {
       rid.value, PendingRpc{due_ms, std::move(reply), true, std::move(req)});
   try {
     enqueue_frame(std::move(encoded));
+  } catch (const Problem &e) {
+    // The event loop reconnects a failed channel. Only RPCs that are
+    // safe to repeat enter this table.
+    if (fd.fd < 0 && e.code == ErrorCode::Io)
+      return;
+    pending_rpcs_.erase(rid.value);
+    throw;
   } catch (...) {
     pending_rpcs_.erase(rid.value);
     throw;
@@ -1360,8 +1352,9 @@ HeldTerminal::PumpResult HeldTerminal::pump_read() {
   }
 
   uint8_t buf[16384];
-  for (;;) {
-    auto n = recv(fd.fd, buf, sizeof buf, 0);
+  size_t budget = kPtyDrainBudget;
+  while (budget) {
+    auto n = recv(fd.fd, buf, std::min(budget, sizeof buf), 0);
     if (n < 0 && errno == EINTR)
       continue;
     if (n < 0 && errno == EAGAIN)
@@ -1372,6 +1365,7 @@ HeldTerminal::PumpResult HeldTerminal::pump_read() {
       break;
     }
     incoming_.insert(incoming_.end(), buf, buf + n);
+    budget -= size_t(n);
   }
   auto drained = drain_pushes();
   drained.eof = res.eof;

@@ -70,7 +70,8 @@ public:
   reconnect_held(SessionId id, const std::string &sock_path,
                  std::string *reason = nullptr, bool *gone = nullptr);
 
-  bool reconnect(bool *gone = nullptr);
+  const std::string &socket_path() const { return sock_path_; }
+  void resume_from(HeldTerminal &old);
   bool is_held() const { return !local_; }
   pid_t local_pid() const { return local_ ? local_->pid : -1; }
   void clear_local_pid() {

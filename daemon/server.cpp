@@ -495,6 +495,8 @@ class Server {
   std::map<SessionId, PendingHolder> late_holders;
   SessionId adopting{};
   std::future<HolderResult> adoption;
+  std::deque<SessionId> reconnect_queue;
+  std::map<SessionId, std::future<HolderResult>> reconnecting;
   std::vector<SessionRecoveryRecord> recovered_sessions;
   std::vector<SessionRecoveryRecord> failed_recoveries;
   size_t auto_recovered_count{0};
@@ -1171,24 +1173,42 @@ class Server {
     emit(TerminalStatusUpdate{sid, t.attention, t.unread, false, -1});
     publish_agent(t);
   }
-  bool try_reconnect_holder(HeldTerminal &t) {
+  static auto probe_holder(SessionId sid, std::string sock) {
+    return std::async(std::launch::async, [sid, sock = std::move(sock)] {
+      HolderResult result;
+      result.terminal = HeldTerminal::reconnect_held(
+          sid, sock, &result.reason, &result.gone);
+      return result;
+    });
+  }
+  void try_reconnect_holder(HeldTerminal &t) {
     if (!t.is_held())
-      return false;
+      return;
     if (t.fd.fd >= 0) {
       epoll_ctl(loop.fd, EPOLL_CTL_DEL, t.fd.fd, nullptr);
       masters.erase(t.fd.fd);
+      t.fd = Fd{};
     }
-    bool gone = false;
-    if (!t.reconnect(&gone)) {
-      if (gone)
-        mark_holder_gone(t);
+    auto sid = t.summary.session_id;
+    if (!reconnecting.contains(sid) &&
+        std::find(reconnect_queue.begin(), reconnect_queue.end(), sid) ==
+            reconnect_queue.end())
+      reconnect_queue.push_back(sid);
+  }
+  void install_holder(std::unique_ptr<HeldTerminal> &slot, HolderResult result) {
+    if (!result.terminal) {
+      if (result.gone)
+        mark_holder_gone(*slot);
       else
-        t.fail_pending_rpcs(ErrorCode::Io, "holder disconnected");
-      return false;
+        slot->fail_pending_rpcs(ErrorCode::Io, "holder disconnected");
+      return;
     }
+    auto &t = *result.terminal;
     int hfd = t.fd.fd;
-    watch(hfd, EPOLLIN | (t.wants_write() ? EPOLLOUT : 0u), EPOLL_CTL_ADD);
+    watch(hfd, EPOLLIN, EPOLL_CTL_ADD);
     masters.emplace(hfd, t.summary.session_id);
+    t.resume_from(*slot);
+    slot = std::move(result.terminal);
     notify_frame(t);
     drain_holder_pushes(t);
     publish_agent(t, true);
@@ -1201,65 +1221,62 @@ class Server {
       t.replay_pending_rpcs(now_ms());
       arm(t);
     }
-    return true;
+  }
+  void poll_reconnects() {
+    using namespace std::chrono_literals;
+    // Only this thread touches live terminals and their callbacks. Limit
+    // probes to two concurrent handshakes and one queued entry per session.
+    for (auto it = reconnecting.begin(); it != reconnecting.end();) {
+      if (it->second.wait_for(0ms) != std::future_status::ready) {
+        ++it;
+        continue;
+      }
+      auto probe = reconnecting.extract(it++);
+      auto slot = terminals.find(probe.key());
+      if (slot != terminals.end() && slot->second->fd.fd < 0)
+        install_holder(slot->second, probe.mapped().get());
+    }
+    while (reconnecting.size() < 2 && !reconnect_queue.empty()) {
+      auto sid = reconnect_queue.front();
+      reconnect_queue.pop_front();
+      auto it = terminals.find(sid);
+      if (it == terminals.end() || it->second->fd.fd >= 0)
+        continue;
+      try {
+        reconnecting.emplace(sid, probe_holder(sid, it->second->socket_path()));
+      } catch (const std::system_error &) {
+        it->second->fail_pending_rpcs(ErrorCode::Io, "holder probe unavailable");
+      }
+    }
+  }
+  void require_connection(HeldTerminal &t) {
+    if (t.is_held() && t.fd.fd < 0) {
+      try_reconnect_holder(t);
+      throw Problem(ErrorCode::Io, "holder reconnecting");
+    }
   }
   template <class F> auto with_holder_rpc(HeldTerminal &t, F &&fn) {
-    if (t.is_held() && t.fd.fd < 0)
-      try_reconnect_holder(t);
+    require_connection(t);
     try {
       return fn();
     } catch (const Problem &e) {
-      if (t.is_held() && e.code == ErrorCode::Io && try_reconnect_holder(t))
-        return fn();
+      if (t.is_held() && e.code == ErrorCode::Io)
+        try_reconnect_holder(t);
       throw;
     }
   }
   template <class F>
-  void with_holder_write(HeldTerminal &t, F &&fn,
-                         bool allow_retry_after_io = false) {
-    if (t.is_held() && t.fd.fd < 0) {
-      if (!try_reconnect_holder(t))
-        throw Problem(ErrorCode::Io, "holder disconnected");
-    }
+  void with_holder_write(HeldTerminal &t, F &&fn) {
+    require_connection(t);
     int before_fd = t.fd.fd;
-    auto cleanup_dead_fd = [&] {
-      if (before_fd >= 0 && t.fd.fd < 0) {
-        epoll_ctl(loop.fd, EPOLL_CTL_DEL, before_fd, nullptr);
-        masters.erase(before_fd);
-      }
-    };
     try {
       fn();
     } catch (const Problem &e) {
-      if (t.is_held() && e.code == ErrorCode::Io) {
-        cleanup_dead_fd();
-        if (allow_retry_after_io) {
-          if (try_reconnect_holder(t)) {
-            fn();
-            arm(t);
-            return;
-          }
-          throw;
-        }
-        // Reconnect only to restore future visibility (or mark a dead holder
-        // exited); never silently replay a non-idempotent write.
-        (void)try_reconnect_holder(t);
-        throw Problem(ErrorCode::Io,
-                      "holder write outcome unknown after disconnect");
-      }
-      throw;
-    }
-    if (t.is_held() && t.fd.fd < 0) {
-      cleanup_dead_fd();
-      if (allow_retry_after_io) {
-        if (try_reconnect_holder(t)) {
-          fn();
-          arm(t);
-          return;
-        }
-        throw Problem(ErrorCode::Io, "holder disconnected");
-      }
-      (void)try_reconnect_holder(t);
+      if (!t.is_held() || e.code != ErrorCode::Io)
+        throw;
+      if (t.fd.fd < 0)
+        masters.erase(before_fd);
+      try_reconnect_holder(t);
       throw Problem(ErrorCode::Io,
                     "holder write outcome unknown after disconnect");
     }
@@ -1271,28 +1288,18 @@ class Server {
       auto &t = term(sid);
       if (!t.is_held())
         return false;
-      if (t.fd.fd < 0 && !try_reconnect_holder(t))
-        throw Problem(ErrorCode::Io, "holder disconnected");
+      require_connection(t);
       int before_fd = t.fd.fd;
-      try {
-        t.start_rpc(req, now_ms() + 2500, cb);
-      } catch (const Problem &e) {
-        if (e.code == ErrorCode::Io) {
-          if (before_fd >= 0 && t.fd.fd < 0) {
-            epoll_ctl(loop.fd, EPOLL_CTL_DEL, before_fd, nullptr);
-            masters.erase(before_fd);
-          }
-          if (try_reconnect_holder(t)) {
-            t.start_rpc(std::move(req), now_ms() + 2500, std::move(cb));
-            arm(t);
-            return true;
-          }
-        }
-        throw;
+      t.start_rpc(std::move(req), now_ms() + 2500, std::move(cb));
+      if (t.fd.fd < 0) {
+        masters.erase(before_fd);
+        try_reconnect_holder(t);
       }
       arm(t);
       return true;
     };
+    if (auto *r = std::get_if<TerminalResize>(&message))
+      return start_on(r->session_id, *r, std::move(respond));
     if (auto *r = std::get_if<TerminalScrollbackRead>(&message))
       return start_on(r->session_id, *r, std::move(respond));
     if (auto *r = std::get_if<TerminalBlocksRead>(&message))
@@ -1498,8 +1505,8 @@ class Server {
             if (!terminals.contains(m.session_id))
               (void)recover_pending_session(m.session_id);
             auto &t = term(m.session_id);
-            if (t.is_held() && t.fd.fd < 0)
-              try_reconnect_holder(t);
+            if (t.summary.alive)
+              require_connection(t);
             drain_holder_pushes(t);
             auto frame = t.attach(m.last_seen_generation);
             c.attached.insert(m.session_id);
@@ -1548,8 +1555,7 @@ class Server {
             auto &t = term(m.session_id);
             bool changed = false;
             with_holder_write(
-                t, [&] { changed = t.resize(m); },
-                /*allow_retry_after_io=*/true);
+                t, [&] { changed = t.resize(m); });
             if (changed)
               notify_frame(t);
             return Ack{};
@@ -1828,8 +1834,7 @@ class Server {
                       [&] {
                         it->second->set_agent_identity(m.harness,
                                                        m.external_session_id);
-                      },
-                      /*allow_retry_after_io=*/true);
+                      });
                 } catch (const Problem &) {
                 }
               }
@@ -2174,8 +2179,13 @@ class Server {
           }
           if (c.ready && lsp->request(packet.message, respond))
             continue;
-          if (c.ready && dispatch_async_holder(packet.message, respond))
+          if (c.ready && dispatch_async_holder(packet.message, respond)) {
+            const auto &op = classify_message(packet.message);
+            if (op.kind != OpKind::Read)
+              audit_ipc(c.caller, op.name, format_scopes(op.required_scopes),
+                        ipc_audit_target(packet.message), "allow", "queued");
             continue;
+          }
           const OpSpec &spec = classify_message(packet.message);
           std::string target = ipc_audit_target(packet.message);
           packet.message = handle(c, packet.message);
@@ -2420,13 +2430,7 @@ class Server {
       return int(next->second.due_ms - now);
     adopting = next->first;
     try {
-      adoption = std::async(std::launch::async,
-          [sid = adopting, sock = next->second.path] {
-            HolderResult result;
-            result.terminal = HeldTerminal::reconnect_held(
-                sid, sock, &result.reason, &result.gone);
-            return result;
-          });
+      adoption = probe_holder(adopting, next->second.path);
     } catch (const std::system_error &) {
       next->second.reason = "holder probe unavailable";
       next->second.due_ms = now + 1000;
@@ -2549,8 +2553,7 @@ class Server {
       try {
         with_holder_write(
             t,
-            [&] { t.set_agent_identity(rec.harness, rec.external_session_id); },
-            /*allow_retry_after_io=*/true);
+            [&] { t.set_agent_identity(rec.harness, rec.external_session_id); });
       } catch (const Problem &) {
       }
 
@@ -2947,8 +2950,8 @@ public:
       };
       ws_host.snapshot_terminal = [this](SessionId sid, Generation seen) {
         auto &t = term(sid);
-        if (t.is_held() && t.fd.fd < 0)
-          try_reconnect_holder(t);
+        if (t.summary.alive)
+          require_connection(t);
         drain_holder_pushes(t);
         return t.attach(seen);
       };
@@ -3219,6 +3222,11 @@ public:
                             : int(std::min<uint64_t>(rpc_soonest - now, 1000));
           timeout = timeout < 0 ? wait_ms : std::min(timeout, wait_ms);
         }
+      }
+      if (!reconnecting.empty() || !reconnect_queue.empty()) {
+        poll_reconnects();
+        if (!reconnecting.empty())
+          timeout = timeout < 0 ? 5 : std::min(timeout, 5);
       }
       if (!late_holders.empty()) {
         int wait = poll_late_holders(now_ms());
