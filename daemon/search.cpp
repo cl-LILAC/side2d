@@ -7,7 +7,11 @@
 #include <mutex>
 #include <sstream>
 #include <sys/stat.h>
+// Older glibc headers (including the Fedora 41 release builder) omit
+// __BEGIN_DECLS in this header, even when included from C++.
+extern "C" {
 #include <sys/pidfd.h>
+}
 #include <poll.h>
 #include <set>
 #include <spawn.h>
