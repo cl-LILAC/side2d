@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <nlohmann/json.hpp>
+#include <stop_token>
 #include <string>
 #include <vector>
 namespace side2 {
@@ -14,6 +15,9 @@ struct McpConstraints {
   std::vector<std::string> allowed_hosts;
 };
 struct McpHostOps {
+  using FileTask = std::function<Message(std::stop_token)>;
+  std::function<void(uint64_t, FileTask, std::function<void(Message)>)>
+      run_file_task;
   // Return false for an in-process terminal. The supplied deadline covers
   // all reads for a single tool invocation.
   std::function<bool(Message &, uint64_t, std::function<void(Message)>)>

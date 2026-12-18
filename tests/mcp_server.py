@@ -3,7 +3,35 @@ import subprocess
 import sys
 from mcp_test_client import Bridge,Native,instance,string,u32,u64
 
+def git_context_progress(daemon):
+    """A slow status can complete only after an independent request."""
+    import os
+    import tempfile
+    import time
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as tmp:
+        git = Path(tmp) / "git"
+        git.write_text("""#!/bin/sh
+echo running > "$HOME/started"
+while [ ! -e "$HOME/finish" ]; do sleep .01; done
+echo ' M marker'
+""")
+        git.chmod(0o700)
+        with patch.dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]):
+            with instance(daemon) as (root, sock, ctl, m, n, _):
+                seq = m.send("tools/call", {"name": "side2_workspace_context"})
+                until = time.monotonic() + 3
+                while not (root / "started").exists():
+                    assert time.monotonic() < until
+                    time.sleep(.005)
+                n.call("BufferList", expect="BufferListing")
+                (root / "finish").touch()
+                result = m.reply(seq)
+                assert result["structuredContent"]["git_status"].strip() == "M marker", result
+
+
 def run(daemon):
+    git_context_progress(daemon)
     with instance(daemon) as (root,sock,ctl,m,n,script):
         import json
         packet={"jsonrpc":"2.0","id":7,"method":"ping"}

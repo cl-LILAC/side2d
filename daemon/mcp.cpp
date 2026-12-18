@@ -961,28 +961,13 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
   }
   if (name == "side2_workspace_context") {
     require_scope(caller, Scope::WorkspaceRead, name);
-    auto dir = std::filesystem::current_path().string();
     std::string path;
     uint64_t cursor = 0;
     if (context.buffer_id.value) {
       auto b = std::get<BufferSnapshot>(call(BufferGet{context.buffer_id}));
       path = b.path;
       cursor = b.cursor_byte_offset;
-      if (!path.empty())
-        dir = std::filesystem::path(path).parent_path();
     }
-    const char *args[] = {"git",
-                          "--no-optional-locks",
-                          "-C",
-                          dir.c_str(),
-                          "status",
-                          "--porcelain=v1",
-                          "--untracked-files=normal",
-                          nullptr};
-    auto git = capture_command(args, 50).value_or("");
-    git.resize(std::min<size_t>(git.size(), 8192));
-    if (!valid_utf8(git))
-      git = "(non-UTF-8 paths)";
     return {{"window_id", context.window_id},
             {"focus", context.focus},
             {"buffer_id", context.buffer_id.value},
@@ -990,8 +975,7 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
             {"path", path},
             {"cursor_byte_offset", cursor},
             {"buffers", access("buffers", nullptr)},
-            {"diagnostics", access("diagnostics", nullptr)},
-            {"git_status", git}};
+            {"diagnostics", access("diagnostics", nullptr)}};
   }
   if (name == "side2_navigate") {
     require_scope(caller, Scope::BufferWrite, name);
@@ -2030,7 +2014,48 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const CallerContext &caller,
         read_step(key, Ack{});
         return;
       }
-      data = result(tool(name, args, caller_sid, caller, constraints));
+      auto snapshot = tool(name, args, caller_sid, caller, constraints);
+      if (name == "side2_workspace_context") {
+        // Snapshot editor state on the loop. Only the file worker waits on
+        // git. A disconnect cancels queued and running file tasks by owner.
+        auto path = snapshot.at("path").get<std::string>();
+        auto dir = path.empty() ? std::filesystem::current_path()
+                                : std::filesystem::path(path).parent_path();
+        auto work = [dir = dir.string(), id, snapshot = std::move(snapshot)](
+                        std::stop_token cancel) mutable -> Message {
+          const char *argv[] = {"git",
+                                "--no-optional-locks",
+                                "-C",
+                                dir.c_str(),
+                                "status",
+                                "--porcelain=v1",
+                                "--untracked-files=normal",
+                                nullptr};
+          auto git = capture_command(argv, 50, cancel).value_or("");
+          git.resize(std::min<size_t>(git.size(), 8192));
+          snapshot["git_status"] = valid_utf8(git) ? git : "(non-UTF-8 paths)";
+          return response(id, result(snapshot));
+        };
+        if (host_ops.run_file_task) {
+          host_ops.run_file_task(
+              owner, std::move(work),
+              [this, owner, caller, id, reply](Message msg) {
+                if (host_ops.active_caller &&
+                    !host_ops.active_caller(owner, caller))
+                  reply(tool_error(
+                      id, PermissionDenied(
+                              "permission_denied: inactive workspace reader")));
+                else if (auto *err = std::get_if<ErrorResponse>(&msg))
+                  reply(tool_error(id, Problem(err->code, err->message)));
+                else
+                  reply(std::move(msg));
+              });
+        } else {
+          reply(work({}));
+        }
+        return;
+      }
+      data = result(snapshot);
     } else {
       reply(response(id, {{"code", -32601}, {"message", "Method not found"}},
                      true));

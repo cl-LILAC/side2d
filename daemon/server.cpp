@@ -485,12 +485,12 @@ class Server {
   Search search, file_search;
   struct FileQuery {
     uint64_t cookie;
-    WorkspaceSearch query;
+    McpHostOps::FileTask work;
     HeldTerminal::RpcReply reply;
   };
   std::deque<FileQuery> file_queries;
   std::stop_source file_stop;
-  std::future<WorkspaceSearchResult> file_result;
+  std::future<Message> file_result;
 
   // One bounded discovery worker, independent of interactive file searches.
   // The loop takes an identity snapshot before queuing and checks it again
@@ -2248,9 +2248,13 @@ class Server {
           if (auto *q = std::get_if<WorkspaceSearch>(&packet.message);
               c.ready && q && (q->mode == SearchMode::Files ||
                                q->mode == SearchMode::Grep)) {
-            if (file_queries.size() >= 4)
-              throw Problem(ErrorCode::Limit, "file search queue full");
-            file_queries.push_back({c.cookie, std::move(*q), respond});
+            queue_file_task(
+                c.cookie,
+                [worker = &file_search,
+                 query = std::move(*q)](std::stop_token cancel) {
+                  return worker->run_files(query, cancel);
+                },
+                respond);
             continue;
           }
           if (c.ready && lsp->request(packet.message, respond))
@@ -2874,6 +2878,10 @@ public:
     lsp = std::make_unique<Lsp>(store, loop.fd, std::move(commands),
                                 [this](auto &d) { emit(d); });
     McpHostOps host_ops;
+    host_ops.run_file_task = [this](uint64_t owner, McpHostOps::FileTask work,
+                                    HeldTerminal::RpcReply reply) {
+      queue_file_task(owner, std::move(work), std::move(reply));
+    };
     host_ops.async_terminal_read = [this](Message &req, uint64_t due,
                                           HeldTerminal::RpcReply reply) {
       return dispatch_async_holder(req, std::move(reply), nullptr, due);
@@ -3313,6 +3321,12 @@ public:
     }
   }
 
+  void queue_file_task(uint64_t cookie, McpHostOps::FileTask work,
+                       HeldTerminal::RpcReply reply) {
+    if (file_queries.size() >= 4)
+      throw Problem(ErrorCode::Limit, "file search queue full");
+    file_queries.push_back({cookie, std::move(work), std::move(reply)});
+  }
   void poll_file_queries() {
     using namespace std::chrono_literals;
     if (file_result.valid()) {
@@ -3335,11 +3349,9 @@ public:
       return;
     file_stop = std::stop_source{};
     try {
-      file_result = std::async(std::launch::async,
-          [worker = &file_search, q = std::move(file_queries.front().query),
-           cancel = file_stop.get_token()] {
-            return worker->run_files(q, cancel);
-          });
+      file_result =
+          std::async(std::launch::async, std::move(file_queries.front().work),
+                     file_stop.get_token());
     } catch (const std::system_error &) {
       auto reply = std::move(file_queries.front().reply);
       file_queries.pop_front();
