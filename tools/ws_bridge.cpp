@@ -164,89 +164,74 @@ uint64_t token_clock_ms() {
              std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-bool verify_v1_token(std::string_view presented, const std::string &legacy_token,
-                     const std::string &state_dir_override,
-                     bool explicit_cli_token, uint64_t &expiry) {
-  if (presented.empty())
-    return false;
-  std::string state_dir = state_dir_override;
-  if (state_dir.empty()) {
-    if (const char *env = getenv("SIDE2_STATE_DIR"); env && *env)
-      state_dir = env;
-    else
-      state_dir = side2::default_state();
+// The bridge can only act with the complete legacy grant. Keep a digest
+// per live client and re-check it whenever the daemon replaces the store.
+// Raw request headers and token values need not survive the upgrade.
+struct V1Grant {
+  std::string hash;
+  bool standalone_eligible{};
+  bool stored{};
+  uint64_t expires_at_ms{};
+};
+
+std::optional<std::string> read_private_file(const std::string &path, size_t max) {
+  Fd fd(open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+  if (fd.fd < 0 && errno == ENOENT)
+    return {};
+  struct stat st {};
+  if (fd.fd < 0 || fstat(fd.fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+      st.st_uid != geteuid() || (st.st_mode & 0077) || st.st_size < 0 ||
+      uint64_t(st.st_size) > max)
+    throw std::runtime_error("expected a private user-owned token file: " + path);
+  std::string text;
+  char buf[4096];
+  for (;;) {
+    auto n = read(fd.fd, buf, sizeof(buf));
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 || text.size() + size_t(n) > max)
+      throw std::runtime_error("failed to read token file: " + path);
+    if (!n)
+      return text;
+    text.append(buf, size_t(n));
   }
-  std::filesystem::path tokens_path =
-      std::filesystem::path(state_dir) / "tokens.json";
-  std::error_code ec;
-  if (std::filesystem::is_regular_file(tokens_path, ec) && !ec) {
-    try {
-      std::ifstream in(tokens_path, std::ios::binary);
-      if (in) {
-        auto doc = json::parse(in, nullptr, false);
-        if (doc.is_object() && doc.contains("tokens") &&
-            doc["tokens"].is_array()) {
-          uint64_t now_ms = token_clock_ms();
-          std::string presented_hash = side2::sha256_hex(presented);
-          bool matched = false;
-          bool matched_active = false;
-          bool legacy_phone_revoked = false;
-          for (const auto &item : doc["tokens"]) {
-            if (!item.is_object())
-              continue;
-            std::string tid = item.value("token_id", std::string{});
-            uint64_t revoked_at = item.value("revoked_at_ms", uint64_t{0});
-            uint64_t expires_at = item.value("expires_at_ms", uint64_t{0});
-            if (tid == "legacy-phone" && revoked_at > 0)
-              legacy_phone_revoked = true;
-            std::string h = item.value("sha256_hash", std::string{});
-            if (h.size() == presented_hash.size()) {
-              volatile unsigned char diff = 0;
-              for (size_t i = 0; i < h.size(); ++i)
-                diff = static_cast<unsigned char>(
-                    diff | static_cast<unsigned char>(h[i] ^ presented_hash[i]));
-              if (diff == 0) {
-                matched = true;
-                // The v1 bridge cannot enforce per-operation or resource grants.
-                constexpr auto legacy = side2::Scope::V1LegacyAllowlist;
-                auto unrestricted = [&](const char *key) {
-                  return !item.contains(key) ||
-                         (item[key].is_array() && item[key].empty());
-                };
-                expiry = expires_at;
-                matched_active =
-                    item.value("v1_only", false) &&
-                    (item.value("scopes", uint64_t{}) & legacy) == legacy &&
-                    unrestricted("allowed_hosts") &&
-                    unrestricted("allowed_space_ids") &&
-                    unrestricted("allowed_session_ids") && !revoked_at &&
-                    (expires_at == 0 || now_ms < expires_at);
-              }
-            }
-          }
-          if (matched)
-            return matched_active;
-          if (!explicit_cli_token && legacy_phone_revoked)
-            return false;
-        } else {
-          return false;
-        }
-      } else {
-        return false;
-      }
-    } catch (...) {
+}
+
+bool verify_v1_grant(V1Grant &grant, const json &store,
+                     const std::string &standalone_hash, bool explicit_token) {
+  try {
+    const auto &records = store.at("tokens");
+    if (!records.is_array())
       return false;
+    bool imported = store.value("legacy_phone_imported", false);
+    for (const auto &item : records) {
+      if (!item.is_object())
+        return false;
+      if (item.at("token_id").get<std::string>() == "legacy-phone")
+        imported = true;
+      if (!constant_time_equal(item.at("sha256_hash").get_ref<const std::string &>(),
+                               grant.hash))
+        continue;
+      grant.stored = true;
+      grant.expires_at_ms = item.value("expires_at_ms", uint64_t{});
+      constexpr auto legacy = side2::Scope::V1LegacyAllowlist;
+      auto unrestricted = [&](const char *key) {
+        return !item.contains(key) || (item[key].is_array() && item[key].empty());
+      };
+      return item.value("v1_only", false) &&
+             (item.value("scopes", uint64_t{}) & legacy) == legacy &&
+             unrestricted("allowed_hosts") && unrestricted("allowed_space_ids") &&
+             unrestricted("allowed_session_ids") &&
+             item.value("revoked_at_ms", uint64_t{}) == 0 &&
+             (!grant.expires_at_ms || token_clock_ms() < grant.expires_at_ms);
     }
+    // A previously managed credential cannot become an independent one.
+    return !grant.stored && grant.standalone_eligible &&
+           (!imported || explicit_token) &&
+           constant_time_equal(standalone_hash, grant.hash);
+  } catch (const json::exception &) {
+    return false;
   }
-  if (presented.starts_with("s2t_"))
-    return false;
-  if (legacy_token.size() != presented.size())
-    return false;
-  volatile unsigned char diff = 0;
-  for (size_t i = 0; i < legacy_token.size(); ++i)
-    diff = static_cast<unsigned char>(
-        diff | static_cast<unsigned char>(legacy_token[i] ^ presented[i]));
-  return diff == 0;
 }
 
 namespace {
@@ -275,19 +260,8 @@ std::string hex(const uint8_t *p, size_t n) {
 
 // Reads (or creates, 0600) the bearer token file.
 std::string load_token(const std::string &path) {
-  struct stat st{};
-  if (stat(path.c_str(), &st) == 0) {
-    if (st.st_uid != geteuid() || (st.st_mode & 077) != 0)
-      throw std::runtime_error("token file must be owned by you with mode "
-                               "0600: " +
-                               path + " (chmod 600 it)");
-    FILE *f = fopen(path.c_str(), "r");
-    if (!f)
-      throw std::runtime_error("cannot read token file: " + path);
-    char buf[512]{};
-    size_t n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    auto tok = trim(std::string(buf, n));
+  if (auto data = read_private_file(path, 512)) {
+    auto tok = trim(*data);
     if (tok.size() < 16)
       throw std::runtime_error("token in " + path +
                                " is too short (need >= 16 chars)");
@@ -761,6 +735,7 @@ struct Options {
   std::string listen = "127.0.0.1:8782";
   std::string token, token_file, socket, state_dir;
   bool print_token{};
+  bool allow_query_token{};
   bool fleet{};
   std::vector<PeerSpec> cli_peers;
 };
@@ -1071,9 +1046,9 @@ struct Answer {
 };
 
 struct Conn {
-  uint64_t expires_at_ms{};
+  V1Grant grant;
   bool expired() const {
-    return expires_at_ms && token_clock_ms() >= expires_at_ms;
+    return grant.expires_at_ms && token_clock_ms() >= grant.expires_at_ms;
   }
   uint64_t cid{};
   Fd tcp, daemon;
@@ -1121,12 +1096,82 @@ struct PhoneCreate {
 
 class Server {
 public:
-  Server(Options o, std::string token) : opt(std::move(o)), token(std::move(token)) {}
+  Server(Options o, const std::string &token)
+      : opt(std::move(o)), standalone_hash(side2::sha256_hex(token)) {
+    if (opt.state_dir.empty()) {
+      const char *env = getenv("SIDE2_STATE_DIR");
+      opt.state_dir = env && *env ? env : side2::default_state();
+    }
+    store_path = opt.state_dir + "/tokens.json";
+    explicit_token = !opt.token.empty();
+    opt.token.clear();
+  }
   int run();
 
 private:
   Options opt;
-  std::string token, host_name;
+  std::string standalone_hash, host_name, store_path;
+  bool explicit_token{}, saw_store{};
+  json grants;
+  struct Revision {
+    dev_t dev{};
+    ino_t ino{};
+    time_t sec{};
+    long nsec{};
+    int error{};
+    bool operator==(const Revision &) const = default;
+  };
+  std::optional<std::pair<Revision, Revision>> auth_revision;
+
+  static Revision revision(const std::string &path) {
+    struct stat st {};
+    if (lstat(path.c_str(), &st) != 0)
+      return {0, 0, 0, 0, errno};
+    return {st.st_dev, st.st_ino, st.st_ctim.tv_sec, st.st_ctim.tv_nsec, 0};
+  }
+
+  void refresh_grants() {
+    auto current = std::make_pair(revision(store_path),
+                                  explicit_token ? Revision{} : revision(opt.token_file));
+    if (auth_revision && *auth_revision == current)
+      return;
+    auth_revision = current;
+    try {
+      auto raw = read_private_file(store_path, 4 * 1024 * 1024);
+      if (raw) {
+        saw_store = true;
+        grants = json::parse(*raw, nullptr, false);
+      } else {
+        grants = saw_store ? json(nullptr) : json{{"tokens", json::array()}};
+      }
+    } catch (const std::exception &) {
+      grants = nullptr;
+    }
+    if (!explicit_token) {
+      standalone_hash.clear();
+      try {
+        auto raw = read_private_file(opt.token_file, 512);
+        if (raw && trim(*raw).size() >= 16)
+          standalone_hash = side2::sha256_hex(trim(*raw));
+      } catch (const std::exception &) {
+        // Only a standalone file grant depends on this file after import.
+      }
+    }
+    for (auto &[id, cp] : conns) {
+      auto &c = *cp;
+      if (!c.upgraded || c.dead || c.tcp.fd < 0 ||
+          verify_v1_grant(c.grant, grants, standalone_hash, explicit_token))
+        continue;
+      // Do not flush previously queued application data after revocation.
+      // If a frame has been partially written, close the socket immediately.
+      if (c.out.empty()) {
+        ws_close(c, 1008, "credential no longer active");
+        flush_tcp(c);
+      }
+      c.dead = true;
+    }
+  }
+
   Fd ep, listener;
   uint64_t next_cid{1};
   std::map<uint64_t, std::unique_ptr<Conn>> conns;
@@ -1370,15 +1415,20 @@ void Server::handle_http(Conn &c) {
     if (v.size() > 7 && lower(v.substr(0, 7)) == "bearer ")
       presented = trim(v.substr(7));
   }
-  if (presented.empty())
-    presented = query_param(target, "token");
-  if (presented.empty() ||
-      !verify_v1_token(presented, token, opt.state_dir, !opt.token.empty(), c.expires_at_ms)) {
+  auto query = query_param(target, "token");
+  if (opt.allow_query_token && presented.empty() && !headers.contains("authorization"))
+    presented = query;
+  c.grant.hash = side2::sha256_hex(presented);
+  c.grant.standalone_eligible = !presented.starts_with("s2t_");
+  if (presented.empty() || (!query.empty() && !opt.allow_query_token) ||
+      !verify_v1_grant(c.grant, grants, standalone_hash, explicit_token)) {
     std::cerr << "side2 phone bridge: rejected unauthenticated request\n";
     http_reply(c, "401 Unauthorized", "missing or invalid token\n",
                "WWW-Authenticate: Bearer realm=\"side2\"\r\n");
     return;
   }
+  std::cerr << "side2 phone bridge: authenticated via "
+            << (headers.contains("authorization") ? "header" : "legacy query") << '\n';
   auto has = [&](const char *k) { return headers.contains(k); };
   if (method != "GET" || !has("upgrade") || lower(headers["upgrade"]) != "websocket" ||
       lower(headers["connection"]).find("upgrade") == std::string::npos ||
@@ -4153,6 +4203,9 @@ int Server::run() {
         continue;
       sys_check(false, "epoll_wait");
     }
+    // Check the current store before processing any ready phone frames.
+    // epoll also wakes within a second to evict idle revoked connections.
+    refresh_grants();
     for (int i = 0; i < n; ++i) {
       int fd = events[i].data.fd;
       if (fd == listener.fd) {
@@ -4281,7 +4334,7 @@ void usage() {
   std::cerr << "usage: side2ctl ws-serve [--listen ADDR:PORT] [--token TOKEN | "
                "--token-file PATH]\n"
                "                        [--socket SIDE2D_SOCKET] [--fleet] "
-               "[--peer NAME=unix:SOCK|ssh:TARGET] [--print-token]\n"
+               "[--peer NAME=unix:SOCK|ssh:TARGET] [--print-token] [--allow-query-token]\n"
                "  default listen 127.0.0.1:8782 (pass your Tailscale IP or "
                "0.0.0.0 explicitly)\n"
                "  --fleet aggregates local side2d + peers from fleet.lua/hosts.lua\n"
@@ -4312,6 +4365,8 @@ int ws_serve_main(int argc, char **argv, const std::string &socket_path) {
         o.socket = value();
       else if (a == "--state-dir")
         o.state_dir = value();
+      else if (a == "--allow-query-token")
+        o.allow_query_token = true;
       else if (a == "--print-token")
         o.print_token = true;
       else if (a == "--fleet")

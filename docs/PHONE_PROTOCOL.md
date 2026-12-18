@@ -19,7 +19,7 @@ The bridge is a translator only. Every request maps onto side2d's binary RPC
 
 ```sh
 side2ctl ws-serve [--listen ADDR:PORT] [--token TOKEN | --token-file PATH]
-                  [--socket SOCK] [--print-token]
+                  [--socket SOCK] [--print-token] [--allow-query-token]
 ```
 
 | flag | default | notes |
@@ -47,12 +47,15 @@ so attaches, sizing policy and subscriptions are per phone.
 * **Transport.** `ws://` is plain text. Use it over Tailscale (WireGuard
   encrypted, ACL-gated) or behind a TLS terminator (`tailscale serve`, Caddy,
   ...) that forwards to a loopback listener. Do not expose it to the open internet.
-* **Authentication.** Every upgrade needs the token, as either
-  `Authorization: Bearer TOKEN` or the `?token=TOKEN` query parameter (for
-  browser `WebSocket`, which cannot set headers). The comparison is constant
-  time. A missing or wrong token gets `401 Unauthorized` with
-  `WWW-Authenticate: Bearer realm="side2"` *before* anything else about the
-  request is examined. Query tokens can end up in proxy logs, so prefer the header.
+* **Authentication.** Use an `Authorization: Bearer TOKEN` header. The
+  bridge rejects query credentials by default. The temporary compatibility
+  option `--allow-query-token` enables `?token=TOKEN` for old browser
+  clients. Query strings may leak through logs. A missing or invalid
+  credential returns `401 Unauthorized`. The bridge records the successful
+  authentication method without the token. It rechecks active clients on
+  changes to the credential files, including during idle periods. Managed
+  grants must remain active with full legacy rights and no resource filters.
+  Revocation closes the connection, with code 1008 when possible.
 * **Scope.** A phone can do what the desktop user can do in a terminal: typing
   into a shell is arbitrary code execution. Treat the token like an SSH key.
   Rotate it by deleting the file and restarting the bridge.

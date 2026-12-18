@@ -188,7 +188,7 @@ void usage() {
       "  config sign <ns> <data.json> --key <priv> --key-id <id> --rev <u64> [--parent <sha>] [--publisher <name>] [--ttl <dur>] [--out <bundle>]\n"
       "  updater <apply|resume|status> [opts...]\n"
       "  ws-serve [--listen ADDR:PORT] [--token TOK | --token-file PATH] "
-      "[--socket SOCK] [--state-dir DIR] [--print-token]\n"
+      "[--socket SOCK] [--state-dir DIR] [--print-token] [--allow-query-token]\n"
       "           Phone Protocol v1 WebSocket bridge (docs/PHONE_PROTOCOL.md)");
 }
 

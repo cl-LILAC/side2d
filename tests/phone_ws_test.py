@@ -196,9 +196,10 @@ def run(daemon):
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
-            single_peer, single_port = start_bridge(ctl, sock, tok, extra=("--fleet",))
+            single_peer, single_port = start_bridge(
+                ctl, sock, tok, extra=("--fleet", "--allow-query-token"))
             try:
-                with contextlib.closing(WsClient(single_port)) as phone:
+                with contextlib.closing(WsClient(single_port, query=True)) as phone:
                     welcome = phone.wait(lambda msg: msg["type"] == "welcome")
                     assert len(welcome["hosts"]) == 1, welcome
                     for rid, method in enumerate(("space.create", "tab.create")):
@@ -207,6 +208,22 @@ def run(daemon):
             finally:
                 single_peer.terminate()
                 single_peer.wait(timeout=5)
+            # Replacing the standalone token file evicts a connected client.
+            standalone, other_port = start_bridge(ctl, sock, tok)
+            try:
+                with contextlib.closing(WsClient(other_port)) as phone:
+                    assert phone.recv()["type"] == "welcome"
+                    tok.write_text("different-" + TOKEN)
+                    op, data = phone.frame(timeout=3)
+                    assert op == 8 and struct.unpack(">H", data[:2])[0] == 1008
+                with contextlib.closing(WsClient(other_port)) as old:
+                    assert old.status == 401
+                with contextlib.closing(WsClient(other_port, token="different-" + TOKEN)) as new:
+                    assert new.status == 101
+            finally:
+                tok.write_text(TOKEN + "\n")
+                standalone.terminate()
+                standalone.wait(timeout=5)
             # Fleet aggregator mode: hop from local daemon into a second peer daemon
             with instance(daemon, home=home) as (root2, sock2, ctl2, m2, _, _):
                 sid2 = int(subprocess.check_output([ctl2, "--socket", sock2, "term-new", "/bin/sh"], text=True).strip())
@@ -410,8 +427,10 @@ def check_bridge(port, sid, m, transcript, root, ctl, sock):
         s.sendall(f"GET /v1 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\n\r\n".encode())
         assert s.recv(64).split()[1] == b"400"
 
-    # 2. handshake + welcome (query-param auth for browser-style clients)
-    q = WsClient(port, query=True)
+    # 2. Header-only by default, including for an otherwise valid secret.
+    with contextlib.closing(WsClient(port, query=True)) as insecure:
+        assert insecure.status == 401
+    q = WsClient(port)
     assert q.status == 101, q.status
     assert q.headers.get("sec-websocket-protocol") == "side2.phone.v1"
     w = q.wait(lambda x: x.get("type") == "welcome", what="welcome")
