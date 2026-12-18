@@ -498,6 +498,87 @@ void validate_mcp_profile(std::string_view profile) {
   }
 }
 
+// A harness file may also contain credentials for unrelated services.
+// Read only a regular user-owned file. Preserve its owner and private bits,
+// and never expose the new contents through a predictable or public temp.
+struct HarnessFile {
+  std::string path, contents;
+  struct stat before {};
+  bool existed{};
+
+  explicit HarnessFile(std::string name) : path(std::move(name)) {
+    Fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    if (fd.fd < 0 && errno == ENOENT)
+      return;
+    sys_check(fd.fd >= 0, "open harness settings");
+    sys_check(fstat(fd.fd, &before) == 0, "stat harness settings");
+    if (!S_ISREG(before.st_mode) || before.st_uid != geteuid())
+      throw std::runtime_error("expected regular harness settings owned by this user");
+    existed = true;
+    char buf[8192];
+    for (;;) {
+      ssize_t n = read(fd.fd, buf, sizeof(buf));
+      if (n < 0 && errno == EINTR)
+        continue;
+      sys_check(n >= 0, "read harness settings");
+      if (!n)
+        break;
+      contents.append(buf, static_cast<size_t>(n));
+    }
+  }
+
+  nlohmann::json json_object() const {
+    if (contents.empty())
+      return nlohmann::json::object();
+    // Parse errors normally echo fragments of potentially private input.
+    auto root = nlohmann::json::parse(contents, nullptr, false);
+    if (!root.is_object())
+      throw std::runtime_error("expected JSON object in " + path);
+    return root;
+  }
+
+  void replace(std::string_view data) const {
+    auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty())
+      std::filesystem::create_directories(parent);
+    else
+      parent = ".";
+    std::string tmp = path + ".side2.XXXXXX";
+    Fd f(mkostemp(tmp.data(), O_CLOEXEC));
+    sys_check(f.fd >= 0, "create private harness settings");
+    try {
+      if (existed)
+        sys_check(fchown(f.fd, -1, before.st_gid) == 0, "preserve settings group");
+      sys_check(fchmod(f.fd, existed ? before.st_mode & 0600 : 0600) == 0,
+                "set private settings mode");
+      while (!data.empty()) {
+        ssize_t n = write(f.fd, data.data(), data.size());
+        if (n < 0 && errno == EINTR)
+          continue;
+        sys_check(n > 0, "write harness settings");
+        data.remove_prefix(static_cast<size_t>(n));
+      }
+      sys_check(fsync(f.fd) == 0, "sync harness settings");
+      sys_check(close(std::exchange(f.fd, -1)) == 0, "close harness settings");
+      struct stat current {};
+      int rc = lstat(path.c_str(), &current);
+      if (existed ? (rc || current.st_ino != before.st_ino ||
+                     current.st_dev != before.st_dev ||
+                     current.st_ctim.tv_sec != before.st_ctim.tv_sec ||
+                     current.st_ctim.tv_nsec != before.st_ctim.tv_nsec)
+                  : (rc == 0 || errno != ENOENT))
+        throw std::runtime_error("harness settings changed during install");
+      sys_check(rename(tmp.c_str(), path.c_str()) == 0, "replace harness settings");
+    } catch (...) {
+      unlink(tmp.c_str());
+      throw;
+    }
+    Fd dir(open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (dir.fd >= 0)
+      (void)fsync(dir.fd);
+  }
+};
+
 int install_mcp_config(const std::string &harness, bool dry_run,
                        std::string config_path, std::string profile) {
   if (!profile.empty())
@@ -515,11 +596,8 @@ int install_mcp_config(const std::string &harness, bool dry_run,
   if (harness == "codex") {
     if (config_path.empty())
       config_path = h + "/.codex/config.toml";
-    std::string raw;
-    if (std::filesystem::exists(config_path)) {
-      std::ifstream in(config_path);
-      raw.assign((std::istreambuf_iterator<char>(in)), {});
-    }
+    HarnessFile settings(config_path);
+    auto &raw = settings.contents;
     const std::string header = "[mcp_servers.side2]";
     const std::string transport = "command = " + nlohmann::json(bin).dump() +
                                   "\nargs = " + mcp_args.dump() + "\n";
@@ -576,22 +654,12 @@ int install_mcp_config(const std::string &harness, bool dry_run,
       }
     }
     if (dry_run) {
-      std::cout << "# dry-run target: " << config_path << "\n" << raw;
+      std::cout << "# dry-run target: " << config_path
+                << "\n# SIDE2 template (existing settings omitted)\n"
+                << header << "\n" << transport << runtime;
       return 0;
     }
-    std::filesystem::path p(config_path);
-    if (p.has_parent_path())
-      std::filesystem::create_directories(p.parent_path());
-    std::string tmp = config_path + ".side2tmp";
-    {
-      std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-      out << raw;
-      if (!out)
-        throw std::runtime_error("failed writing " + tmp);
-    }
-    if (std::filesystem::exists(p))
-      std::filesystem::permissions(tmp, std::filesystem::status(p).permissions());
-    std::filesystem::rename(tmp, config_path);
+    settings.replace(raw);
     std::cout << "installed SIDE2 MCP server for codex -> " << config_path
               << "\n";
     return 0;
@@ -605,16 +673,8 @@ int install_mcp_config(const std::string &harness, bool dry_run,
       throw std::runtime_error("unknown harness (expected claude|codex|agy): " +
                                harness);
   }
-  nlohmann::json root = nlohmann::json::object();
-  if (std::filesystem::exists(config_path)) {
-    std::ifstream in(config_path);
-    std::string raw((std::istreambuf_iterator<char>(in)), {});
-    if (!raw.empty())
-      root = nlohmann::json::parse(raw);
-    if (!root.is_object())
-      throw std::runtime_error("existing config is not a JSON object: " +
-                               config_path);
-  }
+  HarnessFile settings(config_path);
+  auto root = settings.json_object();
   if (!root.contains("mcpServers") || !root["mcpServers"].is_object())
     root["mcpServers"] = nlohmann::json::object();
   nlohmann::json entry{
@@ -625,26 +685,12 @@ int install_mcp_config(const std::string &harness, bool dry_run,
     entry["type"] = "stdio";
   root["mcpServers"]["side2"] = std::move(entry);
 
-  std::string out_str = root.dump(2) + "\n";
   if (dry_run) {
-    std::cout << "# dry-run target: " << config_path << "\n" << out_str;
+    nlohmann::json preview{{"mcpServers", {{"side2", root["mcpServers"]["side2"]}}}};
+    std::cout << "# dry-run target: " << config_path << "\n" << preview.dump(2) << "\n";
     return 0;
   }
-  std::filesystem::path p(config_path);
-  if (p.has_parent_path())
-    std::filesystem::create_directories(p.parent_path());
-  struct stat prev_st {};
-  bool has_prev_mode = stat(config_path.c_str(), &prev_st) == 0;
-  std::string tmp = config_path + ".side2tmp";
-  {
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    out << out_str;
-    if (!out)
-      throw std::runtime_error("failed writing " + tmp);
-  }
-  if (has_prev_mode)
-    chmod(tmp.c_str(), prev_st.st_mode & 0777);
-  std::filesystem::rename(tmp, config_path);
+  settings.replace(root.dump(2) + "\n");
   std::cout << "installed SIDE2 MCP server for " << harness << " -> "
             << config_path << "\n";
   return 0;
@@ -665,16 +711,8 @@ int install_harness_hooks(const std::string &harness, bool dry_run,
       throw std::runtime_error("unknown harness (expected claude|codex|agy): " +
                                harness);
   }
-  nlohmann::json root = nlohmann::json::object();
-  if (std::filesystem::exists(config_path)) {
-    std::ifstream in(config_path);
-    std::string raw((std::istreambuf_iterator<char>(in)), {});
-    if (!raw.empty())
-      root = nlohmann::json::parse(raw);
-    if (!root.is_object())
-      throw std::runtime_error("existing config is not a JSON object: " +
-                               config_path);
-  }
+  HarnessFile settings(config_path);
+  auto root = settings.json_object();
   if (!root.contains("hooks") || !root["hooks"].is_object())
     root["hooks"] = nlohmann::json::object();
 
@@ -688,8 +726,11 @@ int install_harness_hooks(const std::string &harness, bool dry_run,
            " >/dev/null 2>&1 || true)";
   };
 
+  nlohmann::json preview = nlohmann::json::object();
   auto ensure_hook = [&](const char *event_name, const char *state) {
     auto cmd_str = make_cmd(state);
+    if (dry_run)
+      preview[event_name] = cmd_str;
     auto &arr = root["hooks"][event_name];
     if (!arr.is_array())
       arr = nlohmann::json::array();
@@ -741,23 +782,13 @@ int install_harness_hooks(const std::string &harness, bool dry_run,
     ensure_hook("on_turn_end", "idle");
   }
 
-  std::string out_str = root.dump(2) + "\n";
   if (dry_run) {
-    std::cout << "# dry-run target: " << config_path << "\n" << out_str;
+    std::cout << "# dry-run target: " << config_path
+              << "\n# SIDE2 commands by event (existing settings omitted)\n"
+              << preview.dump(2) << "\n";
     return 0;
   }
-  std::filesystem::path p(config_path);
-  if (p.has_parent_path())
-    std::filesystem::create_directories(p.parent_path());
-  std::string tmp = config_path + ".side2tmp";
-  {
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    out << out_str;
-    out.flush();
-    if (!out)
-      throw std::runtime_error("failed writing " + tmp);
-  }
-  std::filesystem::rename(tmp, config_path);
+  settings.replace(root.dump(2) + "\n");
   std::cout << "installed fail-open " << harness << " hooks -> " << config_path
             << "\n";
   return 0;

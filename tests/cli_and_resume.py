@@ -79,6 +79,44 @@ def main(daemon_path):
                 time.sleep(0.02)
             assert found_ready, "side2ctl read did not see CLI_READY"
 
+            # Never inherit a permissive umask, follow an old temp symlink,
+            # or include other services' credentials in installation output.
+            marker = "private_fixture_do_not_log"
+            previous = os.umask(0o022)
+            try:
+                for cmd in ("mcp-install", "hook-install"):
+                    for harness in ("claude", "agy", "codex"):
+                        cfg = tmp / (cmd + "-" + harness)
+                        args = (cmd, harness, "--config-path", cfg)
+                        run_ctl(ctl, sock, *args)
+                        assert cfg.stat().st_mode & 0o777 == 0o600
+                        cfg.write_text(('other = "' + marker + '"\n')
+                                       if (cmd, harness) == ("mcp-install", "codex")
+                                       else json.dumps({"other": marker}))
+                        trap = tmp / (cfg.name + ".trap")
+                        trap.write_text("unchanged")
+                        Path(str(cfg) + ".side2tmp").symlink_to(trap)
+                        for mode in (0o600, 0o400):
+                            cfg.chmod(mode)
+                            assert marker not in run_ctl(ctl, sock, *args, "--dry-run")
+                            assert marker not in run_ctl(ctl, sock, *args)
+                            assert marker in cfg.read_text() and trap.read_text() == "unchanged"
+                            assert cfg.stat().st_mode & 0o777 == mode
+                        cfg.chmod(0o600)
+                        cfg.write_text("{" + marker + "}")
+                        if (cmd, harness) != ("mcp-install", "codex"):
+                            result = subprocess.run([ctl, *args], capture_output=True, text=True)
+                            assert result.returncode and marker not in result.stderr
+                            assert cfg.read_text() == "{" + marker + "}"
+                        cfg.unlink()
+                        cfg.symlink_to(trap)
+                        result = subprocess.run([ctl, *args], capture_output=True, text=True)
+                        assert result.returncode and cfg.is_symlink()
+                        assert trap.read_text() == "unchanged"
+                        assert not list(tmp.glob(cfg.name + ".side2.*"))
+            finally:
+                os.umask(previous)
+
             codex_config = tmp / "config.toml"
             run_ctl(ctl, sock, "mcp-install", "codex", "--config-path", codex_config)
             forwarded = 'env_vars = ["XDG_RUNTIME_DIR", "SIDE2_SOCKET", "SIDE2_SESSION_ID", "SIDE2_MCP_PROFILE", "SIDE2_MCP_TOKEN_FILE"]\n'
