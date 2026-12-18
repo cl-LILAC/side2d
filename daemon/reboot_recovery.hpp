@@ -33,6 +33,8 @@ struct PendingSessionRecovery {
   std::string cwd;
   uint16_t cols{120};
   uint16_t rows{32};
+  // A preserved socket is never a request to launch a new harness.
+  std::string holder_error;
 };
 
 struct SessionRecoveryRecord {

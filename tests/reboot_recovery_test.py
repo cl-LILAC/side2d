@@ -3,6 +3,7 @@
     python3 tests/reboot_recovery_test.py build/side2d
 """
 import base64
+from contextlib import closing
 import fcntl
 import hashlib
 import json
@@ -681,7 +682,9 @@ def test_4_live_holder_and_locked_socket_not_clobbered(exe: Path, ctl: Path):
                 ws.close()
 
             st = json.loads(run_ctl(ctl, sock, "recover-sessions", "--status", "--json"))
-            assert st["pending"] == [], st
+            assert [int(h["session_id"]) for h in st["pending"]] == [sid2], st
+            assert st["pending"][0]["kind"] == "holder"
+            assert st["pending"][0]["error"]
             assert st["recovered"] == [], st
             assert not claude_log.exists(), "live holder 1 must not be respawned"
             assert not codex_log.exists(), "locked holder 2 must not be double-spawned"
@@ -817,6 +820,106 @@ def test_5_invalid_injection_external_id_rejected(exe: Path, ctl: Path):
     print("  [PASS] Test 5: Invalid/injection external_session_id rejected safely")
 
 
+def test_6_delayed_holder(exe: Path, ctl: Path):
+    for mode in ("eager", "lazy"):
+        with tempfile.TemporaryDirectory(prefix="late-") as td:
+            root = Path(td)
+            path = root / "state/holders/term-71.sock"
+            path.parent.mkdir(mode=0o700, parents=True)
+            path.parent.parent.chmod(0o700)
+            log = root / "resumed"
+            mock = make_mock_resume_bin(root / "mock", "codex", log)
+            env = {"SIDE2_REBOOT_RECOVERY": mode, "SIDE2_RESUME_BIN_CODEX": str(mock)}
+            holder = subprocess.Popen(
+                [exe, "hold", "--socket", path, "--id", "71", "--cwd", td,
+                 "--daemon-sock", root / "run/side2.sock", "--", "/bin/cat"],
+                cwd=root, start_new_session=True, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            proc = None
+            try:
+                wait_until(path.is_socket)
+                inode = path.stat().st_ino
+                proc, sock, ws_sock, _ = start_daemon(exe, root, env)
+                with closing(UnixWsClient(str(ws_sock))) as ws:
+                    sid = ws.call("space.create", {"name": "test", "cwd": td})["payload"]["space_id"]
+                    tab = ws.call("tab.create", {"space_id": sid, "title": "late",
+                                  "nodes": [{"is_split": False, "kind": "terminal",
+                                             "session_id": 71, "pane_name": "test"}]})
+                    assert tab["ok"], tab
+                run_ctl(ctl, sock, "register-session", 71, "--harness", "codex",
+                        "--external-id", "codex-ext-202", "--cwd", td)
+                stop_daemon(proc)
+                holder.send_signal(signal.SIGSTOP)
+                _, status = os.waitpid(holder.pid, os.WUNTRACED)
+                assert os.WIFSTOPPED(status)
+                proc, sock, ws_sock, _ = start_daemon(exe, root, env)
+                with closing(UnixWsClient(str(ws_sock))) as ws:
+                    def listing():
+                        return ws.call("terminal.list")["payload"]["terminals"]
+
+                    def recovery():
+                        return ws.call("workspace.recover_sessions",
+                                       {"dry_run": True})["payload"]
+
+                    assert listing() == []
+                    pending = recovery()["pending"]
+                    assert len(pending) == 1 and pending[0]["kind"] == "holder", pending
+                    assert int(pending[0]["session_id"]) == 71
+                    assert int(pending[0]["space_id"]) == int(sid)
+                    assert ws.call("workspace.recover_sessions", {"session_id": 71})["ok"]
+                    # Keep the holder paused across a retry. The daemon must
+                    # continue to serve unrelated clients during its handshake.
+                    until = time.monotonic() + 0.9
+                    while time.monotonic() < until:
+                        assert ws.call("workspace.get", timeout=0.4)["ok"]
+                        time.sleep(0.05)
+                    holder.send_signal(signal.SIGCONT)
+                    terms = wait_until(listing)
+                    assert len(terms) == 1 and int(terms[0]["session_id"]) == 71
+                    assert terms[0]["alive"]
+                    assert holder.poll() is None and path.stat().st_ino == inode
+                    st = recovery()
+                    assert st["pending"] == [] and st["failed"] == [], st
+                    assert [int(r["session_id"]) for r in st["recovered"]] == [71]
+                    assert not log.exists(), "original holder must not be duplicated"
+            finally:
+                holder.send_signal(signal.SIGCONT)
+                stop_daemon(proc)
+                stop_daemon(holder)
+    print("  [PASS] Test 6: delayed holder adopted once without a second restart")
+
+
+def test_7_optional_store_isolation(exe: Path):
+    for filename, feature, method in (
+        ("state/known_peers.json", "mesh", "mesh.list"),
+        ("state/update_trust.json", "updates", "mesh.update_status"),
+        ("config/side2/trusted_config_keys.pub", "config", "mesh.config_status"),
+        ("config/side2/trusted_release_keys.pub", "config", "mesh.config_status"),
+    ):
+        with tempfile.TemporaryDirectory(prefix="state-") as td:
+            root = Path(td)
+            env = {"XDG_CONFIG_HOME": str(root / "config"), "SIDE2_MESH_CONFIG_SYNC": "0"}
+            f = root / filename
+            f.parent.mkdir(mode=0o700, parents=True)
+            contents = b'{"keys":null}' if feature == "config" else b'{"schema_version":0}'
+            f.write_bytes(contents)
+            for damaged in (True, False):
+                proc, _, ws_sock, _ = start_daemon(exe, root, env)
+                try:
+                    with closing(UnixWsClient(str(ws_sock))) as ws:
+                        assert ws.welcome.get("unavailable", []) == ([feature] if damaged else [])
+                        assert ws.call("workspace.get")["ok"]
+                        assert ws.call("terminal.list")["ok"]
+                        assert ws.call(method)["ok"] == (not damaged)
+                finally:
+                    stop_daemon(proc)
+                if damaged:
+                    assert f.read_bytes() == contents
+                    f.unlink()
+    print("  [PASS] Test 7: local sessions available, failed stores disabled until repair")
+
+
 def main(daemon_path: str):
     exe = Path(daemon_path).resolve()
     ctl = exe.with_name("side2ctl")
@@ -828,7 +931,9 @@ def main(daemon_path: str):
     test_3_off_mode(exe, ctl)
     test_4_live_holder_and_locked_socket_not_clobbered(exe, ctl)
     test_5_invalid_injection_external_id_rejected(exe, ctl)
-    print("reboot_recovery_test: ALL 5 TESTS PASSED")
+    test_6_delayed_holder(exe, ctl)
+    test_7_optional_store_isolation(exe)
+    print("reboot_recovery_test: ALL 7 TESTS PASSED")
 
 
 if __name__ == "__main__":

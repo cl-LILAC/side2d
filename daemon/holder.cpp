@@ -100,7 +100,9 @@ ConnectOutcome connect_holder_socket(const std::string &sock_path, Fd &out_fd,
   bool retried_legacy_refused = false;
 
   for (;;) {
-    Fd s(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    // A paused owner can fill its listen queue. Keep connect within the
+    // retry deadline too, including subsequent attempts on that same socket.
+    Fd s(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
     if (s.fd < 0) {
       set_reason(std::string("socket failed: ") + std::strerror(errno));
       return ConnectOutcome::TransientFailure;
@@ -750,10 +752,14 @@ void HeldTerminal::init_connected_holder(Fd conn,
   set_socket_timeouts(fd.fd, handshake_timeout_ms);
   const uint64_t deadline = holder_now_ms() + handshake_timeout_ms;
   auto listing = std::get<TerminalListing>(sync_rpc(TerminalList{}, deadline));
-  if (!listing.terminals.empty())
-    summary = listing.terminals.front();
+  if (listing.terminals.size() != 1 ||
+      listing.terminals.front().session_id != summary.session_id)
+    throw Problem(ErrorCode::Io, "holder session identity mismatch");
+  summary = listing.terminals.front();
   screen_ = std::get<TerminalFrame>(
       sync_rpc(TerminalAttach{summary.session_id, {0}}, deadline));
+  if (screen_.session_id != summary.session_id)
+    throw Problem(ErrorCode::Io, "holder snapshot identity mismatch");
   summary.generation = screen_.generation;
   ring_.clear();
   ring_.push_back(screen_);
@@ -892,9 +898,11 @@ HeldTerminal::spawn_held(SessionId id, const TerminalCreate &args, DaemonId did,
 
 std::unique_ptr<HeldTerminal>
 HeldTerminal::reconnect_held(SessionId id, const std::string &sock_path,
-                             std::string *reason) {
+                             std::string *reason, bool *gone) {
   Fd s;
   auto outcome = connect_holder_socket(sock_path, s, reason);
+  if (gone)
+    *gone = outcome == ConnectOutcome::ConfirmedDead;
   if (outcome != ConnectOutcome::Connected)
     return {};
   try {

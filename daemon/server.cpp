@@ -32,6 +32,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -462,10 +463,11 @@ class Server {
   AuthStore auth_store;
   AuditLog audit_log;
   HostIdentity host_identity;
-  KnownPeersStore known_peers;
-  MeshConfigStore mesh_config;
-  ReleaseTrustStore release_trust;
-  ReleaseCache release_cache;
+  std::unique_ptr<KnownPeersStore> known_peers;
+  std::unique_ptr<MeshConfigStore> mesh_config;
+  std::unique_ptr<ReleaseTrustStore> release_trust;
+  std::unique_ptr<ReleaseCache> release_cache;
+  std::vector<std::string> unavailable;
   UpdatePolicyConfig update_cfg;
   std::string current_exe_sha256;
   Search search;
@@ -480,6 +482,18 @@ class Server {
   ReapConfig reap_cfg;
   RebootRecoveryConfig recovery_cfg;
   std::deque<PendingSessionRecovery> pending_recoveries;
+  struct PendingHolder {
+    std::string path, reason;
+    uint64_t due_ms{}, delay_ms{250};
+  };
+  struct HolderResult {
+    std::unique_ptr<HeldTerminal> terminal;
+    std::string reason;
+    bool gone{};
+  };
+  std::map<SessionId, PendingHolder> late_holders;
+  SessionId adopting{};
+  std::future<HolderResult> adoption;
   std::vector<SessionRecoveryRecord> recovered_sessions;
   std::vector<SessionRecoveryRecord> failed_recoveries;
   size_t auto_recovered_count{0};
@@ -1429,7 +1443,7 @@ class Server {
           else if constexpr (std::is_same_v<T, WorkspaceSearch>)
             return search.run(m, store, list());
           else if constexpr (std::is_same_v<T, TerminalCreate>) {
-            if (terminals.size() >= 128)
+            if (terminals.size() + late_holders.size() >= 128)
               throw Problem(ErrorCode::Limit, "terminal limit reached");
             SessionId sid{store.allocate_session_id()};
             std::unique_ptr<HeldTerminal> obj;
@@ -2219,6 +2233,113 @@ class Server {
         }
     }
   }
+  PendingSessionRecovery holder_record(SessionId sid) const {
+    PendingSessionRecovery r;
+    r.session_id = sid;
+    for (const auto &tab : store.workspace().tabs)
+      for (const auto &node : tab.nodes)
+        if (!node.is_split && node.kind == PaneKind::Terminal &&
+            node.session_id == sid) {
+          r.space_id = tab.space_id;
+          r.tab_id = tab.tab_id;
+          r.pane_name = node.pane_name;
+          r.template_name = node.keep.template_name;
+          r.harness = node.keep.harness;
+          r.external_session_id = node.keep.external_session_id;
+          r.cwd = node.keep.cwd;
+          if (!r.external_session_id.empty())
+            return r;
+        }
+    return r;
+  }
+
+  void adopt_holder(SessionId sid, const std::string &socket_path,
+                    std::unique_ptr<HeldTerminal> ht) {
+    auto &probe = probes[sid];
+    struct stat st {};
+    if (lstat(socket_path.c_str(), &st) == 0)
+      probe.created_ms = file_mtime_ms(st);
+    probe.process = inspect_pty_foreground(holder_pty_child(ht->fd.fd));
+    // Restore the association before attempting cwd-based discovery.
+    auto r = holder_record(sid);
+    if (!r.external_session_id.empty()) {
+      probe.discovered = {{}, r.harness, r.external_session_id};
+      probe.launch_cwd = r.cwd;
+    }
+    int hfd = ht->fd.fd;
+    watch(hfd, EPOLLIN, EPOLL_CTL_ADD);
+    masters.emplace(hfd, sid);
+    terminals.emplace(sid, std::move(ht));
+  }
+
+  // One bounded handshake at a time, without blocking the PTY event loop.
+  // Only this thread touches daemon state. A probe never launches a process,
+  // replays an RPC or writes terminal input.
+  int poll_late_holders(uint64_t now) {
+    using namespace std::chrono_literals;
+    if (adoption.valid()) {
+      if (adoption.wait_for(0ms) != std::future_status::ready)
+        return 25;
+      SessionId sid = adopting;
+      auto &item = late_holders.at(sid);
+      HolderResult result;
+      try {
+        result = adoption.get();
+        if (result.terminal && !terminals.contains(sid))
+          adopt_holder(sid, item.path, std::move(result.terminal));
+      } catch (const std::exception &e) {
+        result.reason = e.what();
+      }
+      if (terminals.contains(sid) || result.gone) {
+        late_holders.erase(sid);
+        auto r = holder_record(sid);
+        SessionRecoveryRecord rec{sid, r.space_id, r.tab_id, r.pane_name,
+                                  r.template_name, r.harness,
+                                  r.external_session_id, r.cwd, {}};
+        if (result.gone) {
+          rec.error = "preserved holder exited before adoption";
+          failed_recoveries.push_back(std::move(rec));
+        } else {
+          recovered_sessions.push_back(std::move(rec));
+          auto &t = *terminals.at(sid);
+          emit(TerminalLifecycleEvent{sid, TerminalLifecycleKind::Created, -1,
+                                      store.workspace().workspace_rev,
+                                      "holder_adopted"});
+          emit(TerminalStatusUpdate{sid, t.attention, t.unread,
+                                    t.summary.alive, t.summary.exit_status});
+          publish_agent(t, true);
+          SIDE2_LOG_INFO("holder", "adopted delayed holder " << sid.value);
+        }
+      } else {
+        item.reason = std::move(result.reason);
+        item.delay_ms = std::min<uint64_t>(item.delay_ms * 2, 30000);
+        item.due_ms = now + item.delay_ms;
+      }
+    }
+    auto next = std::min_element(late_holders.begin(), late_holders.end(),
+      [](const auto &a, const auto &b) {
+        return a.second.due_ms < b.second.due_ms;
+      });
+    if (next == late_holders.end())
+      return -1;
+    if (next->second.due_ms > now)
+      return int(next->second.due_ms - now);
+    adopting = next->first;
+    try {
+      adoption = std::async(std::launch::async,
+          [sid = adopting, sock = next->second.path] {
+            HolderResult result;
+            result.terminal = HeldTerminal::reconnect_held(
+                sid, sock, &result.reason, &result.gone);
+            return result;
+          });
+    } catch (const std::system_error &) {
+      next->second.reason = "holder probe unavailable";
+      next->second.due_ms = now + 1000;
+    }
+    return 25;
+  }
+
   void recover_holders() {
     if (!use_holders)
       return;
@@ -2240,37 +2361,19 @@ class Server {
       } catch (...) {
         continue;
       }
-      if (!raw_id)
+      if (!raw_id || raw_id == UINT64_MAX || id_str != std::to_string(raw_id))
         continue;
       SessionId sid{raw_id};
       std::string sock_path = entry.path().string();
       std::string reason;
       if (auto ht = HeldTerminal::reconnect_held(sid, sock_path, &reason)) {
         store.reserve_session_id(raw_id);
-        auto &probe = probes[sid];
-        struct stat st{};
-        if (lstat(entry.path().c_str(), &st) == 0)
-          probe.created_ms = file_mtime_ms(st);
-        // A holder can outlive side2d and its transcript may now be cold.
-        // Restore the association before attempting any cwd-based discovery.
-        probe.process = inspect_pty_foreground(holder_pty_child(ht->fd.fd));
-        for (const auto &tab : store.workspace().tabs)
-          for (const auto &node : tab.nodes)
-            if (!node.is_split && node.kind == PaneKind::Terminal &&
-                node.session_id == sid &&
-                !node.keep.external_session_id.empty()) {
-              probe.discovered = {
-                  {}, node.keep.harness, node.keep.external_session_id};
-              probe.launch_cwd = node.keep.cwd;
-            }
-        int hfd = ht->fd.fd;
-        watch(hfd, EPOLLIN, EPOLL_CTL_ADD);
-        masters.emplace(hfd, sid);
-        terminals.emplace(sid, std::move(ht));
+        adopt_holder(sid, sock_path, std::move(ht));
       } else {
         struct stat st{};
         if (lstat(sock_path.c_str(), &st) == 0) {
           store.reserve_session_id(raw_id);
+          late_holders.emplace(sid, PendingHolder{sock_path, reason, now_ms() + 250});
           SIDE2_LOG_WARN("holder",
                          "side2d: failed to recover holder term-"
                              << raw_id << " (" << sock_path << "): "
@@ -2307,7 +2410,7 @@ class Server {
         return record_failure("preserved holder socket exists on disk",
                               rec.cwd);
     }
-    if (terminals.size() >= 128)
+    if (terminals.size() + late_holders.size() >= 128)
       return record_failure("terminal limit reached", rec.cwd);
 
     auto argv = build_resume_argv(rec.harness, rec.external_session_id);
@@ -2437,6 +2540,11 @@ class Server {
     RebootRecoveryStatus st;
     st.mode = recovery_cfg.mode;
     st.pending.assign(pending_recoveries.begin(), pending_recoveries.end());
+    for (const auto &[sid, h] : late_holders) {
+      auto r = holder_record(sid);
+      r.holder_error = h.reason.empty() ? "waiting for holder" : h.reason;
+      st.pending.push_back(std::move(r));
+    }
     st.recovered = recovered_sessions;
     st.failed = failed_recoveries;
     return st;
@@ -2446,6 +2554,8 @@ class Server {
       return;
     std::set<SessionId> active;
     for (const auto &[sid, _] : terminals)
+      active.insert(sid);
+    for (const auto &[sid, _] : late_holders)
       active.insert(sid);
     std::string holders_dir = use_holders ? (state_dir + "/holders") : "";
     auto candidates = collect_reboot_recovery_candidates(
@@ -2477,12 +2587,7 @@ public:
       : store(state), auth_store(state), audit_log(state),
         host_identity(
             HostIdentity::load_or_create(state, default_host_label())),
-        known_peers(KnownPeersStore::open(state, host_identity.fingerprint_hex)),
-        mesh_config(MeshConfigStore::open(
-            state, update_policy.config_dir.empty() ? default_config_dir()
-                                                    : update_policy.config_dir)),
-        release_trust(ReleaseTrustStore::open(state)),
-        release_cache(state), update_cfg(std::move(update_policy)),
+        update_cfg(std::move(update_policy)),
         path(std::move(socket_path)), state_dir(std::move(state)),
         ws_unix_path(std::move(ws_unix)),
         ws_v2_listen_addr(std::move(ws_v2_listen)),
@@ -2494,11 +2599,40 @@ public:
       update_cfg.release_root = default_release_root_dir();
     if (update_cfg.trusted_release_keys_path.empty())
       update_cfg.trusted_release_keys_path = default_trusted_release_keys_path();
+    // Keep terminals usable if an optional store needs repair. A missing
+    // store is never replaced with empty trust data or a permissive default.
+    // The caller checks these pointers before enabling each dependent RPC.
+    auto optional_store = [this](const char *feature, auto open_store) {
+      try {
+        open_store();
+      } catch (const std::bad_alloc &) {
+        throw;
+      } catch (const std::exception &) {
+        unavailable.emplace_back(feature);
+        SIDE2_LOG_WARN("server", "disabled " << feature
+                         << ": cannot open persistent state; repair and restart");
+      }
+    };
+    optional_store("mesh", [&] {
+      known_peers = std::make_unique<KnownPeersStore>(
+          KnownPeersStore::open(state_dir, host_identity.fingerprint_hex));
+    });
+    optional_store("config", [&] {
+      mesh_config = std::make_unique<MeshConfigStore>(
+          MeshConfigStore::open(state_dir, update_cfg.config_dir));
+    });
+    optional_store("updates", [&] {
+      auto trust = std::make_unique<ReleaseTrustStore>(
+          ReleaseTrustStore::open(state_dir));
+      release_cache = std::make_unique<ReleaseCache>(state_dir);
+      release_trust = std::move(trust);
+    });
     try {
       auto exe_path = std::filesystem::read_symlink("/proc/self/exe");
       auto dig = hash_file_streaming(exe_path.string());
       current_exe_sha256 = dig.sha256_hex;
-      release_cache.set_active_sha256(current_exe_sha256);
+      if (release_cache)
+        release_cache->set_active_sha256(current_exe_sha256);
     } catch (const std::exception &e) {
       SIDE2_LOG_WARN("release",
                      "could not hash running executable: " << e.what());
@@ -2616,14 +2750,14 @@ public:
     watch(transcript_watcher.fd(), EPOLLIN, EPOLL_CTL_ADD);
     fleet = std::make_unique<FleetMesh>(loop.fd);
     fleet->load_default_config();
-    if (!mesh_listen_addr.empty()) {
+    if (known_peers && !mesh_listen_addr.empty()) {
       MeshServerStores mesh_stores;
-      mesh_stores.release_cache = &release_cache;
-      mesh_stores.release_trust = &release_trust;
-      mesh_stores.mesh_config = &mesh_config;
+      mesh_stores.release_cache = release_cache.get();
+      mesh_stores.release_trust = release_trust.get();
+      mesh_stores.mesh_config = mesh_config.get();
       mesh_stores.default_channel = update_cfg.update_channel;
       mesh_server = std::make_unique<MeshServer>(
-          loop.fd, mesh_listen_addr, host_identity, known_peers, audit_log,
+          loop.fd, mesh_listen_addr, host_identity, *known_peers, audit_log,
           [this]() { return fleet ? fleet->local_label() : default_host_label(); },
           []() { return Server::now_ms(); },
           []() { return Server::wall_now_ms(); }, std::move(mesh_stores));
@@ -2824,10 +2958,11 @@ public:
       ws_host.auth_store = &auth_store;
       ws_host.audit_log = &audit_log;
       ws_host.host_identity = &host_identity;
-      ws_host.known_peers = &known_peers;
-      ws_host.release_trust = &release_trust;
-      ws_host.release_cache = &release_cache;
-      ws_host.mesh_config = &mesh_config;
+      ws_host.known_peers = known_peers.get();
+      ws_host.release_trust = release_trust.get();
+      ws_host.release_cache = release_cache.get();
+      ws_host.mesh_config = mesh_config.get();
+      ws_host.unavailable = unavailable;
       ws_host.state_dir = state_dir;
       ws_host.ipc_socket_path = path;
       ws_host.release_root = update_cfg.release_root;
@@ -2836,7 +2971,7 @@ public:
       ws_host.trusted_release_keys_path = update_cfg.trusted_release_keys_path;
       ws_host.current_exe_sha256 = current_exe_sha256;
       ws_host.mesh_listen_addr = [this]() {
-        return mesh_server ? mesh_server->listen_address() : mesh_listen_addr;
+        return mesh_server ? mesh_server->listen_address() : std::string{};
       };
       ws_host.on_token_revoked = [this](const std::string &token_id) {
         drop_ipc_clients_for_token(token_id);
@@ -2996,6 +3131,11 @@ public:
                             : int(std::min<uint64_t>(rpc_soonest - now, 1000));
           timeout = timeout < 0 ? wait_ms : std::min(timeout, wait_ms);
         }
+      }
+      if (!late_holders.empty()) {
+        int wait = poll_late_holders(now_ms());
+        if (wait >= 0)
+          timeout = timeout < 0 ? wait : std::min(timeout, wait);
       }
       if (activity.timeout(loop_now) == 0)
         activity.publish(activity_snapshot(), loop_now);

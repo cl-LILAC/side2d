@@ -84,6 +84,7 @@ struct WsV2Host {
   ReleaseTrustStore *release_trust{nullptr};
   ReleaseCache *release_cache{nullptr};
   MeshConfigStore *mesh_config{nullptr};
+  std::vector<std::string> unavailable;
   std::string state_dir;
   std::string ipc_socket_path;
   std::string release_root;

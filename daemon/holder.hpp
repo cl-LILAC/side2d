@@ -68,7 +68,7 @@ public:
              const std::string &daemon_sock, const std::string &holders_dir);
   static std::unique_ptr<HeldTerminal>
   reconnect_held(SessionId id, const std::string &sock_path,
-                 std::string *reason = nullptr);
+                 std::string *reason = nullptr, bool *gone = nullptr);
 
   bool reconnect(bool *gone = nullptr);
   bool is_held() const { return !local_; }

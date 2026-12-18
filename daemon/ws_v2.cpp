@@ -1900,7 +1900,7 @@ struct WsV2Server::Impl {
     if (has_scopes(caller, Scope::FleetRead))
       hosts = build_hosts_json(caller);
 
-    return {
+    Json welcome = {
         {"type", "welcome"},
         {"protocol", "side2.v2"},
         {"desktop", caller.auth_kind == "uds_peercred"},
@@ -1916,6 +1916,9 @@ struct WsV2Server::Impl {
         {"terminals", std::move(terms)},
         {"hosts", std::move(hosts)},
     };
+    if (caller.auth_kind == "uds_peercred" && !host.unavailable.empty())
+      welcome["unavailable"] = host.unavailable;
+    return welcome;
   }
 
   Json make_event_envelope(std::string_view event_name, uint64_t seq,
@@ -2701,6 +2704,10 @@ struct WsV2Server::Impl {
               {"external_session_id", p.external_session_id},
               {"cwd", p.cwd},
           });
+          if (!p.holder_error.empty()) {
+            pending.back()["kind"] = "holder";
+            pending.back()["error"] = p.holder_error;
+          }
         }
         Json recovered = Json::array();
         for (const auto &r : st.recovered) {
