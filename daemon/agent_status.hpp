@@ -11,6 +11,15 @@ namespace side2 {
 const char *agent_state_name(AgentState s);
 std::optional<AgentState> parse_agent_state(std::string_view s);
 
+// A stale hook can be acknowledged with the current status instead. Do not
+// attach its metadata to a different round or agent.
+inline bool matches_report(const AgentStatusUpdate &a, const AgentReport &r) {
+  return a.session_id == r.session_id && a.state == r.state && a.seq == r.seq &&
+         (r.harness.empty() || a.harness == r.harness) &&
+         (r.external_session_id.empty() || a.external_session_id == r.external_session_id) &&
+         (r.source.empty() || r.source == a.source);
+}
+
 // Pure OSC 7501 streaming scanner (\x1b]7501;...(\x07|\x1b\\)).
 class Osc7501Scanner {
   enum class Phase : uint8_t { Ground, Esc, OscNum, Payload, PayloadEsc };
@@ -38,6 +47,11 @@ struct ForegroundAgent {
 // socket identifies the owner of that child across daemon restarts.
 pid_t holder_pty_child(int holder_socket);
 ForegroundAgent inspect_pty_foreground(pid_t root);
+// Stronger than status discovery. Submission only allows a directly launched
+// native agent as the PTY session leader, never a descendant of a shell.
+bool direct_agent(pid_t root, std::string_view harness);
+bool native_agent_path(std::string_view path, std::string_view harness);
+bool empty_agent_prompt(const TerminalFrame &frame, std::string_view harness);
 std::string session_id_from_fd_path(std::string_view harness,
                                     std::string_view target_path);
 std::string visible_agent_harness(const std::vector<std::string> &lines);

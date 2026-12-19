@@ -1,5 +1,6 @@
 #include "daemon/accept_ready.hpp"
 #include "daemon/activity.hpp"
+#include "daemon/agent_api.hpp"
 #include "daemon/audit.hpp"
 #include "daemon/auth.hpp"
 #include "daemon/child_wait.hpp"
@@ -450,7 +451,7 @@ struct Client {
   Fd socket;
   uint64_t cookie{};
   CallerContext caller;
-  bool bridge{}, config_capable{}, fleet_bound{};
+  bool bridge{}, config_capable{}, fleet_bound{}, fleet_hub{};
   SessionId bound_session_id{};
   bool ready{}, drop{}, closing{};
   Bytes incoming;
@@ -470,7 +471,7 @@ class Server {
       WireCapCompactFrames | WireCapEventReplay | WireCapTranscriptPush |
       WireCapFleetMesh | WireCapHeartbeat | WireCapImageFetch |
       WireCapTerminalRename | WireCapLifecycleEvents | WireCapTabUpdateIfRevision |
-      WireCapTerminalSendSignal | WireCapWorkspaceEdits;
+      WireCapTerminalSendSignal | WireCapWorkspaceEdits | WireCapAgentV1;
   Store store;
   AuthStore auth_store;
   AuditLog audit_log;
@@ -516,6 +517,7 @@ class Server {
   std::future<LookupMatch> lookup_result;
   Watcher watcher;
   TranscriptWatcher transcript_watcher;
+  std::unique_ptr<AgentApi> agents;
   std::unique_ptr<FleetMesh> fleet;
   std::unique_ptr<WsV2Server> ws_v2;
   std::unique_ptr<MeshServer> mesh_server;
@@ -567,6 +569,7 @@ class Server {
   std::map<SessionId, std::unique_ptr<HeldTerminal>> terminals;
   struct IdentityProbe {
     ForegroundAgent process;
+    bool direct{};
     uint64_t next_probe_ms{}, next_lookup_ms{};
     std::optional<uint64_t> checked_workspace_rev;
     std::string checked_cwd;
@@ -766,6 +769,8 @@ class Server {
       lsp->sync(b->buffer_id);
     if (mcp)
       mcp->event(m);
+    if (agents)
+      agents->directory.event(m);
     uint64_t seq = 0;
     if (is_replayable_event(m)) {
       seq = ++next_event_seq;
@@ -937,6 +942,7 @@ class Server {
       if (process.pid != probe.process.pid ||
           process.harness != probe.process.harness)
         probe.discovered = {};
+      probe.direct = process.pid == root && direct_agent(root, process.harness);
       probe.process = std::move(process);
       probe.next_probe_ms = now + 1000;
     }
@@ -1071,6 +1077,12 @@ class Server {
     if (unread != t.unread || newly_blocked)
       emit(TerminalStatusUpdate{sid, t.attention, t.unread, t.summary.alive,
                                 t.summary.exit_status});
+    if (agents) {
+      bool ready = ag.state == AgentState::Idle && probe.direct &&
+                   probe.process.harness == ag.harness && t.supports_submit() &&
+                   t.fd.fd >= 0 && empty_agent_prompt(t.current_screen(), ag.harness);
+      agents->directory.status(ag, ready);
+    }
     bool status_changed = !probe.has_published_status ||
                           ag.state != probe.published_state ||
                           ag.source != probe.published_source ||
@@ -1185,6 +1197,14 @@ class Server {
         status_changed = true;
       }
     }
+    // Preserve rapid transitions even when a single socket read or PTY
+    // buffer contains a whole round. The legacy UI still gets its last state.
+    if (agents)
+      for (const auto &a : res.transitions) {
+        agents->directory.status(a.status, false);
+        if (!a.round_id.empty())
+          agents->directory.report(a.status, a.round_id, a.outcome);
+      }
     if (res.agent_updated)
       publish_agent(t);
     else if (res.frame_updated && t.is_held())
@@ -1424,12 +1444,39 @@ class Server {
       arm(t);
       return true;
     };
+    if (auto *r = std::get_if<AgentSubmit>(&message))
+      return start_on(r->session_id, *r, std::move(respond));
     if (auto *r = std::get_if<TerminalResize>(&message))
       return start_on(r->session_id, *r, std::move(respond));
     if (auto *r = std::get_if<TerminalScrollbackRead>(&message))
       return start_on(r->session_id, *r, std::move(respond));
     if (auto *r = std::get_if<TerminalBlocksRead>(&message))
       return start_on(r->session_id, *r, std::move(respond));
+    if (auto *r = std::get_if<AgentTurnReport>(&message)) {
+      const auto &a = r->report;
+      if (!agents || r->round_id.empty() || r->round_id.size() > 128 ||
+          !valid_utf8(r->round_id) ||
+          (!r->outcome.empty() &&
+           ((a.state != AgentState::Idle && a.state != AgentState::Exited) ||
+            (r->outcome != "completed" && r->outcome != "cancelled" &&
+             r->outcome != "failed"))))
+        throw Problem(ErrorCode::Invalid, "invalid round metadata");
+      auto *s = agents->directory.find(a.session_id.value);
+      if (s && !s->reported_round.empty() &&
+          ((a.state != AgentState::Working && s->reported_round != r->round_id) ||
+           (a.state == AgentState::Working && !s->active &&
+            s->reported_round == r->round_id)))
+        throw Problem(ErrorCode::Invalid, "stale round report");
+      if (start_on(a.session_id, *r, respond))
+        return true;
+      auto &t = term(a.session_id);
+      t.apply_agent_report(a);
+      auto status = publish_agent(t);
+      if (matches_report(status, a))
+        agents->directory.report(status, r->round_id, r->outcome);
+      respond(std::move(status));
+      return true;
+    }
     if (auto *r = std::get_if<AgentReport>(&message)) {
       SessionId sid = r->session_id;
       auto wrapped = [this, sid,
@@ -1446,6 +1493,125 @@ class Server {
       return start_on(sid, *r, std::move(wrapped));
     }
     return false;
+  }
+  // Build the append from the current tab both before and after an async
+  // holder handshake. Never create a missing tab or replace the active pane.
+  TabUpdate agent_tab(uint64_t space, uint64_t tab) {
+    for (const auto &t : store.workspace().tabs) {
+      if (t.tab_id.value != tab || t.space_id.value != space)
+        continue;
+      TabUpdate update{t.tab_id, t.title, t.pinned, t.active_leaf, t.nodes,
+                       t.labels, t.meta_json};
+      flatten_split_nodes(update.nodes, update.active_leaf);
+      if (update.nodes.size() < 64)
+        return update;
+      break;
+    }
+    throw Problem(ErrorCode::Invalid, "agent destination unavailable");
+  }
+
+  void launch_agent(const AgentProfile &p, uint64_t space, uint64_t tab,
+                    std::function<void(uint64_t)> done) {
+    // Policy and executable are local to this daemon. No fallback shell,
+    // workspace-provided command, client arguments, or cwd inheritance.
+    (void)agent_tab(space, tab);
+    auto exe = fs::canonical(p.executable);
+    struct stat st{};
+    std::array<char, 4> magic{};
+    Fd bin(open(exe.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW));
+    if (!native_agent_path(exe.native(), p.harness) || bin.fd < 0 ||
+        fstat(bin.fd, &st) || !S_ISREG(st.st_mode) ||
+        (st.st_uid != geteuid() && st.st_uid != 0) ||
+        (st.st_mode & (0022 | S_ISUID | S_ISGID)) || access(exe.c_str(), X_OK) ||
+        read(bin.fd, magic.data(), magic.size()) != 4 ||
+        std::string_view(magic.data(), magic.size()) != "\177ELF" ||
+        !fs::is_directory(p.cwd) || access(p.cwd.c_str(), X_OK))
+      throw Problem(ErrorCode::Invalid, "agent executable unavailable");
+
+    auto place = [this, space, tab, p, done](Message reply) {
+      auto *created = std::get_if<TerminalCreated>(&reply);
+      if (!created)
+        return done(0);
+      const auto sid = created->session_id;
+      try {
+        auto update = agent_tab(space, tab);
+        auto &leaf = update.nodes.emplace_back();
+        leaf.session_id = sid;
+        leaf.pane_name = p.label;
+        leaf.keep.harness = p.harness;
+        leaf.keep.cwd = p.cwd;
+        store.tab_update(update);
+        emit(WorkspaceStateUpdated{store.workspace()});
+      } catch (const std::exception &) {
+        // Only reap an uncommitted process from this request. A notification
+        // failure after commit must never tear down an existing tab.
+        if (!referenced_workspace_sessions().contains(sid))
+          destroy_terminal(sid, ReapPaneAction::None, true, "agent_add_failed");
+        return done(0);
+      }
+      done(sid.value);
+    };
+    Message create = TerminalCreate{100, 30, p.cwd, {p.executable}};
+    if (dispatch_async_holder(create, place))
+      return;
+    Client local;
+    local.ready = true;
+    place(handle(local, create));
+  }
+
+  void message_agent(const AgentSession &s, const std::string &text,
+                     std::function<void(AgentBackend::Submission)> done) {
+    using Result = AgentBackend::Submission;
+    SessionId sid{s.id};
+    auto &t = term(sid);
+    if (t.fd.fd < 0 || !t.summary.alive || !t.supports_submit() ||
+        t.has_pending_rpcs() || t.wants_write() || submit_queues.contains(sid))
+      return done(Result::Refused);
+    auto status = resolved_status(t);
+    if (status.state != AgentState::Idle || status.harness != s.harness ||
+        status.external_session_id != s.external)
+      return done(Result::Refused);
+    Message send = AgentSubmit{sid, t.summary.generation, s.harness, s.external, text};
+    auto receive = [done](Message m) {
+      if (std::holds_alternative<Ack>(m))
+        return done(Result::Submitted);
+      auto *e = std::get_if<ErrorResponse>(&m);
+      done(e && e->code == ErrorCode::Invalid ? Result::Refused : Result::Uncertain);
+    };
+    if (dispatch_async_holder(send, receive))
+      return;
+    try {
+      t.submit_local_agent(std::get<AgentSubmit>(send));
+    } catch (const Problem &e) {
+      return receive(ErrorResponse{e.code, {}});
+    }
+    receive(Ack{});
+  }
+
+  AgentBackend agent_backend() {
+    AgentBackend backend;
+    backend.wall_now_ms = [] { return Server::wall_now_ms(); };
+    backend.launch = [this](const AgentProfile &p, uint64_t sp, uint64_t tab, auto done) {
+      launch_agent(p, sp, tab, std::move(done));
+    };
+    backend.message = [this](const AgentSession &s, const std::string &text, auto done) {
+      message_agent(s, text, std::move(done));
+    };
+    backend.route = [this](AgentRpc rpc, FleetMesh::RpcReplyFn done) {
+      auto route = rpc.host;
+      try {
+        fleet->call_peer(route, std::move(rpc), done);
+      } catch (const Problem &e) {
+        // Only pre-queue errors prove non-delivery. Any ambiguous transport
+        // error is handled like a disconnect by the request ledger.
+        if (e.code == ErrorCode::Version || e.code == ErrorCode::Missing) {
+          done(AgentRpcResult{e.code == ErrorCode::Version ? "unsupported" : "peer_unavailable", "{}"});
+          return;
+        }
+        done(ErrorResponse{e.code, {}});
+      }
+    };
+    return backend;
   }
   void publish_proposals(BufferId id) {
     emit(ProposalsUpdated{store.listing(id)});
@@ -1556,6 +1722,7 @@ class Server {
         throw Problem(ErrorCode::Version, "unsupported protocol version");
       if (c.ready)
         throw Problem(ErrorCode::Invalid, "duplicate Hello");
+      c.fleet_hub = h->client_name == "side2-fleet";
       c.bridge = h->client_name == "side2-mcp" ||
                  h->client_name.starts_with("side2-mcp:");
       c.bound_session_id = {};
@@ -2239,6 +2406,13 @@ class Server {
                        req->json, make_mcp_respond(std::move(hint)));
               continue;
             }
+          }
+          if (auto *rpc = std::get_if<AgentRpc>(&packet.message); c.ready && rpc) {
+            if (!c.fleet_hub || c.caller.auth_kind != "uds_peercred" ||
+                !(c.capabilities & WireCapAgentV1) || !agents)
+              throw PermissionDenied("permission_denied: restricted fleet operation");
+            agents->accept(*rpc, respond);
+            continue;
           }
           if (auto *q = std::get_if<TranscriptFind>(&packet.message);
               c.ready && q) {
@@ -2946,6 +3120,9 @@ public:
     watch(transcript_watcher.fd(), EPOLLIN, EPOLL_CTL_ADD);
     fleet = std::make_unique<FleetMesh>(loop.fd);
     fleet->load_default_config();
+    agents = std::make_unique<AgentApi>(fleet->local_label(), host_identity.fingerprint_hex,
+                                         id.value, daemon_epoch, state_dir, agent_backend());
+    agents->directory.workspace(store.workspace());
     if (known_peers && !mesh_listen_addr.empty()) {
       MeshServerStores mesh_stores;
       mesh_stores.release_cache = release_cache.get();
@@ -3124,6 +3301,7 @@ public:
       };
       ws_host.now_ms = []() { return Server::now_ms(); };
       ws_host.wall_now_ms = []() { return Server::wall_now_ms(); };
+      ws_host.agents = agents.get();
       ws_host.auth_store = &auth_store;
       ws_host.audit_log = &audit_log;
       ws_host.host_identity = &host_identity;
@@ -3154,6 +3332,12 @@ public:
     }
     dead_since_ms = load_dead_timestamps(state_dir);
     recover_holders();
+    for (auto &[sid, t] : terminals) {
+      agents->directory.status(resolved_status(*t), false);
+      if (!t->summary.alive)
+        agents->directory.event(TerminalStatusUpdate{sid, false, false, false,
+                                                     t->summary.exit_status});
+    }
     if (reconcile_dead_timestamps(dead_since_ms, reap_candidates(),
                                   wall_now_ms()))
       save_dead_timestamps(state_dir, dead_since_ms);

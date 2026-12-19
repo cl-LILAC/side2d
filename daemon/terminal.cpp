@@ -1,4 +1,5 @@
 #include "daemon/terminal.hpp"
+#include "daemon/agent_text.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -364,8 +365,11 @@ Row Terminal::read_render_row(uint32_t y) {
   return row;
 }
 void Terminal::feed(std::span<const uint8_t> bytes) {
-  for (const auto &rep : osc7501.feed(summary.session_id, bytes))
+  for (const auto &rep : osc7501.feed(summary.session_id, bytes)) {
     agent_status.apply_report(rep);
+    if (agent_status.take_changed())
+      osc_updates.push_back(agent_status.status());
+  }
   ghostty_terminal_vt_write(vt, bytes.data(), bytes.size());
 }
 void Terminal::release_render_hold() {
@@ -448,6 +452,8 @@ std::optional<TerminalFrame> Terminal::capture(bool force) {
   }
   ok(ghostty_render_state_clean(render));
   agent_status.observe_frame(screen);
+  if (agent_status.status().state == AgentState::Working)
+    submitted_agent_message = false;
   ring.push_back(delta);
   if (ring.size() > 32)
     ring.pop_front();
@@ -506,7 +512,50 @@ void Terminal::queue(std::string_view s) {
     throw Problem(ErrorCode::Invalid, "terminal closed");
   if (s.size() > 1024 * 1024 - input.size())
     throw Problem(ErrorCode::Limit, "terminal input queue full");
+  if (!s.empty())
+    last_input = summary.generation;
   input.append(s);
+}
+
+void Terminal::submit_agent(const AgentSubmit &req) {
+  auto refuse = [] {
+    throw Problem(ErrorCode::Invalid, "agent is not ready");
+  };
+  const auto &status = current_agent_status();
+  GhosttyTerminalModeConfig mode{};
+  mode.mode = GHOSTTY_MODE_BRACKETED_PASTE;
+  if (req.session_id != summary.session_id || !summary.alive || master.fd < 0 ||
+      !valid_agent_text(req.text) || req.generation != summary.generation ||
+      last_input == summary.generation || submitted_agent_message ||
+      !input.empty() || render_held_ || status.state != AgentState::Idle ||
+      status.harness != req.harness ||
+      (!status.external_session_id.empty() &&
+       status.external_session_id != req.external_session_id) ||
+      ghostty_terminal_get(vt, GHOSTTY_TERMINAL_DATA_MODE, &mode) != GHOSTTY_SUCCESS ||
+      !mode.value || !empty_agent_prompt(screen, req.harness))
+    refuse();
+
+  auto foreground = inspect_pty_foreground(pid);
+  if (foreground.pid != pid || foreground.harness != req.harness ||
+      (!foreground.external_session_id.empty() &&
+       foreground.external_session_id != req.external_session_id))
+    refuse();
+
+  // One nonblocking write, from the PTY owner. Never append a delayed Enter,
+  // queue a remainder, or let text fall through to a parent shell. Require a
+  // direct native session leader and no unread UI transition at the last check.
+  std::string payload = "\x1b[200~" + req.text + "\x1b[201~\r";
+  int pending = 0;
+  if (!direct_agent(pid, req.harness) || tcgetpgrp(master.fd) != pid ||
+      ioctl(master.fd, FIONREAD, &pending) != 0 || pending)
+    refuse();
+  auto size = write(master.fd, payload.data(), payload.size());
+  if (size <= 0)
+    refuse();
+  submitted_agent_message = true;
+  last_input = summary.generation;
+  if (size_t(size) != payload.size())
+    throw Problem(ErrorCode::Io, "partial agent submission");
 }
 void Terminal::flush() {
   if (input.empty())

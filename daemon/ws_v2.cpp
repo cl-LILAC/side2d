@@ -1,5 +1,6 @@
 #include "daemon/ws_v2.hpp"
 #include "daemon/accept_ready.hpp"
+#include "daemon/agent_api.hpp"
 #include "daemon/child_wait.hpp"
 #include "daemon/log.hpp"
 #include "daemon/mesh_server.hpp"
@@ -2000,6 +2001,22 @@ struct WsV2Server::Impl {
         {"terminals", std::move(terms)},
         {"hosts", std::move(hosts)},
     };
+    if (host.agents && (caller.scopes & Scope::AgentScopes)) {
+      welcome["capabilities"].push_back("agent.v1");
+      // The observer needs routing IDs, not peer SSH targets, errors or tokens.
+      if (has_scopes(caller, Scope::AgentObserve)) {
+        auto &ids = welcome["agent_hosts"] = Json::array();
+        if (local_ok)
+          ids.push_back({{"host", local_id}, {"connected", true}, {"supported", true}});
+        if (host.list_fleet_peers && has_scopes(caller, Scope::FleetRoute))
+          for (const auto &p : host.list_fleet_peers().peers)
+            if (allows_host(caller, p.id) && p.id != local_id &&
+                (!caller.resource_scoped() || caller.allowed_hosts.size() == 1))
+              ids.push_back({{"host", p.id},
+                             {"connected", p.state == FleetPeerState::Connected},
+                             {"supported", bool(p.capabilities & WireCapAgentV1)}});
+      }
+    }
     if (caller.auth_kind == "uds_peercred") {
       if (!host.unavailable.empty())
         welcome["unavailable"] = host.unavailable;
@@ -2697,7 +2714,10 @@ struct WsV2Server::Impl {
       c.drop = true;
       return;
     }
-    auto depth_limit = [](int depth, Json::parse_event_t, Json &) {
+    size_t top_fields = 0;
+    auto depth_limit = [&](int depth, Json::parse_event_t event, Json &) {
+      if (depth == 1 && event == Json::parse_event_t::key)
+        ++top_fields;
       if (depth > 64)
         throw Problem(ErrorCode::Invalid, "request nesting too deep");
       return true;
@@ -2733,6 +2753,17 @@ struct WsV2Server::Impl {
         !target_host.empty() && host.is_local_host &&
         !host.is_local_host(target_host);
 
+    bool agent_method = is_agent_method(method);
+    if (agent_method) {
+      if (top_fields != req.size() || text.size() > 16384 ||
+          (req.contains("host") && target_host.empty())) {
+        send_json(c, make_err_response(req_id, "invalid", "invalid agent envelope"));
+        return;
+      }
+      // Exact, case-sensitive peer IDs. Do not use short-name, label, or
+      // localhost alias resolution for a confirmed agent operation.
+      remote_host = !target_host.empty() && target_host != local_host_id();
+    }
     CallerContext call_ctx = c.caller;
     if (req_id.is_number_unsigned())
       call_ctx.req_id = req_id.get<uint64_t>();
@@ -2740,7 +2771,8 @@ struct WsV2Server::Impl {
       call_ctx.op_id = req_id.get<std::string>();
 
     std::string eff_host =
-        remote_host ? resolve_peer_id(target_host) : local_host_id();
+        remote_host ? (agent_method ? target_host : resolve_peer_id(target_host))
+                    : local_host_id();
     OpSpec op_spec{};
     try {
       op_spec = authorize_ws_v2_method(call_ctx, method, remote_host);
@@ -2766,6 +2798,29 @@ struct WsV2Server::Impl {
     bool should_audit =
         (op_spec.kind != OpKind::Read) || is_sensitive_ws_read(method);
     std::string audit_target = method;
+
+    if (agent_method) {
+      if (!host.agents) {
+        send_json(c, make_err_response(req_id, "unavailable", "agent API unavailable"));
+        return;
+      }
+      host.agents->call(call_ctx, req,
+          [this, cfd, cookie, req_id, call_ctx, eff_host, method, scope_text,
+           should_audit](AgentResult result) {
+            if (should_audit || result.error == "permission_denied") {
+              std::string outcome = result.error.empty()
+                  ? result.payload.value("status", "ok") : result.error;
+              audit(call_ctx, eff_host, method, scope_text, method,
+                    result.error == "permission_denied" ? "deny" : "allow", outcome);
+            }
+            if (result.error.empty())
+              reply_by_cookie(cfd, cookie, make_ok_response(req_id, std::move(result.payload)));
+            else
+              reply_by_cookie(cfd, cookie, make_err_response(req_id, result.error,
+                                                           "agent request failed"));
+          });
+      return;
+    }
 
     auto run_mesh = [&](std::string target, MeshWork work) {
       if (mesh_call)

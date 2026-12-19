@@ -29,6 +29,9 @@ class Terminal {
   };
   std::deque<CommandBlock> commands;
   std::string input;
+  Generation last_input;
+  bool submitted_agent_message{};
+  std::vector<AgentStatusUpdate> osc_updates;
   std::vector<TerminalSignal> signals;
   bool render_held_{};
   uint64_t render_hold_started_ms_{};
@@ -60,6 +63,8 @@ public:
   ScrollbackRows history(const TerminalScrollbackRead &) const;
   void resize(const TerminalResize &);
   void queue(std::string_view bytes);
+  void submit_agent(const AgentSubmit &request);
+  auto take_osc_updates() { return std::exchange(osc_updates, {}); }
   void paste(std::string text);
   void key(const TerminalKeyEvent &);
   const TerminalFrame &current_screen() const { return screen; }
@@ -68,6 +73,8 @@ public:
   void send_signal(int sig);
   void apply_agent_report(const AgentReport &r) {
     agent_status.apply_report(r);
+    if (agent_status.status().state == AgentState::Working)
+      submitted_agent_message = false;
   }
   void set_agent_identity(std::string harness, std::string ext_id) {
     agent_status.set_identity(std::move(harness), std::move(ext_id));

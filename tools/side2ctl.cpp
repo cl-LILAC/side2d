@@ -160,7 +160,8 @@ void usage() {
       "  send [--safe] [--force] <session_id> <text> | interrupt <session_id>\n"
       "  report-agent <session_id|env> --state "
       "<working|idle|blocked|unknown|exited> [--source S] [--detail D] "
-      "[--harness H] [--external-id ID | --external-id-from-hook] [--seq N]\n"
+      "[--harness H] [--external-id ID | --external-id-from-hook] [--seq N] "
+      "[--round-id ID [--outcome completed|failed|cancelled]]\n"
       "  wait <session_id> [--timeout SEC]\n"
       "  hook-install <claude|codex|agy> [--dry-run] [--config-path PATH]\n"
       "  mcp-install <claude|codex|agy> [--profile NAME] [--dry-run] "
@@ -2600,7 +2601,7 @@ int main(int argc, char **argv) {
       } else {
         req.session_id.value = std::stoull(sid_arg);
       }
-      std::string state;
+      std::string state, round_id, outcome;
       bool hook_input = false;
       while (i < argc) {
         std::string a = argv[i++];
@@ -2618,11 +2619,32 @@ int main(int argc, char **argv) {
           req.external_session_id = argv[i++];
         else if (a == "--seq" && i < argc)
           req.seq = std::stoull(argv[i++]);
+        else if (a == "--round-id" && i < argc)
+          round_id = argv[i++];
+        else if (a == "--outcome" && i < argc)
+          outcome = argv[i++];
         else
           throw std::runtime_error("unknown report-agent option: " + a);
       }
       if (hook_input || state == "claude-notification") {
         auto payload = nlohmann::json::parse(std::cin, nullptr, false);
+        if (payload.is_object() && round_id.empty()) {
+          for (auto key : {"round_id", "turn_id", "turnId"}) {
+            auto it = payload.find(key);
+            if (it != payload.end() && it->is_string() && !it->get_ref<const std::string &>().empty() &&
+                it->get_ref<const std::string &>().size() <= 128) {
+              round_id = it->get<std::string>();
+              break;
+            }
+          }
+          // Never turn an idle/stop signal, tool result, or notification into
+          // a successful round. Only accept an explicit final outcome.
+          if (!round_id.empty() && outcome.empty() && state == "idle") {
+            auto v = payload.find("outcome");
+            if (v != payload.end() && (*v == "completed" || *v == "failed" || *v == "cancelled"))
+              outcome = v->get<std::string>();
+          }
+        }
         if (payload.is_object() && req.external_session_id.empty()) {
           for (auto key : {"session_id", "thread_id", "conversation_id",
                            "conversationId"}) {
@@ -2653,7 +2675,18 @@ int main(int argc, char **argv) {
       if (!parsed)
         throw std::runtime_error("report-agent requires a valid --state");
       req.state = *parsed;
-      auto st = std::get<AgentStatusUpdate>(call(req));
+      if (!outcome.empty() && round_id.empty())
+        throw std::runtime_error("--outcome requires --round-id");
+      Message update = req;
+      if (!round_id.empty()) {
+        if (w.version >= wire_v5_server_revision &&
+            (std::get<ServerCapabilities>(call(ClientNegotiate{WireCapAgentV1, 0, 0, 0})).capabilities &
+             WireCapAgentV1))
+          update = AgentTurnReport{req, round_id, outcome};
+        else if (!hook_input)
+          throw std::runtime_error("daemon lacks agent round reporting");
+      }
+      auto st = std::get<AgentStatusUpdate>(call(std::move(update)));
       std::cout << agent_state_name(st.state) << "\tsource=" << st.source
                 << "\tdetail=" << st.detail << '\n';
     } else if (cmd == "wait") {

@@ -19,6 +19,8 @@
 
 namespace side2 {
 
+class AgentApi;
+
 struct WsV2TerminalInfo {
   TerminalSummary summary;
   bool attention{};
@@ -85,6 +87,7 @@ struct WsV2Host {
       unwatch_transcript;
   std::function<uint64_t()> now_ms;
   std::function<uint64_t()> wall_now_ms;
+  AgentApi *agents{};
   AuthStore *auth_store{nullptr};
   AuditLog *audit_log{nullptr};
   const HostIdentity *host_identity{nullptr};

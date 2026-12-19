@@ -308,6 +308,8 @@ class HolderServer {
   }
 
   void publish_signals_only() {
+    for (auto &update : term->take_osc_updates())
+      enqueue({{}, std::move(update)});
     for (auto &s : term->take_signals()) {
       enqueue({{}, std::move(s)});
     }
@@ -357,8 +359,16 @@ class HolderServer {
                 dirty_ = false;
                 next_publish_ms_ = 0;
               }
+              // Send a known push before the attach reply. A restarted daemon
+              // never sends an unknown submit opcode to a legacy holder.
+              enqueue({{}, ServerCapabilities{WireCapAgentSubmit, 0, 0, false}});
               auto frame = term->attach(m.last_seen_generation);
               return frame;
+            } else if constexpr (std::is_same_v<T, AgentSubmit>) {
+              if (dirty_)
+                throw Problem(ErrorCode::Invalid, "pending terminal update");
+              term->submit_agent(m);
+              return Ack{};
             } else if constexpr (std::is_same_v<T, TerminalInputBytes>) {
               term->queue(m.bytes);
               term->flush();
@@ -1013,14 +1023,19 @@ void HeldTerminal::start_rpc(Message req, uint64_t due_ms, RpcReply reply) {
   if (pending_rpcs_.size() >= 128)
     throw Problem(ErrorCode::Limit, "too many pending holder requests");
   RequestId rid{next_req_++};
-  auto encoded = encode({rid, req});
+  // Existing holders already know how to order, filter and acknowledge a
+  // report. Retain the round annotation here until that exact reply.
+  auto *turn = std::get_if<AgentTurnReport>(&req);
+  auto encoded = turn ? encode({rid, turn->report}) : encode({rid, req});
   pending_rpcs_.emplace(
-      rid.value, PendingRpc{due_ms, std::move(reply), true, std::move(req)});
+      rid.value, PendingRpc{due_ms, std::move(reply),
+                            !turn && !std::holds_alternative<AgentSubmit>(req),
+                            std::move(req)});
   try {
     enqueue_frame(std::move(encoded));
   } catch (const Problem &e) {
-    // The event loop reconnects a failed channel. Only RPCs that are
-    // safe to repeat enter this table.
+    // The event loop reconnects a failed channel. A submit is retained
+    // solely to notify its caller of an uncertain outcome, never to replay.
     if (fd.fd < 0 && e.code == ErrorCode::Io)
       return;
     pending_rpcs_.erase(rid.value);
@@ -1092,8 +1107,11 @@ uint64_t HeldTerminal::next_rpc_deadline_ms() const {
 
 void HeldTerminal::ingest_push(Message m, std::vector<TerminalSignal> &sigs,
                                std::optional<TerminalExited> &exited,
-                               bool &frame_updated, bool &agent_updated) {
-  if (auto *f = std::get_if<TerminalFrame>(&m)) {
+                               bool &frame_updated, bool &agent_updated,
+                               std::vector<AgentTransition> &transitions) {
+  if (auto *c = std::get_if<ServerCapabilities>(&m)) {
+    agent_submit_capable_ = (c->capabilities & WireCapAgentSubmit) != 0;
+  } else if (auto *f = std::get_if<TerminalFrame>(&m)) {
     summary.cols = f->cols;
     summary.rows = f->rows;
     summary.generation = f->generation;
@@ -1124,6 +1142,7 @@ void HeldTerminal::ingest_push(Message m, std::vector<TerminalSignal> &sigs,
     exited = *ex;
   } else if (auto *ag = std::get_if<AgentStatusUpdate>(&m)) {
     agent_status_ = std::move(*ag);
+    transitions.push_back({agent_status_});
     agent_updated = true;
   }
 }
@@ -1287,17 +1306,20 @@ HeldTerminal::PumpResult HeldTerminal::drain_pushes() {
     if (it == pending_rpcs_.end())
       return;
     auto reply = std::move(it->second.reply);
-    pending_rpcs_.erase(it);
     if (auto *ag = std::get_if<AgentStatusUpdate>(&pkt.message)) {
       agent_status_ = *ag;
       res.agent_updated = true;
+      if (auto *turn = std::get_if<AgentTurnReport>(&it->second.req);
+          turn && matches_report(*ag, turn->report))
+        res.transitions.push_back({*ag, turn->round_id, turn->outcome});
     }
+    pending_rpcs_.erase(it);
     if (reply)
       res.rpc_replies.emplace_back(std::move(reply), std::move(pkt.message));
   };
   while (!pushes_.empty()) {
     ingest_push(std::move(pushes_.front()), res.signals, res.exited,
-                res.frame_updated, res.agent_updated);
+                res.frame_updated, res.agent_updated, res.transitions);
     pushes_.pop_front();
   }
   while (!deferred_replies_.empty()) {
@@ -1313,7 +1335,7 @@ HeldTerminal::PumpResult HeldTerminal::drain_pushes() {
     offset += 4 + sz;
     if (pkt.request_id.value == 0) {
       ingest_push(std::move(pkt.message), res.signals, res.exited,
-                  res.frame_updated, res.agent_updated);
+                  res.frame_updated, res.agent_updated, res.transitions);
     } else {
       deliver_reply(std::move(pkt));
     }
@@ -1349,7 +1371,9 @@ HeldTerminal::PumpResult HeldTerminal::pump_read() {
         res.frame_updated = true;
       }
       res.signals = local_->take_signals();
-      if (local_->take_agent_status_changed()) {
+      for (auto &a : local_->take_osc_updates())
+        res.transitions.push_back({std::move(a)});
+      if (local_->take_agent_status_changed() || !res.transitions.empty()) {
         agent_status_ = local_->current_agent_status();
         res.agent_updated = true;
       }

@@ -597,6 +597,71 @@ ForegroundAgent inspect_pty_foreground(pid_t root) {
   return fallback;
 }
 
+bool native_agent_path(std::string_view path, std::string_view harness) {
+  if (harness != "codex" && harness != "claude" && harness != "agy")
+    return false;
+  std::filesystem::path exe(path);
+  if (exe.filename() == harness)
+    return true;
+  // The native Claude installer points its symlink at a version number.
+  auto dir = exe.parent_path();
+  return harness == "claude" && dir.filename() == "versions" &&
+         dir.parent_path().filename() == "claude" && !exe.filename().empty() &&
+         exe.filename().string().find_first_not_of("0123456789.") == std::string::npos;
+}
+
+bool direct_agent(pid_t root, std::string_view harness) {
+  if (root <= 0)
+    return false;
+  auto tty = tty_process(root);
+  if (tty.session != root || tty.foreground != root || !tty.tty)
+    return false;
+  std::error_code ec;
+  auto actual = std::filesystem::read_symlink(proc(root) / "exe", ec);
+  return !ec && native_agent_path(actual.native(), harness);
+}
+
+bool empty_agent_prompt(const TerminalFrame &frame, std::string_view harness) {
+  if (!frame.is_full_snapshot || !frame.cursor.visible ||
+      frame.cursor.y >= frame.changed.size() || frame.cursor.x > 2)
+    return false;
+  const auto lines = frame_plain_lines(frame);
+  const auto y = frame.cursor.y;
+  if (lines.size() - y > 6)
+    return false;
+  auto prompt = trim(lines[y]);
+  bool empty = (harness == "codex" &&
+                (prompt == "›" || prompt == "› Ask Codex to do anything")) ||
+               (harness == "claude" && prompt == "❯") ||
+               (harness == "agy" && prompt == ">");
+  if (!empty)
+    return false;
+  // A cursor at the start of a draft, pending submit, or running round is
+  // not a ready prompt. Check chrome independently of explicit hook status.
+  bool upper_rule = false;
+  for (size_t i = y > 6 ? y - 6 : 0; i < lines.size(); ++i) {
+    auto line = trim(lines[i]);
+    if (i < y && is_horizontal_rule(line))
+      upper_rule = true;
+    if (contains_ci(line, "esc to interrupt") ||
+        contains_ci(line, "esc to cancel") ||
+        contains_ci(line, "tab to queue") ||
+        contains_ci(line, "pasted content") ||
+        contains_ci(line, "queued follow-up"))
+      return false;
+  }
+  // Reject a continuation line inside the input box, even with an empty
+  // first line. An absent frame is insufficient evidence of a blank input.
+  if (!upper_rule || y == 0 || !is_horizontal_rule(trim(lines[y - 1])))
+    return false;
+  for (size_t i = y + 1; i < lines.size(); ++i) {
+    auto line = trim(lines[i]);
+    if (!line.empty())
+      return is_horizontal_rule(line);
+  }
+  return false;
+}
+
 std::string visible_agent_harness(const std::vector<std::string> &lines) {
   // A branded banner outweighs another model mentioned in a conversation
   // or a shared mode label in the footer.

@@ -19,6 +19,10 @@ int side2_hold_main(int argc, char **argv);
 // or a detached `side2d hold` process (default, survives SIGTERM & SIGKILL).
 class HeldTerminal {
 public:
+  struct AgentTransition {
+    AgentStatusUpdate status;
+    std::string round_id, outcome;
+  };
   using RpcReply = std::function<void(Message)>;
 
 private:
@@ -43,6 +47,7 @@ private:
   TerminalFrame screen_;
   std::deque<TerminalFrame> ring_;
   AgentStatusUpdate agent_status_;
+  bool agent_submit_capable_{};
 
   void init_connected_holder(Fd conn, uint64_t handshake_timeout_ms = 2000);
   Message sync_rpc(const Message &req, uint64_t deadline_ms = 0);
@@ -50,7 +55,8 @@ private:
   void enqueue_async(const Message &m);
   void ingest_push(Message m, std::vector<TerminalSignal> &sigs,
                    std::optional<TerminalExited> &exited,
-                   bool &frame_updated, bool &agent_updated);
+                   bool &frame_updated, bool &agent_updated,
+                   std::vector<AgentTransition> &transitions);
 
 public:
   TerminalSummary summary;
@@ -99,6 +105,8 @@ public:
   bool has_pending_rpcs() const { return !pending_rpcs_.empty(); }
   bool resize(const TerminalResize &req);
   void queue(std::string_view bytes);
+  bool supports_submit() const { return local_ || agent_submit_capable_; }
+  void submit_local_agent(const AgentSubmit &req) { local_->submit_agent(req); }
   void paste(std::string utf8);
   void key(const TerminalKeyEvent &ev);
   void send_signal(int sig);
@@ -112,6 +120,7 @@ public:
   struct PumpResult {
     bool frame_updated{};
     bool agent_updated{};
+    std::vector<AgentTransition> transitions;
     bool eof{};
     std::vector<TerminalSignal> signals;
     std::optional<TerminalExited> exited;
