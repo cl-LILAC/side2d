@@ -114,7 +114,7 @@ Keep the requested method, connection generation and host until completion.
 Some payloads omit the host. An absent host targets the hub. Peer routes
 require fleet:route in addition to the operation scope. Bare numeric session
 grants apply locally. For a routed session grant use one explicit peer ID
-and a supported direct terminal operation. Space ownership, desktop-only
+and a supported direct terminal or agent operation. Space ownership, desktop-only
 operations and other grants can further restrict these calls.
 
 The first text message has type `welcome` and includes protocol, peer_id,
@@ -124,6 +124,12 @@ For each connected authorized host request workspace.get, terminal.list
 and prompt.list. Apply the three snapshots independently in any reply order.
 Key entities by peer and ID. Drop outstanding requests when a connection
 ends. Preserve drafts, reattach visible terminals and fetch fresh snapshots.
+
+Agent clients can use the [agent.v1 contract](agent-v1.md) independently
+of the full workspace and terminal APIs. Discover targets through
+`welcome.agent_hosts` and obtain a separate snapshot and watch cursor for
+each one. `term:meta` permits reading metadata. Clearing flags and publishing
+an agent report, including via binary IPC, require `term:write`.
 
 ## Requests
 
@@ -165,6 +171,11 @@ indices. Desktop methods require local peer credentials at the hub.
 | terminal.clear_flags | session_id (requires term:write) | session_id |
 | terminal.scrollback | session_id, start_row?, max_rows? | session_id, start_row, total, rows[] with y and text |
 | agent.list | — | agents[] |
+| agent.snapshot | — | host, daemon_id, epoch, cursor, active_space_id, spaces[], tabs[], sessions[], profiles[] |
+| agent.watch | epoch, after | host, daemon_id, epoch, cursor, reset, more, events[] |
+| agent.launch | epoch, space_id, tab_id, profile_id, request_id | action receipt |
+| agent.message | epoch, session_id, session_ref, text, request_id | action receipt |
+| agent.request.get | request_id | action receipt |
 | prompt.list | — | prompts[] |
 | prompt.answer | prompt_id, prompt_epoch, option_index, request_id | prompt_id, prompt_epoch, status, option_index |
 | transcript.subscribe | session_id or path, harness?, epoch?, cursor?, limit? | subscription_id, session_id, epoch, cursor, resync_required, meta, entries[] |
