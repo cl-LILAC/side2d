@@ -1,6 +1,10 @@
-#include "daemon/agent_directory.hpp"
+#include "daemon/agent_api.hpp"
+#include "daemon/agent_text.hpp"
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <sys/stat.h>
 
 namespace {
 using namespace side2;
@@ -199,6 +203,381 @@ void observations() {
   CHECK(d.watch(a, 123, last)["events"].empty());
 }
 
+namespace fs = std::filesystem;
+struct Temp {
+  fs::path dir;
+  Temp() {
+    auto pattern = (fs::temp_directory_path() / "side2-agent-XXXXXX").string();
+    CHECK(mkdtemp(pattern.data()));
+    dir = pattern;
+  }
+  ~Temp() {
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+  void policy(std::string extra = "") {
+    auto path = dir / "agent-profiles.json";
+    std::ofstream(path)
+        << R"({"profiles":[{"profile_id":"review","label":"Review","harness":"codex","executable":"/private/fixture/codex","cwd":"/private/fixture","space_ids":["1"])"
+        << extra << "}]}";
+    CHECK(chmod(path.c_str(), 0600) == 0);
+  }
+};
+
+CallerContext caller(std::string id, uint64_t scopes = Scope::AgentScopes) {
+  CallerContext c;
+  c.principal = "token:same label";
+  c.auth_kind = "bearer-token";
+  c.token_id = id;
+  c.scopes = scopes;
+  return c;
+}
+
+AgentResult rpc(AgentApi &api, const CallerContext &c, const Json &req) {
+  std::optional<AgentResult> result;
+  api.call(c, req, [&](AgentResult r) {
+    CHECK(!result);
+    result = std::move(r);
+  });
+  CHECK(result);
+  return *result;
+}
+
+Json launch() {
+  return {{"type", "agent.launch"}, {"id", "rpc-1"}, {"epoch", "123"},
+          {"space_id", "1"},        {"tab_id", "3"}, {"profile_id", "review"},
+          {"request_id", "L-1"}};
+}
+
+Json message(const AgentDirectory &d, uint64_t sid, std::string request_id) {
+  auto *s = d.find(sid);
+  CHECK(s);
+  return {{"type", "agent.message"},
+          {"id", "rpc-2"},
+          {"epoch", "123"},
+          {"session_id", std::to_string(sid)},
+          {"session_ref", s->ref},
+          {"request_id", request_id},
+          {"text", "Review SECRET content."}};
+}
+Json lookup(std::string id) {
+  return {
+      {"type", "agent.request.get"}, {"id", "rpc-lookup"}, {"request_id", id}};
+}
+Json snapshot() { return {{"type", "agent.snapshot"}, {"id", "rpc-snap"}}; }
+
+void policy_and_text() {
+  Temp t;
+  CHECK(load_agent_profiles(t.dir).empty());
+  t.policy();
+  CHECK(load_agent_profiles(t.dir).at("review").spaces ==
+        std::set<uint64_t>{1});
+  auto invalid = [&] {
+    try {
+      load_agent_profiles(t.dir);
+      return false;
+    } catch (const std::exception &) {
+      return true;
+    }
+  };
+  CHECK(chmod((t.dir / "agent-profiles.json").c_str(), 0644) == 0);
+  CHECK(invalid());
+  t.policy(R"(,"argv":["sh"])");
+  CHECK(invalid());
+  CHECK(valid_agent_text("Review こんにちは"));
+  for (auto text :
+       {"", " ", " /run", "/quit", "!cmd", "\t", "hello\nworld", "hello\r",
+        "x\x1b[200~", "x\x7f", "x\xc2\x9b", "x\xe2\x80\xa8", "\xff"})
+    CHECK(!valid_agent_text(text));
+  CHECK(!valid_agent_text(std::string("a\0b", 3)));
+  CHECK(!valid_agent_text(std::string(2049, 'x')));
+}
+
+void actions() {
+  Temp t;
+  t.policy();
+  auto c = caller("credential-1",
+                  Scope::AgentLaunch | Scope::AgentOwned | Scope::AgentObserve);
+  auto other = caller("credential-2");
+  AgentApi *target = nullptr;
+  AgentBackend b;
+  int launches = 0, messages = 0;
+  auto workspace = fixture_workspace();
+  b.launch = [&](const AgentProfile &p, uint64_t space, uint64_t tab,
+                 auto done) {
+    CHECK(p.executable == "/private/fixture/codex");
+    CHECK(p.cwd == "/private/fixture" && space == 1 && tab == 3);
+    auto &node = workspace.tabs[0].nodes.emplace_back();
+    node.session_id = SessionId{uint64_t(++launches + 10)};
+    target->directory.workspace(workspace);
+    target->directory.status(signal(AgentState::Idle, node.session_id.value),
+                             true);
+    done(node.session_id.value);
+  };
+  auto delivery = AgentBackend::Submission::Submitted;
+  b.message = [&](const AgentSession &s, const std::string &text, auto done) {
+    ++messages;
+    CHECK(s.id == 11 || s.id == 7);
+    CHECK(text == "Review SECRET content.");
+    done(delivery);
+  };
+  b.wall_now_ms = [] { return 10; };
+  AgentApi api("node", "issuer", 1, 123, t.dir, b);
+  target = &api;
+  api.directory.workspace(workspace);
+  api.directory.status(signal(AgentState::Idle), true);
+  CHECK(rpc(api, c, snapshot()).payload["profiles"].size() == 1);
+  CHECK(rpc(api, c, snapshot()).payload.dump().find("private") ==
+        std::string::npos);
+  auto observer = caller("obs", Scope::AgentObserve);
+  CHECK(rpc(api, observer, snapshot()).payload["profiles"].empty());
+  CHECK(rpc(api, observer, launch()).error == "permission_denied");
+  auto bad = launch();
+  bad.erase("request_id");
+  CHECK(rpc(api, c, bad).error == "invalid");
+  bad = launch();
+  bad["host"] = nullptr;
+  CHECK(rpc(api, c, bad).error == "invalid");
+  for (auto key :
+       {"command", "argv", "cwd", "environment", "env", "args", "text", "name",
+        "params", "session_id", "force", "subject"}) {
+    bad = launch();
+    bad[key] = "bad";
+    CHECK(rpc(api, c, bad).error == "invalid");
+  }
+  bad = launch();
+  bad["request_id"] = "stale";
+  bad["epoch"] = "122";
+  CHECK(rpc(api, c, bad).error == "stale_target");
+  bad["request_id"] = "missing";
+  bad["epoch"] = "123";
+  bad["tab_id"] = "4";
+  CHECK(rpc(api, c, bad).error == "stale_target");
+  bad["request_id"] = "profile";
+  bad["profile_id"] = "shell";
+  CHECK(rpc(api, c, bad).error == "permission_denied");
+  CHECK(!launches);
+  auto first = rpc(api, c, launch());
+  CHECK(first.error.empty() && first.payload["status"] == "launched" &&
+        first.payload["session_id"] == "11");
+  auto retry = launch();
+  retry["id"] = "rpc-3";
+  retry["space_id"] = uint64_t(1);
+  CHECK(rpc(api, c, retry).payload == first.payload);
+  CHECK(rpc(api, c, lookup("L-1")).payload == first.payload);
+  CHECK(rpc(api, other, lookup("L-1")).error == "request_unknown");
+  retry["tab_id"] = "4";
+  CHECK(rpc(api, c, retry).error == "request_conflict");
+  CHECK(launches == 1);
+  auto &d = api.directory;
+  CHECK(d.find(11)->owner != c.principal);
+  auto req = message(d, 11, "M-1");
+  CHECK(rpc(api, other, req).error == "permission_denied");
+  auto stale = req;
+  stale["request_id"] = "wrong-ref";
+  stale["session_ref"] = "old";
+  CHECK(rpc(api, c, stale).error == "stale_target");
+  stale = req;
+  stale["request_id"] = "L-1";
+  CHECK(rpc(api, c, stale).error == "request_conflict");
+  for (auto key : {"name", "input", "bytes", "submit", "key", "argv", "force",
+                   "prompt_id", "params", "safe"}) {
+    bad = req;
+    bad[key] = true;
+    CHECK(rpc(api, c, bad).error == "invalid");
+  }
+  CHECK(!messages);
+  auto delivered = rpc(api, c, req);
+  CHECK(delivered.payload["status"] == "submitted");
+  CHECK(rpc(api, c, req).payload == delivered.payload && messages == 1);
+  auto changed = req;
+  changed["text"] = "Different message";
+  CHECK(rpc(api, c, changed).error == "request_conflict");
+  CHECK(rpc(api, c, message(d, 7, "existing")).error == "permission_denied");
+  CHECK(rpc(api, other, message(d, 7, "wild")).error == "permission_denied");
+  other.allowed_session_ids = {7};
+  other.allowed_space_ids = {2};
+  CHECK(rpc(api, other, message(d, 7, "space")).error == "permission_denied");
+  other.allowed_space_ids = {1};
+  CHECK(rpc(api, other, launch()).error == "permission_denied");
+  CHECK(rpc(api, other, message(d, 7, "opt-in")).payload["status"] ==
+        "submitted");
+  other.expires_at_ms = 10;
+  CHECK(rpc(api, other, message(d, 7, "expired")).error == "permission_denied");
+  CHECK(messages == 2);
+  for (auto state : {AgentState::Working, AgentState::Unknown,
+                     AgentState::Blocked, AgentState::Exited}) {
+    d.status(signal(state, 11), true);
+    auto msg = message(d, 11, "busy-" + std::to_string(int(state)));
+    CHECK(rpc(api, c, msg).error == "not_ready");
+    d.status(signal(AgentState::Idle, 11), true);
+    CHECK(rpc(api, c, msg).error == "not_ready");
+    CHECK(rpc(api, c, lookup(msg.at("request_id").get<std::string>()))
+              .payload["status"] == "rejected");
+  }
+  d.event(PromptOpened{DaemonId{1}, SessionId{11}, 5, 9, "secret", {}});
+  CHECK(rpc(api, c, message(d, 11, "prompt")).error == "not_ready");
+  d.event(PromptResult{5, 9, "cancelled", 0});
+  CHECK(messages == 2);
+  delivery = AgentBackend::Submission::Uncertain;
+  auto lost = message(d, 11, "maybe");
+  CHECK(rpc(api, c, lost).payload["status"] == "uncertain");
+  CHECK(rpc(api, c, lost).payload["status"] == "uncertain" && messages == 3);
+  d.status({SessionId{11}, AgentState::Idle, "hook", "", "codex", "replaced"},
+           true);
+  CHECK(d.find(11)->owner.empty());
+  CHECK(rpc(api, c, message(d, 11, "moved")).error == "permission_denied");
+  AgentApi restarted("node", "issuer", 2, 124, t.dir, b);
+  CHECK(rpc(restarted, c, req).payload == delivered.payload);
+  CHECK(rpc(restarted, c, launch()).payload == first.payload);
+  CHECK(rpc(restarted, c, lookup("maybe")).payload["status"] == "uncertain");
+  CHECK(rpc(restarted, c, changed).error == "request_conflict");
+  CHECK(launches == 1 && messages == 3);
+  for (auto &e : fs::directory_iterator(t.dir / "agent-requests")) {
+    std::ifstream in(e.path());
+    std::string data{std::istreambuf_iterator<char>(in), {}};
+    CHECK(data.find("SECRET") == std::string::npos);
+    CHECK(data.find("credential-") == std::string::npos);
+    CHECK(data.find("same label") == std::string::npos);
+  }
+}
+
+void fleet_and_disconnect() {
+  Temp a, b;
+  b.policy();
+  auto c = caller("credential", Scope::AgentScopes | Scope::FleetRoute);
+  auto local = c;
+  c.allowed_hosts = {"remote"};
+  int routed = 0, launched = 0, submitted = 0;
+  bool drop = false;
+  auto target_ws = fixture_workspace();
+  AgentApi *dest = nullptr;
+  AgentBackend remote;
+  remote.wall_now_ms = [] { return 10; };
+  remote.launch = [&](const AgentProfile &, uint64_t, uint64_t, auto done) {
+    ++launched;
+    target_ws.tabs[0].nodes.emplace_back().session_id = SessionId{20};
+    dest->directory.workspace(target_ws);
+    dest->directory.status(signal(AgentState::Idle, 20), true);
+    done(20);
+  };
+  remote.message = [&](const AgentSession &s, const std::string &, auto done) {
+    CHECK(s.id == 20 || s.id == 7);
+    ++submitted;
+    done(AgentBackend::Submission::Submitted);
+  };
+  AgentApi target("different-local-label", "other-issuer", 2, 123, b.dir,
+                  remote);
+  dest = &target;
+  target.directory.workspace(target_ws);
+  target.directory.status(signal(AgentState::Idle), true);
+  target.directory.status(signal(AgentState::Idle, 8), true);
+  AgentBackend hub;
+  hub.wall_now_ms = [] { return 5; };
+  hub.route = [&](AgentRpc q, auto respond) {
+    CHECK(q.host == "remote");
+    CHECK(q.subject.size() == 64);
+    CHECK(q.request.find("credential") == std::string::npos);
+    CHECK(!(q.scopes & ~Scope::AgentScopes));
+    ++routed;
+    auto frame = encode({{17}, q});
+    auto packet = decode(std::span(frame).subspan(4));
+    target.accept(std::get<AgentRpc>(packet.message), [&](Message m) {
+      if (drop)
+        respond(ErrorResponse{ErrorCode::Io, "lost reply"});
+      else {
+        auto bytes = encode({{17}, m});
+        respond(decode(std::span(bytes).subspan(4)).message);
+      }
+    });
+  };
+  AgentApi api("hub", "origin", 1, 17, a.dir, hub);
+  auto req = launch();
+  CHECK(rpc(api, c, req).error == "permission_denied");
+  req["host"] = "remote";
+  auto missing = c;
+  missing.scopes &= ~Scope::FleetRoute;
+  CHECK(rpc(api, missing, req).error == "permission_denied");
+  CHECK(!routed && !launched);
+  auto snap = snapshot();
+  snap["host"] = "remote";
+  auto narrow = c;
+  narrow.allowed_space_ids = {1};
+  narrow.allowed_session_ids = {7};
+  auto view = rpc(api, narrow, snap).payload;
+  CHECK(view["sessions"].size() == 1 &&
+        view["sessions"][0]["session_id"] == "7");
+  CHECK(view["profiles"].empty() && view["spaces"].size() == 1);
+  CHECK(view["daemon_id"] == "2" && view["host"] == "remote");
+  auto after = view["cursor"];
+  target.directory.status(signal(AgentState::Working, 8), false);
+  auto page = rpc(api, narrow,
+                  {{"type", "agent.watch"},
+                   {"host", "remote"},
+                   {"id", "w"},
+                   {"epoch", "123"},
+                   {"after", after}});
+  CHECK(page.error.empty() && page.payload["events"].empty());
+  CHECK(page.payload["cursor"] != after);
+  auto launched_result = rpc(api, c, req);
+  CHECK(launched_result.payload["status"] == "launched");
+  CHECK(rpc(api, c, req).payload == launched_result.payload && launched == 1);
+  CHECK(rpc(api, local, launch()).error == "request_conflict");
+  auto existing = message(target.directory, 7, "opted");
+  existing["host"] = "remote";
+  CHECK(rpc(api, narrow, existing).payload["status"] == "submitted");
+  auto m = message(target.directory, 20, "M-2");
+  m["host"] = "remote";
+  // Even the same token ID entering on the target is not the hub credential.
+  auto direct = m;
+  direct.erase("host");
+  CHECK(rpc(target, local, direct).error == "permission_denied");
+  drop = true;
+  CHECK(rpc(api, c, m).payload["status"] == "uncertain");
+  int before = routed;
+  CHECK(rpc(api, c, m).payload["status"] == "uncertain");
+  CHECK(before == routed && submitted == 2);
+  auto query = lookup("M-2");
+  query["host"] = "remote";
+  CHECK(rpc(api, c, query).payload["status"] == "uncertain");
+  drop = false;
+  CHECK(rpc(api, c, query).payload["status"] == "submitted" && submitted == 2);
+  auto expired = c;
+  expired.expires_at_ms = 8;
+  CHECK(rpc(api, expired, snap).error == "permission_denied");
+}
+
+void in_flight() {
+  Temp t;
+  t.policy();
+  auto c = caller("credential");
+  int actions = 0;
+  AgentBackend b;
+  std::function<void(uint64_t)> finish;
+  b.launch = [&](const AgentProfile &, uint64_t, uint64_t, auto callback) {
+    ++actions;
+    finish = std::move(callback);
+  };
+  AgentApi api("node", "issuer", 1, 123, t.dir, b);
+  auto ws = fixture_workspace();
+  api.directory.workspace(ws);
+  int replies = 0;
+  api.call(c, launch(), [&](AgentResult r) {
+    ++replies;
+    CHECK(r.payload["status"] == "launched");
+  });
+  CHECK(actions == 1 && replies == 0 && finish);
+  CHECK(rpc(api, c, launch()).payload["status"] == "uncertain");
+  CHECK(rpc(api, c, lookup("L-1")).payload["status"] == "uncertain");
+  AgentApi recovery("node", "issuer", 2, 124, t.dir, b);
+  CHECK(rpc(recovery, c, launch()).payload["status"] == "uncertain");
+  CHECK(actions == 1 && replies == 0);
+  api.directory.status(signal(AgentState::Idle, 7), true);
+  finish(7);
+  CHECK(replies == 1);
+  CHECK(rpc(api, c, launch()).payload["status"] == "launched");
+}
+
 } // namespace
 
 int main() {
@@ -206,6 +585,10 @@ int main() {
     metadata_is_read_only();
     agent_scope_matrix();
     observations();
+    policy_and_text();
+    actions();
+    fleet_and_disconnect();
+    in_flight();
     std::cout << "agent_api_tests passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

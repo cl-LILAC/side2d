@@ -97,6 +97,16 @@ constexpr auto build_message_table() {
   set.template operator()<TerminalRename>(
       "TerminalRename", OpKind::IdempotentWrite, Scope::WorkspaceWrite, true);
 
+  // A fleet tunnel and the internal RPC may only originate from a fully
+  // trusted local peer, never from a client holding fleet:route alone.
+  set.template operator()<AgentRpc>("AgentRpc", OpKind::NonIdempotentWrite,
+                                    Scope::All, true);
+  set.template operator()<AgentRpcResult>("AgentRpcResult", OpKind::Read,
+                                          Scope::All, false);
+  set.template operator()<AgentSubmit>("AgentSubmit", OpKind::NonIdempotentWrite,
+                                       Scope::All, false);
+  set.template operator()<AgentTurnReport>("AgentTurnReport",
+      OpKind::IdempotentWrite, Scope::TermWrite, true);
   // Agent status
   set.template operator()<AgentReport>("AgentReport", OpKind::IdempotentWrite,
                                        Scope::TermWrite, true);
@@ -310,7 +320,7 @@ constexpr auto build_message_table() {
   set.template operator()<FleetPeerUpdated>("FleetPeerUpdated", OpKind::Read,
                                             Scope::All, false);
   set.template operator()<FleetBind>("FleetBind", OpKind::Read,
-                                     Scope::FleetRoute, true);
+                                     Scope::All, true);
 
   // MCP & Admin
   set.template operator()<DaemonReload>("DaemonReload", OpKind::Admin,
@@ -329,7 +339,7 @@ constexpr auto build_message_table() {
 
 constexpr auto kMessageTable = build_message_table();
 
-static_assert(std::variant_size_v<Message> == 138,
+static_assert(std::variant_size_v<Message> == 142,
               "update daemon/ops.cpp message classification table when adding "
               "new Message alternatives");
 

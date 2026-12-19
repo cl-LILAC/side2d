@@ -36,6 +36,8 @@ enum WireCap : uint64_t {
   WireCapTabUpdateIfRevision = 1ULL << 8,
   WireCapTerminalSendSignal = 1ULL << 9,
   WireCapWorkspaceEdits = 1ULL << 10,
+  WireCapAgentV1 = 1ULL << 11,
+  WireCapAgentSubmit = 1ULL << 12, // holder only
 };
 constexpr size_t max_frame = 16 * 1024 * 1024;
 using Bytes = std::vector<uint8_t>;
@@ -1070,6 +1072,31 @@ struct AuthenticateToken {
   std::string token;
   FIELDS(token)
 };
+// Negotiated additions. A trusted hub forwards a single validated operation
+// and its narrowed grants. There is no bearer secret or nested routing.
+struct AgentRpc {
+  std::string subject, host;
+  uint64_t scopes{}, expires_at_ms{};
+  std::vector<uint64_t> spaces, sessions;
+  std::string request;
+  FIELDS(subject, host, scopes, expires_at_ms, spaces, sessions, request)
+};
+struct AgentRpcResult {
+  std::string error, payload;
+  FIELDS(error, payload)
+};
+struct AgentTurnReport {
+  AgentReport report;
+  std::string round_id, outcome;
+  FIELDS(report, round_id, outcome)
+};
+// Internal daemon-to-holder operation. Never a client API.
+struct AgentSubmit {
+  SessionId session_id;
+  Generation generation;
+  std::string harness, external_session_id, text;
+  FIELDS(session_id, generation, harness, external_session_id, text)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -1104,7 +1131,8 @@ using Message = std::variant<
     FleetPeerRemove, FleetPeerReconnect, FleetPeerUpdated, FleetBind,
     ImageFetch, ImageData, TerminalRename, TerminalLifecycleEvent,
     AuthenticateToken, TabUpdateIfRevision, TerminalSendSignal,
-    TabAddShellIfRevision, TabCloseIfRevision, SpaceUpdateIfRevision>;
+    TabAddShellIfRevision, TabCloseIfRevision, SpaceUpdateIfRevision,
+    AgentRpc, AgentRpcResult, AgentTurnReport, AgentSubmit>;
 struct Packet {
   RequestId request_id;
   Message message;

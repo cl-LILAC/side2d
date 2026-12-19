@@ -49,7 +49,7 @@ static_assert(WireCapTerminalSendSignal == (1ULL << 9));
 static_assert(WireCapWorkspaceEdits == (1ULL << 10));
 
 // --- Freeze every existing Message variant ordinal (0..133) ---
-static_assert(std::variant_size_v<Message> >= 138,
+static_assert(std::variant_size_v<Message> >= 142,
               "existing Message alternatives must never be removed");
 static_assert(variant_index<Hello, Message>() == 0);
 static_assert(variant_index<Welcome, Message>() == 1);
@@ -189,6 +189,10 @@ static_assert(variant_index<TerminalSendSignal, Message>() == 134);
 static_assert(variant_index<TabAddShellIfRevision, Message>() == 135);
 static_assert(variant_index<TabCloseIfRevision, Message>() == 136);
 static_assert(variant_index<SpaceUpdateIfRevision, Message>() == 137);
+static_assert(variant_index<AgentRpc, Message>() == 138);
+static_assert(variant_index<AgentRpcResult, Message>() == 139);
+static_assert(variant_index<AgentTurnReport, Message>() == 140);
+static_assert(variant_index<AgentSubmit, Message>() == 141);
 
 int g_failures = 0;
 

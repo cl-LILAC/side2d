@@ -885,7 +885,7 @@ struct FleetMesh::Impl {
           uint64_t want_caps = WireCapCompactFrames | WireCapEventReplay |
                                WireCapTranscriptPush | WireCapHeartbeat |
                                WireCapLifecycleEvents | WireCapTabUpdateIfRevision |
-                               WireCapTerminalSendSignal | WireCapWorkspaceEdits;
+                               WireCapTerminalSendSignal | WireCapWorkspaceEdits | WireCapAgentV1;
           send_internal(p, ClientNegotiate{want_caps, 0, 0, 0},
                         InflightKind::Handshake);
         } else {
@@ -1788,6 +1788,9 @@ struct FleetMesh::Impl {
     if (p->phase != Phase::Connected ||
         p->info.state != FleetPeerState::Connected)
       throw Problem(ErrorCode::Io, "fleet host not connected: " + p->info.id);
+    if (std::holds_alternative<AgentRpc>(msg) &&
+        (p->info.id != host || !(p->info.capabilities & WireCapAgentV1)))
+      throw Problem(ErrorCode::Version, "exact peer lacks agent.v1");
     if ((std::holds_alternative<TabAddShellIfRevision>(msg) ||
          std::holds_alternative<SpaceUpdateIfRevision>(msg) ||
          std::holds_alternative<TabCloseIfRevision>(msg)) &&
