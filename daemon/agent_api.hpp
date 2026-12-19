@@ -15,6 +15,8 @@ using AgentReply = std::function<void(AgentResult)>;
 // No generic dispatch capability is exposed to the action controller. These
 // operations are only installed by the owning daemon, or by test doubles.
 struct AgentBackend {
+  // May only be raised before forwarding a create request to a PTY owner.
+  struct UnavailableProfile {};
   // A nonzero ID means the process and pane were both registered. Zero is
   // indeterminate (e.g. a holder started but its handshake was lost).
   std::function<void(const AgentProfile &, uint64_t space, uint64_t tab,

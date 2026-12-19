@@ -1029,7 +1029,8 @@ class Server {
     return true;
   }
   AgentStatusUpdate publish_agent(HeldTerminal &t,
-                                  bool only_if_changed = false) {
+                                  bool only_if_changed = false,
+                                  const AgentTurnReport *turn = nullptr) {
     auto ag = resolved_status(t);
     auto sid = t.summary.session_id;
     auto &probe = probes[sid];
@@ -1082,7 +1083,10 @@ class Server {
       bool ready = ag.state == AgentState::Idle && probe.direct &&
                    probe.process.harness == ag.harness && t.supports_submit() &&
                    t.fd.fd >= 0 && empty_agent_prompt(t.current_screen(), ag.harness);
-      agents->directory.status(ag, ready);
+      if (turn && matches_report(ag, turn->report))
+        agents->directory.status(ag, ready, turn->round_id, turn->outcome);
+      else
+        agents->directory.status(ag, ready);
     }
     bool status_changed = !probe.has_published_status ||
                           ag.state != probe.published_state ||
@@ -1201,11 +1205,8 @@ class Server {
     // Preserve rapid transitions even when a single socket read or PTY
     // buffer contains a whole round. The legacy UI still gets its last state.
     if (agents)
-      for (const auto &a : res.transitions) {
-        agents->directory.status(a.status, false);
-        if (!a.round_id.empty())
-          agents->directory.report(a.status, a.round_id, a.outcome);
-      }
+      for (const auto &a : res.transitions)
+        agents->directory.status(a.status, false, a.round_id, a.outcome);
     if (res.agent_updated)
       publish_agent(t);
     else if (res.frame_updated && t.is_held())
@@ -1499,10 +1500,7 @@ class Server {
         return true;
       auto &t = term(a.session_id);
       t.apply_agent_report(a);
-      auto status = publish_agent(t);
-      if (matches_report(status, a))
-        agents->directory.report(status, r->round_id, r->outcome);
-      respond(std::move(status));
+      respond(publish_agent(t, false, r));
       return true;
     }
     if (auto *r = std::get_if<AgentReport>(&message)) {
@@ -1543,7 +1541,10 @@ class Server {
     // Policy and executable are local to this daemon. No fallback shell,
     // workspace-provided command, client arguments, or cwd inheritance.
     (void)agent_tab(space, tab);
-    auto exe = fs::canonical(p.executable);
+    std::error_code ec;
+    auto exe = fs::canonical(p.executable, ec);
+    if (ec)
+      throw AgentBackend::UnavailableProfile{};
     struct stat st{};
     std::array<char, 4> magic{};
     Fd bin(open(exe.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW));
@@ -1553,8 +1554,8 @@ class Server {
         (st.st_mode & (0022 | S_ISUID | S_ISGID)) || access(exe.c_str(), X_OK) ||
         read(bin.fd, magic.data(), magic.size()) != 4 ||
         std::string_view(magic.data(), magic.size()) != "\177ELF" ||
-        !fs::is_directory(p.cwd) || access(p.cwd.c_str(), X_OK))
-      throw Problem(ErrorCode::Invalid, "agent executable unavailable");
+        !fs::is_directory(p.cwd, ec) || access(p.cwd.c_str(), X_OK))
+      throw AgentBackend::UnavailableProfile{};
 
     auto place = [this, space, tab, p, done](Message reply) {
       auto *created = std::get_if<TerminalCreated>(&reply);

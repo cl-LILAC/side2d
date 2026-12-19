@@ -212,7 +212,9 @@ void AgentDirectory::event(const Message &msg) {
   }
 }
 
-void AgentDirectory::status(const AgentStatusUpdate &a, bool ready) {
+void AgentDirectory::status(const AgentStatusUpdate &a, bool ready,
+                            const std::string &round_id,
+                            const std::string &outcome) {
   auto &s = ensure(a.session_id.value);
   if (!s.alive)
     return;
@@ -234,36 +236,25 @@ void AgentDirectory::status(const AgentStatusUpdate &a, bool ready) {
   // completion. Idle ends an observed round without inventing an outcome.
   if (a.state == AgentState::Idle || a.state == AgentState::Exited)
     s.active = false;
-  if (s != before)
-    publish("updated", s);
-}
-
-void AgentDirectory::report(const AgentStatusUpdate &a,
-                            const std::string &round_id,
-                            const std::string &outcome) {
-  auto it = sessions.find(a.session_id.value);
-  if (it == sessions.end() || !it->second.alive || round_id.empty() ||
-      round_id.size() > 128)
-    return;
-  auto &s = it->second;
-  if (a.state != s.state || a.harness != s.harness ||
-      a.external_session_id != s.external)
-    return;
-  auto before = s;
-  if (s.reported_round != round_id) {
-    if (!s.reported_round.empty()) {
-      if (a.state != AgentState::Working)
-        return; // a delayed end for a different round
-      begin(s);
-    } else if (s.round.empty()) {
-      begin(s);
-      s.active = a.state != AgentState::Idle && a.state != AgentState::Exited;
+  // Publish a single coherent transition when the hook supplies its round
+  // and outcome. A delayed end for a different round cannot complete this one.
+  if (!round_id.empty() && round_id.size() <= 128 && a.harness == s.harness &&
+      a.external_session_id == s.external) {
+    if (s.reported_round != round_id) {
+      if (!s.reported_round.empty() && a.state == AgentState::Working)
+        begin(s);
+      if (s.round.empty()) {
+        begin(s);
+        s.active = a.state != AgentState::Idle && a.state != AgentState::Exited;
+      }
+      if (s.reported_round.empty())
+        s.reported_round = round_id;
     }
-    s.reported_round = round_id;
+    if (s.reported_round == round_id && !s.active && s.outcome.empty() &&
+        (outcome == "completed" || outcome == "failed" ||
+         outcome == "cancelled"))
+      s.outcome = outcome;
   }
-  if (!s.active && s.outcome.empty() &&
-      (outcome == "completed" || outcome == "failed" || outcome == "cancelled"))
-    s.outcome = outcome;
   if (s != before)
     publish("updated", s);
 }

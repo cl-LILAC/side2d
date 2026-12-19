@@ -93,6 +93,30 @@ Json receipt(const Json &req) {
   return r;
 }
 
+// Only an acknowledgement for this exact reservation can settle it. Store
+// a projection, never an arbitrary peer response or a message body.
+Json reconcile(const Json &saved, const Json &payload) {
+  try {
+    for (const auto &[k, v] : saved.items())
+      if (k != "status" && (!payload.contains(k) || payload.at(k) != v))
+        return saved;
+    auto result = saved;
+    const auto &status = payload.at("status");
+    if (status == "launched" && saved.at("method") == "agent.launch") {
+      result["session_id"] = to_string(number(payload, "session_id"));
+      result["session_ref"] = field(payload, "session_ref");
+    } else if (status == "rejected") {
+      result["error"] = field(payload, "error", 64);
+    } else if (status != "submitted" || saved.at("method") != "agent.message") {
+      return saved;
+    }
+    result["status"] = status;
+    return result;
+  } catch (const std::exception &) {
+    return saved;
+  }
+}
+
 AgentResult replay(const Json &r, bool lookup) {
   if (!lookup && r.contains("error"))
     return {r.at("error").get<string>()};
@@ -202,13 +226,27 @@ void AgentApi::dispatch(const AgentActor &actor, const Json &req, bool remote,
         // with a read, never by forwarding a second launch or message.
         if (!lookup || !remote || r.at("status") != "uncertain")
           return reply(replay(r, lookup));
-        return forward(actor, req, [reply, saved = r](AgentResult res) {
-          if (!res.error.empty() ||
-              !res.payload.contains("request_id") ||
-              res.payload.at("request_id") != saved.at("request_id"))
-            return reply({{}, saved});
-          reply(std::move(res));
-        });
+        auto digest = old->at("digest").get<string>();
+        return forward(
+            actor, req, [this, key, digest, reply, saved = r](AgentResult res) {
+              auto final =
+                  res.error.empty() ? reconcile(saved, res.payload) : saved;
+              if (final != saved) {
+                try {
+                  // Concurrent reads and a late action reply can race. Never
+                  // replace an already settled receipt.
+                  auto latest = ledger->lookup(key);
+                  if (!latest || latest->at("digest") != digest)
+                    return reply({{}, saved});
+                  if (latest->at("receipt").at("status") != "uncertain")
+                    return reply(replay(latest->at("receipt"), true));
+                  ledger->finish(key, {{"digest", digest}, {"receipt", final}});
+                } catch (const std::exception &) {
+                  return reply({{}, saved});
+                }
+              }
+              reply({{}, final});
+            });
       }
       if (lookup)
         return reply({"request_unknown"});
@@ -221,13 +259,16 @@ void AgentApi::dispatch(const AgentActor &actor, const Json &req, bool remote,
           final["status"] = "rejected";
           final["error"] = result.error;
         } else {
-          // Do not persist response bodies, user text, tokens, or diagnostics.
-          for (auto name : {"session_id", "session_ref", "status"})
-            if (result.payload.contains(name))
-              final[name] = result.payload.at(name);
+          final = reconcile(initial, result.payload);
         }
         try {
-          ledger->finish(key, {{"digest", fingerprint}, {"receipt", final}});
+          auto latest = ledger->lookup(key);
+          if (!latest || latest->at("digest") != fingerprint)
+            return reply({{}, initial});
+          if (latest->at("receipt").at("status") != "uncertain")
+            return reply(replay(latest->at("receipt"), false));
+          if (final != initial)
+            ledger->finish(key, {{"digest", fingerprint}, {"receipt", final}});
         } catch (const std::exception &) {
           return reply({{}, initial});
         }
@@ -244,6 +285,8 @@ void AgentApi::dispatch(const AgentActor &actor, const Json &req, bool remote,
       forward(actor, req, complete);
     else
       target(actor, req, complete);
+  } catch (const AgentBackend::UnavailableProfile &) {
+    complete({"profile_unavailable"});
   } catch (const std::exception &) {
     // Any exception after dispatch may have followed a side effect.
     if (action(req))

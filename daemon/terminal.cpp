@@ -366,7 +366,7 @@ Row Terminal::read_render_row(uint32_t y) {
 }
 void Terminal::feed(std::span<const uint8_t> bytes) {
   for (const auto &rep : osc7501.feed(summary.session_id, bytes)) {
-    agent_status.apply_report(rep);
+    apply_agent_report(rep);
     if (agent_status.take_changed())
       osc_updates.push_back(agent_status.status());
   }
@@ -552,8 +552,9 @@ void Terminal::submit_agent(const AgentSubmit &req) {
   auto size = write(master.fd, payload.data(), payload.size());
   if (size <= 0)
     refuse();
+  // The round latch guards this write. Keep last_input exclusively for
+  // unobserved ordinary input: an entire OSC round may produce no new frame.
   submitted_agent_message = true;
-  last_input = summary.generation;
   if (size_t(size) != payload.size())
     throw Problem(ErrorCode::Io, "partial agent submission");
 }

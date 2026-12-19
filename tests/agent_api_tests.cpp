@@ -78,7 +78,7 @@ void agent_scope_matrix() {
         "tab.add_shell",       "tab.create",           "prompt.list",
         "prompt.answer",       "buffer.get",           "transcript.subscribe",
         "image.fetch",         "token.issue",          "mesh.join",
-        "fleet.status"})
+        "fleet.status",        "image.upload"})
     CHECK(denied([&] { authorize_ws_v2_method(c, m); }));
   c.allowed_session_ids = {7};
   CHECK(denied([&] { authorize_ws_v2_method(c, "agent.message", true); }));
@@ -148,13 +148,13 @@ void observations() {
   d.status(signal(AgentState::Blocked), false);
   d.status(signal(AgentState::Unknown), false);
   d.status(signal(AgentState::Working), false);
-  d.report(signal(AgentState::Working), "SECRET turn", "");
+  d.status(signal(AgentState::Working), false, "SECRET turn", "");
   CHECK(d.find(7)->round == round.get<std::string>());
   d.status(signal(AgentState::Idle), true);
   CHECK(d.find(7)->outcome.empty());
-  d.report(signal(AgentState::Idle), "wrong", "completed");
+  d.status(signal(AgentState::Idle), true, "wrong", "completed");
   CHECK(d.find(7)->outcome.empty());
-  d.report(signal(AgentState::Idle), "SECRET turn", "failed");
+  d.status(signal(AgentState::Idle), true, "SECRET turn", "failed");
   d.status(signal(AgentState::Working), false);
   auto page = d.watch(a, 123, after);
   CHECK(page == d.watch(a, 123, after));
@@ -449,7 +449,7 @@ void fleet_and_disconnect() {
   auto local = c;
   c.allowed_hosts = {"remote"};
   int routed = 0, launched = 0, submitted = 0;
-  bool drop = false;
+  bool drop = false, mismatch = false;
   auto target_ws = fixture_workspace();
   AgentApi *dest = nullptr;
   AgentBackend remote;
@@ -486,6 +486,12 @@ void fleet_and_disconnect() {
       if (drop)
         respond(ErrorResponse{ErrorCode::Io, "lost reply"});
       else {
+        if (mismatch) {
+          auto &result = std::get<AgentRpcResult>(m);
+          auto wrong = Json::parse(result.payload);
+          wrong["session_ref"] = "another.session";
+          result.payload = wrong.dump();
+        }
         auto bytes = encode({{17}, m});
         respond(decode(std::span(bytes).subspan(4)).message);
       }
@@ -541,7 +547,17 @@ void fleet_and_disconnect() {
   query["host"] = "remote";
   CHECK(rpc(api, c, query).payload["status"] == "uncertain");
   drop = false;
+  mismatch = true;
+  CHECK(rpc(api, c, query).payload["status"] == "uncertain");
+  mismatch = false;
   CHECK(rpc(api, c, query).payload["status"] == "submitted" && submitted == 2);
+  before = routed;
+  drop = true;
+  AgentApi restarted("hub", "origin", 3, 42, a.dir, hub);
+  CHECK(rpc(restarted, c, query).payload["status"] == "submitted");
+  CHECK(rpc(restarted, c, m).payload["status"] == "submitted");
+  CHECK(before == routed && submitted == 2);
+  drop = false;
   auto expired = c;
   expired.expires_at_ms = 8;
   CHECK(rpc(api, expired, snap).error == "permission_denied");

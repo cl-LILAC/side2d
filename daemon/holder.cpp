@@ -1310,8 +1310,14 @@ HeldTerminal::PumpResult HeldTerminal::drain_pushes() {
       agent_status_ = *ag;
       res.agent_updated = true;
       if (auto *turn = std::get_if<AgentTurnReport>(&it->second.req);
-          turn && matches_report(*ag, turn->report))
+          turn && matches_report(*ag, turn->report)) {
+        // An old holder sends an ordinary status push before the reply.
+        // Enrich only that adjacent, as-yet unpublished transition.
+        if (!res.transitions.empty() && res.transitions.back().round_id.empty() &&
+            matches_report(res.transitions.back().status, turn->report))
+          res.transitions.pop_back();
         res.transitions.push_back({*ag, turn->round_id, turn->outcome});
+      }
     }
     pending_rpcs_.erase(it);
     if (reply)

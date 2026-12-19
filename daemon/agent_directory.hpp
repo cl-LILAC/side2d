@@ -79,9 +79,9 @@ public:
   uint64_t generation() const { return epoch; }
   void workspace(const WorkspaceState &ws);
   void event(const Message &msg);
-  void status(const AgentStatusUpdate &a, bool ready);
-  void report(const AgentStatusUpdate &a, const std::string &round_id,
-              const std::string &outcome);
+  void status(const AgentStatusUpdate &a, bool ready,
+              const std::string &round_id = {},
+              const std::string &outcome = {});
   void owned(uint64_t id, const std::string &subject,
              const std::string &harness);
   const AgentSession *find(uint64_t id) const;

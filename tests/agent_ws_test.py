@@ -145,7 +145,7 @@ def exercise(exe, root, fixture, *, held=False, routed=False, draft=False):
         for op in ("terminal.clear_flags", "terminal.attach", "terminal.input", "terminal.key",
                    "terminal.paste", "terminal.list", "terminal.create", "terminal.close",
                    "tab.add_shell", "tab.create", "space.create", "workspace.get", "prompt.answer",
-                   "prompt.list", "transcript.subscribe", "image.fetch", "buffer.get", "agent.list"):
+                   "prompt.list", "transcript.subscribe", "image.fetch", "image.upload", "buffer.get", "agent.list"):
             denied(ws, op, **args)
         if routed:
             denied(ws, "agent.snapshot", "invalid", host="Peer Two")
@@ -166,6 +166,13 @@ def exercise(exe, root, fixture, *, held=False, routed=False, draft=False):
         denied(ws, "agent.launch", "invalid", **launch, command="bad")
         denied(ws, "agent.launch", "invalid", **launch, argv=["bad"])
         denied(ws, "agent.launch", "invalid", **launch, cwd="/")
+        disabled = {**launch, "request_id": "disabled"}
+        (private / "codex").chmod(0o600)
+        denied(ws, "agent.launch", "profile_unavailable", **disabled)
+        (private / "codex").chmod(0o700)
+        denied(ws, "agent.launch", "profile_unavailable", **disabled)
+        rejection = ok(ws, "agent.request.get", request_id="disabled", **args)
+        assert rejection["status"] == "rejected" and rejection["error"] == "profile_unavailable"
         receipt = ok(ws, "agent.launch", **launch)
         assert receipt["status"] == "launched", receipt
         sid = receipt["session_id"]
@@ -246,6 +253,13 @@ def exercise(exe, root, fixture, *, held=False, routed=False, draft=False):
         assert events[-1]["outcome"] is None
         assert ok(observer, "agent.message", **send) == posted
         assert (private / "received").read_bytes() == expected
+        # A fast OSC-only round may complete without repainting the prompt.
+        # Its ordered transitions must unlock the next distinct confirmation.
+        wait(lambda: current()["can_message"])
+        another = {**send, "request_id": "send-002", "text": "Another round."}
+        assert ok(observer, "agent.message", **another)["status"] == "submitted"
+        expected += b"\x1b[200~Another round.\x1b[201~\r"
+        wait(lambda: (private / "received").read_bytes() == expected)
         assert not ws.events and not ws.binary_frames and not observer.events
         for file in (root / "state" / "agent-requests").iterdir():
             assert "SECRET" not in file.read_text()
