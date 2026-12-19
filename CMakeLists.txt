@@ -87,6 +87,10 @@ if(BUILD_TESTING)
   target_link_libraries(transcript_stream_tests PRIVATE side2_shared side2_json)
   add_test(NAME transcript_stream_tests COMMAND transcript_stream_tests "${PROJECT_SOURCE_DIR}/tests/fixtures/transcripts")
   set_tests_properties(transcript_stream_tests PROPERTIES TIMEOUT 20)
+  add_executable(agent_pty_fixture tests/agent_pty_fixture.cpp)
+  add_test(NAME agent_ws_test COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/agent_ws_test.py"
+           $<TARGET_FILE:side2d> $<TARGET_FILE:agent_pty_fixture>)
+  set_tests_properties(agent_ws_test PROPERTIES TIMEOUT 45 ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
   add_executable(agent_api_tests tests/agent_api_tests.cpp daemon/ops.cpp
     daemon/agent_directory.cpp daemon/agent_status.cpp daemon/agent_api.cpp
     daemon/agent_store.cpp daemon/config_store.cpp)
