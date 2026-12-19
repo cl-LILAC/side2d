@@ -31,6 +31,13 @@ struct Scope {
   static constexpr uint64_t AdminTokens    = 1ULL << 18;
   static constexpr uint64_t AdminMesh      = 1ULL << 19;
   static constexpr uint64_t AdminUpdate    = 1ULL << 20;
+  // Independent grants. In particular, launching is not permission to send.
+  static constexpr uint64_t AgentObserve   = 1ULL << 21;
+  static constexpr uint64_t AgentLaunch    = 1ULL << 22;
+  static constexpr uint64_t AgentOwned     = 1ULL << 23;
+  static constexpr uint64_t AgentGranted   = 1ULL << 24;
+  static constexpr uint64_t AgentActions   = AgentLaunch | AgentOwned | AgentGranted;
+  static constexpr uint64_t AgentScopes    = AgentObserve | AgentActions;
   static constexpr uint64_t V1LegacyAllowlist =
       WorkspaceRead | WorkspaceWrite | TermMeta | TermRead | TermWrite |
       TermSignal | TermLifecycle | TranscriptRead | PromptRead | PromptAnswer |
@@ -108,6 +115,9 @@ void enforce_resource(const CallerContext &ctx, std::string_view host,
 // Declarative classification tables (default-deny for unknown/server-only ops).
 const OpSpec &classify_message(const Message &msg);
 std::optional<OpSpec> classify_ws_v2_method(std::string_view method);
+
+// Only these operations may cross the dedicated, single-hop agent route.
+bool is_agent_method(std::string_view method);
 
 // Authorize a binary IPC Message or a side2.v2 JSON method against CallerContext.
 // Throws PermissionDenied on insufficient scope, or Problem(Invalid) for

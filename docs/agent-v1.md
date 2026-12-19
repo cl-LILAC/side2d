@@ -22,7 +22,7 @@ Use a separate snapshot and cursor for each host.
   round_id, outcome, owned, can_message`. Unknown round IDs/outcomes are
   null. Names are display metadata only. Profiles have `profile_id, label`.
 - `agent.watch` is a replayable poll from the exclusive cursor. Returns
-  `host, epoch, cursor, reset, events[]`. Apply ordered events by `cursor`,
+  `host, epoch, cursor, reset, more, events[]`. Apply ordered events by `cursor`,
   persist only after processing. On `reset:true` fetch a new snapshot and
   mark pending observations indeterminate. No inference of success from
   silence, a restart or an idle prompt.
@@ -41,6 +41,33 @@ Use a separate snapshot and cursor for each host.
   session creation, `submitted` local submission only. `uncertain` or a lost
   reply means do not send a second action automatically. No guarantee the
   agent read or completed a message.
+
+## Reading a round
+
+Each event has `cursor` and `kind`. Except for `workspace` (layout invalidation),
+it also has `session` using the same schema as a snapshot entry. Event kinds
+are `created`, `updated`, `detached`, `replaced`, `exited`, `removed` and
+`workspace`. Drain pages while `more` is true. Advance to the response cursor
+even if filtered events produce an empty page. A layout refresh must never
+skip intervening pages. Watch the exact tuple `(host, epoch, session_id,
+session_ref, round_id)`. A replacement or removal invalidates the old target.
+
+```json
+{"type":"response","id":"2","ok":true,"payload":{"host":"lab","epoch":"80","cursor":"10","reset":false,"more":false,"events":[{"cursor":"10","kind":"updated","session":{"space_id":"5","tab_id":"9","session_id":"140","session_ref":"80.1","name":"review","alive":true,"exit_status":null,"harness":"codex","state":"idle","needs_input":false,"round_id":"3","round_state":"ended","round_source":"reported","outcome":"completed","owned":true,"can_message":true}}]}}
+```
+
+- `state` is `working|idle|blocked|unknown|exited`. `needs_input` also covers
+  pending questions. `exit_status` is the terminal exit code when known.
+- `round_id` is a target-local opaque string, assigned when a round is
+  observed. `round_state` is `active|ended` and `round_source` is
+  `observed|reported`. All three are null without a known round.
+- `outcome` is `completed|failed|cancelled` only from a corresponding explicit
+  report. An ended round can have a null outcome. A later update can add an
+  outcome to the same round. Busy → unknown → busy retains the same identity.
+- `active_space_id`, space `active_tab_id` and tab `active_session_id` are
+  decimal strings or null. Unplaced sessions have null space/tab IDs.
+  `harness` is nullable. A snapshot's `can_message` is advisory and rechecked
+  on submission.
 
 These grants do not confer terminal, transcript, workspace mutation, prompt
 answer, administrative or general RPC access. Client confirmation UI is

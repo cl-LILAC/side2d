@@ -41,7 +41,7 @@ add_executable(side2d
   daemon/server.cpp daemon/store.cpp daemon/workspace_store.cpp
   daemon/config_store.cpp daemon/image_fetch.cpp daemon/reaper.cpp
   daemon/reboot_recovery.cpp
-  daemon/terminal.cpp daemon/agent_status.cpp
+  daemon/terminal.cpp daemon/agent_status.cpp daemon/agent_directory.cpp
   daemon/holder.cpp daemon/syntax.cpp daemon/search.cpp daemon/watcher.cpp
   daemon/transcript_watch.cpp daemon/transcript_parser.cpp daemon/fleet.cpp daemon/activity.cpp
   daemon/lsp.cpp daemon/mcp.cpp
@@ -86,7 +86,8 @@ if(BUILD_TESTING)
   target_link_libraries(transcript_stream_tests PRIVATE side2_shared side2_json)
   add_test(NAME transcript_stream_tests COMMAND transcript_stream_tests "${PROJECT_SOURCE_DIR}/tests/fixtures/transcripts")
   set_tests_properties(transcript_stream_tests PROPERTIES TIMEOUT 20)
-  add_executable(agent_api_tests tests/agent_api_tests.cpp daemon/ops.cpp)
+  add_executable(agent_api_tests tests/agent_api_tests.cpp daemon/ops.cpp
+    daemon/agent_directory.cpp daemon/agent_status.cpp)
   target_link_libraries(agent_api_tests PRIVATE side2_shared side2_json)
   add_test(NAME agent_api_tests COMMAND agent_api_tests)
   set_tests_properties(agent_api_tests PROPERTIES TIMEOUT 20)

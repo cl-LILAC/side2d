@@ -333,7 +333,7 @@ static_assert(std::variant_size_v<Message> == 138,
               "update daemon/ops.cpp message classification table when adding "
               "new Message alternatives");
 
-constexpr std::array<OpSpec, 62> kWsV2Methods{{
+constexpr std::array<OpSpec, 67> kWsV2Methods{{
     {"ping", OpKind::Read, Scope::None, true},
     {"resume", OpKind::Read, Scope::None, true},
     {"workspace.get", OpKind::Read, Scope::WorkspaceRead, true},
@@ -342,6 +342,12 @@ constexpr std::array<OpSpec, 62> kWsV2Methods{{
     {"space.select", OpKind::IdempotentWrite, Scope::WorkspaceWrite, true},
     {"tab.select", OpKind::IdempotentWrite, Scope::WorkspaceWrite, true},
     {"tab.update", OpKind::IdempotentWrite, Scope::WorkspaceWrite, true},
+    {"agent.snapshot", OpKind::Read, Scope::AgentObserve, true},
+    {"agent.watch", OpKind::Read, Scope::AgentObserve, true},
+    {"agent.launch", OpKind::Lifecycle, Scope::AgentLaunch, true},
+    // Minimum alternative grants are resolved by authorize_ws_v2_method.
+    {"agent.message", OpKind::NonIdempotentWrite, Scope::AgentOwned, true},
+    {"agent.request.get", OpKind::Read, Scope::AgentActions, true},
     {"agent.list", OpKind::Read, Scope::TermMeta, true},
     {"fleet.peer.upsert", OpKind::Admin, Scope::Admin, true},
     {"fleet.peer.remove", OpKind::Admin, Scope::Admin, true},
@@ -406,7 +412,11 @@ struct NamedScope {
   uint64_t bit;
 };
 
-constexpr std::array<NamedScope, 21> kScopeNames{{
+constexpr std::array<NamedScope, 25> kScopeNames{{
+    {"agent:observe", Scope::AgentObserve},
+    {"agent:launch", Scope::AgentLaunch},
+    {"agent:message:owned", Scope::AgentOwned},
+    {"agent:message:granted", Scope::AgentGranted},
     {"workspace:read", Scope::WorkspaceRead},
     {"workspace:write", Scope::WorkspaceWrite},
     {"term:meta", Scope::TermMeta},
@@ -631,6 +641,12 @@ const OpSpec &authorize_message(const CallerContext &ctx, const Message &msg) {
   return spec;
 }
 
+bool is_agent_method(std::string_view method) {
+  return method == "agent.snapshot" || method == "agent.watch" ||
+         method == "agent.launch" || method == "agent.message" ||
+         method == "agent.request.get";
+}
+
 OpSpec authorize_ws_v2_method(const CallerContext &ctx, std::string_view method,
                               bool remote_host) {
   if (ctx.v1_only) {
@@ -643,13 +659,24 @@ OpSpec authorize_ws_v2_method(const CallerContext &ctx, std::string_view method,
                   method == "terminal.input" || method == "terminal.key" ||
                   method == "terminal.resize" || method == "terminal.scrollback" ||
                   method == "terminal.list";
-    if (!direct || ctx.allowed_hosts.size() != 1 || !ctx.allowed_space_ids.empty())
+    // Agent RPCs carry both allowlists to the authoritative target. Numeric
+    // restrictions must still be pinned to exactly one peer by the issuer.
+    if (ctx.allowed_hosts.size() != 1 ||
+        (!is_agent_method(method) && (!direct || !ctx.allowed_space_ids.empty())))
       throw PermissionDenied("permission_denied: cannot establish peer resource ownership");
   }
   auto spec = classify_ws_v2_method(method);
   if (!spec || !spec->allowed_from_client) {
     throw PermissionDenied("permission_denied: unknown or disallowed method: " +
                            std::string(method));
+  }
+  if (method == "agent.message" || method == "agent.request.get") {
+    uint64_t alternatives = Scope::AgentOwned | Scope::AgentGranted;
+    if (method == "agent.request.get")
+      alternatives |= Scope::AgentLaunch;
+    spec->required_scopes = ctx.scopes & alternatives;
+    if (!spec->required_scopes)
+      throw PermissionDenied("permission_denied: missing agent action grant");
   }
   uint64_t need = spec->required_scopes;
   if (remote_host)
