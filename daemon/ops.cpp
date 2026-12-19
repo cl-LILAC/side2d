@@ -93,13 +93,13 @@ constexpr auto build_message_table() {
   set.template operator()<TerminalStatusUpdate>(
       "TerminalStatusUpdate", OpKind::Read, Scope::All, false);
   set.template operator()<TerminalClearFlags>(
-      "TerminalClearFlags", OpKind::IdempotentWrite, Scope::TermMeta, true);
+      "TerminalClearFlags", OpKind::IdempotentWrite, Scope::TermWrite, true);
   set.template operator()<TerminalRename>(
       "TerminalRename", OpKind::IdempotentWrite, Scope::WorkspaceWrite, true);
 
   // Agent status
   set.template operator()<AgentReport>("AgentReport", OpKind::IdempotentWrite,
-                                       Scope::TermMeta, true);
+                                       Scope::TermWrite, true);
   set.template operator()<AgentStatusUpdate>("AgentStatusUpdate", OpKind::Read,
                                              Scope::All, false);
   set.template operator()<AgentStatusList>("AgentStatusList", OpKind::Read,
@@ -374,7 +374,7 @@ constexpr std::array<OpSpec, 62> kWsV2Methods{{
     {"terminal.signal", OpKind::NonIdempotentWrite, Scope::TermSignal, true},
     {"terminal.rename", OpKind::IdempotentWrite, Scope::WorkspaceWrite, true},
     {"terminal.close", OpKind::Lifecycle, Scope::TermLifecycle, true},
-    {"terminal.clear_flags", OpKind::IdempotentWrite, Scope::TermMeta, true},
+    {"terminal.clear_flags", OpKind::IdempotentWrite, Scope::TermWrite, true},
     {"terminal.scrollback", OpKind::Read, Scope::TermRead, true},
     {"prompt.list", OpKind::Read, Scope::PromptRead, true},
     {"prompt.answer", OpKind::NonIdempotentWrite, Scope::PromptAnswer, true},

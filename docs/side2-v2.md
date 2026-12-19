@@ -162,7 +162,7 @@ indices. Desktop methods require local peer credentials at the hub.
 | terminal.signal | session_id, signal | session_id, signal |
 | terminal.rename | session_id, name | session_id, name |
 | terminal.close | session_id, signal? | session_id, closed |
-| terminal.clear_flags | session_id | session_id |
+| terminal.clear_flags | session_id (requires term:write) | session_id |
 | terminal.scrollback | session_id, start_row?, max_rows? | session_id, start_row, total, rows[] with y and text |
 | agent.list | — | agents[] |
 | prompt.list | — | prompts[] |
