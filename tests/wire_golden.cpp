@@ -1,5 +1,5 @@
 // Golden binary wire compatibility tests for shared/protocol.hpp.
-// Freezes all existing Message variant ordinals (0..133) and exact big-endian
+// Freezes all existing Message variant ordinals (0..143) and exact big-endian
 // serialized byte layouts for core wire messages. New message types must append
 // only (never reorder or renumber existing alternatives).
 #include "shared/protocol.hpp"
@@ -47,9 +47,12 @@ static_assert(WireCapLifecycleEvents == (1ULL << 7));
 static_assert(WireCapTabUpdateIfRevision == (1ULL << 8));
 static_assert(WireCapTerminalSendSignal == (1ULL << 9));
 static_assert(WireCapWorkspaceEdits == (1ULL << 10));
+static_assert(WireCapImageUpload == (1ULL << 11));
+static_assert(WireCapAgentV1 == (1ULL << 12));
+static_assert(WireCapAgentSubmit == (1ULL << 13));
 
-// --- Freeze every existing Message variant ordinal (0..133) ---
-static_assert(std::variant_size_v<Message> >= 142,
+// --- Freeze every existing Message variant ordinal (0..143) ---
+static_assert(std::variant_size_v<Message> >= 144,
               "existing Message alternatives must never be removed");
 static_assert(variant_index<Hello, Message>() == 0);
 static_assert(variant_index<Welcome, Message>() == 1);
@@ -189,10 +192,12 @@ static_assert(variant_index<TerminalSendSignal, Message>() == 134);
 static_assert(variant_index<TabAddShellIfRevision, Message>() == 135);
 static_assert(variant_index<TabCloseIfRevision, Message>() == 136);
 static_assert(variant_index<SpaceUpdateIfRevision, Message>() == 137);
-static_assert(variant_index<AgentRpc, Message>() == 138);
-static_assert(variant_index<AgentRpcResult, Message>() == 139);
-static_assert(variant_index<AgentTurnReport, Message>() == 140);
-static_assert(variant_index<AgentSubmit, Message>() == 141);
+static_assert(variant_index<ImageUpload, Message>() == 138);
+static_assert(variant_index<ImageUploaded, Message>() == 139);
+static_assert(variant_index<AgentRpc, Message>() == 140);
+static_assert(variant_index<AgentRpcResult, Message>() == 141);
+static_assert(variant_index<AgentTurnReport, Message>() == 142);
+static_assert(variant_index<AgentSubmit, Message>() == 143);
 
 int g_failures = 0;
 
@@ -802,6 +807,20 @@ int main() {
       [](const SpaceUpdateIfRevision &a, const SpaceUpdateIfRevision &b) {
         return a.workspace_rev == b.workspace_rev && a.update.name == b.update.name &&
                a.update.space_id == b.update.space_id;
+      });
+
+  verify_golden(
+      "ImageUpload", 138, 28, ImageUpload{SessionId{7}, std::string("\0\xff", 2)},
+      "00000018 008a 000000000000001c 0000000000000007 00000002 00ff",
+      [](const ImageUpload &a, const ImageUpload &b) {
+        return a.session_id == b.session_id && a.png == b.png;
+      });
+  verify_golden(
+      "ImageUploaded", 139, 29, ImageUploaded{SessionId{7}, "/a", 42},
+      "0000001c 008b 000000000000001d 0000000000000007 00000002 2f61 0000002a",
+      [](const ImageUploaded &a, const ImageUploaded &b) {
+        return a.session_id == b.session_id && a.path == b.path &&
+               a.size_bytes == b.size_bytes;
       });
 
   // Negative codec checks: trailing bytes, unknown opcode, invalid frame length.

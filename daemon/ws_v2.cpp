@@ -2,6 +2,7 @@
 #include "daemon/accept_ready.hpp"
 #include "daemon/agent_api.hpp"
 #include "daemon/child_wait.hpp"
+#include "daemon/image_upload.hpp"
 #include "daemon/log.hpp"
 #include "daemon/mesh_server.hpp"
 #include "daemon/transcript_parser.hpp"
@@ -26,6 +27,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <nlohmann/json.hpp>
+#include <openssl/evp.h>
 #include <poll.h>
 #include <set>
 #include <sys/epoll.h>
@@ -128,6 +130,25 @@ std::string base64_encode(std::string_view data) {
     out.push_back('=');
   }
   return out;
+}
+
+std::string upload_bytes(std::string_view encoded) {
+  if (encoded.size() > 4 * ((max_upload_bytes + 2) / 3))
+    throw Problem(ErrorCode::Limit, "PNG exceeds 2 MiB");
+  if (encoded.empty() || encoded.size() % 4)
+    throw Problem(ErrorCode::Invalid, "invalid base64 image");
+  std::string bytes(encoded.size() / 4 * 3, '\0');
+  int count = EVP_DecodeBlock(reinterpret_cast<unsigned char *>(bytes.data()),
+                              reinterpret_cast<const unsigned char *>(encoded.data()),
+                              int(encoded.size()));
+  if (count <= 0 || size_t(count) != bytes.size())
+    throw Problem(ErrorCode::Invalid, "invalid base64 image");
+  bytes.resize(bytes.size() - (encoded.ends_with("==") ? 2 : encoded.ends_with('=') ? 1 : 0));
+  if (bytes.size() > max_upload_bytes)
+    throw Problem(ErrorCode::Limit, "PNG exceeds 2 MiB");
+  if (base64_encode(bytes) != encoded)
+    throw Problem(ErrorCode::Invalid, "invalid base64 image");
+  return bytes;
 }
 
 std::string websocket_accept(std::string_view key) {
@@ -1118,6 +1139,10 @@ Json json_terminal_frame(const TerminalFrame &f) {
 }
 
 std::string map_error_code(ErrorCode code, const std::string &msg) {
+  if (code == ErrorCode::Limit && msg == image_storage_full)
+    return "image_storage_full";
+  if (code == ErrorCode::Version && msg == image_peer_unsupported)
+    return "image_unsupported";
   if (msg.find("permission_denied") != std::string::npos)
     return "permission_denied";
   switch (code) {
@@ -1996,7 +2021,7 @@ struct WsV2Server::Impl {
         {"cursor", u64_str(host.current_cursor ? host.current_cursor() : 0)},
         {"capabilities",
          Json::array({"binary_frames", "stream_id", "lifecycle_events", "transcript_stream",
-                      "scrollback", "rename"})},
+                      "scrollback", "rename", "image_upload"})},
         {"workspace", std::move(ws)},
         {"terminals", std::move(terms)},
         {"hosts", std::move(hosts)},
@@ -4110,6 +4135,35 @@ struct WsV2Server::Impl {
           if (const auto *pr = std::get_if<PromptResult>(&reply))
             return json_prompt_result(*pr);
           throw Problem(ErrorCode::Io, "unexpected reply for prompt.answer");
+        });
+        return;
+      }
+
+      if (method == "image.upload") {
+        // Routing and authorization use top-level fields only. Never accept
+        // nested destinations or names from the client.
+        for (const auto &[key, value] : req.items()) {
+          if (key != "id" && key != "type" && key != "host" &&
+              key != "session_id" && key != "mime_type" && key != "data_base64")
+            throw Problem(ErrorCode::Invalid, "unexpected image upload field");
+        }
+        SessionId sid{req_u64(req, "session_id")};
+        if (!sid.value || (req.contains("host") &&
+                           (target_host.empty() || target_host != eff_host)))
+          throw Problem(ErrorCode::Invalid, "expected a canonical image destination");
+        check_session_access(sid);
+        if (req_str(req, "mime_type") != "image/png")
+          throw Problem(ErrorCode::Invalid, "expected image/png");
+        auto bytes = upload_bytes(req_str(req, "data_base64"));
+        auto size = bytes.size();
+        dispatch_msg(ImageUpload{sid, std::move(bytes)},
+                     [sid, size, eff_host](const Message &reply) -> Json {
+          auto *file = std::get_if<ImageUploaded>(&reply);
+          if (!file || file->session_id != sid || file->size_bytes != size)
+            throw Problem(ErrorCode::Io, "unexpected image upload response");
+          return {{"session_id", u64_str(sid.value)}, {"host", eff_host},
+                  {"mime_type", "image/png"}, {"path", file->path},
+                  {"size_bytes", file->size_bytes}};
         });
         return;
       }

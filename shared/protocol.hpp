@@ -36,8 +36,9 @@ enum WireCap : uint64_t {
   WireCapTabUpdateIfRevision = 1ULL << 8,
   WireCapTerminalSendSignal = 1ULL << 9,
   WireCapWorkspaceEdits = 1ULL << 10,
-  WireCapAgentV1 = 1ULL << 11,
-  WireCapAgentSubmit = 1ULL << 12, // holder only
+  WireCapImageUpload = 1ULL << 11,
+  WireCapAgentV1 = 1ULL << 12,
+  WireCapAgentSubmit = 1ULL << 13, // holder only
 };
 constexpr size_t max_frame = 16 * 1024 * 1024;
 using Bytes = std::vector<uint8_t>;
@@ -1072,6 +1073,18 @@ struct AuthenticateToken {
   std::string token;
   FIELDS(token)
 };
+// The wire accepts only PNG. The session owner chooses the file name.
+struct ImageUpload {
+  SessionId session_id;
+  std::string png;
+  FIELDS(session_id, png)
+};
+struct ImageUploaded {
+  SessionId session_id;
+  std::string path;
+  uint32_t size_bytes{};
+  FIELDS(session_id, path, size_bytes)
+};
 // Negotiated additions. A trusted hub forwards a single validated operation
 // and its narrowed grants. There is no bearer secret or nested routing.
 struct AgentRpc {
@@ -1132,6 +1145,7 @@ using Message = std::variant<
     ImageFetch, ImageData, TerminalRename, TerminalLifecycleEvent,
     AuthenticateToken, TabUpdateIfRevision, TerminalSendSignal,
     TabAddShellIfRevision, TabCloseIfRevision, SpaceUpdateIfRevision,
+    ImageUpload, ImageUploaded,
     AgentRpc, AgentRpcResult, AgentTurnReport, AgentSubmit>;
 struct Packet {
   RequestId request_id;

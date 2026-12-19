@@ -1,4 +1,5 @@
 #include "daemon/fleet.hpp"
+#include "daemon/image_upload.hpp"
 #include "daemon/log.hpp"
 #include "shared/fleet_config.hpp"
 #include <algorithm>
@@ -885,7 +886,8 @@ struct FleetMesh::Impl {
           uint64_t want_caps = WireCapCompactFrames | WireCapEventReplay |
                                WireCapTranscriptPush | WireCapHeartbeat |
                                WireCapLifecycleEvents | WireCapTabUpdateIfRevision |
-                               WireCapTerminalSendSignal | WireCapWorkspaceEdits | WireCapAgentV1;
+                               WireCapTerminalSendSignal | WireCapWorkspaceEdits |
+                               WireCapImageUpload | WireCapAgentV1;
           send_internal(p, ClientNegotiate{want_caps, 0, 0, 0},
                         InflightKind::Handshake);
         } else {
@@ -1796,6 +1798,9 @@ struct FleetMesh::Impl {
          std::holds_alternative<TabCloseIfRevision>(msg)) &&
         !(p->info.capabilities & WireCapWorkspaceEdits))
       throw Problem(ErrorCode::Version, "peer lacks revision-checked workspace edits");
+    if (std::holds_alternative<ImageUpload>(msg) &&
+        !(p->info.capabilities & WireCapImageUpload))
+      throw Problem(ErrorCode::Version, image_peer_unsupported);
     if (std::holds_alternative<TerminalSendSignal>(msg) &&
         !(p->info.capabilities & WireCapTerminalSendSignal))
       throw Problem(ErrorCode::Version, "peer lacks terminal signal support");
@@ -1842,6 +1847,14 @@ struct FleetMesh::Impl {
         deliver_to_client(client_cookie, std::make_shared<const Bytes>(encode(
             Packet{pkt.request_id, ErrorResponse{ErrorCode::Version,
                 "peer lacks revision-checked workspace edits"}})));
+      return;
+    }
+    if (std::holds_alternative<ImageUpload>(pkt.message) &&
+        !(p.info.capabilities & WireCapImageUpload)) {
+      if (pkt.request_id.value)
+        deliver_to_client(client_cookie, std::make_shared<const Bytes>(encode(
+            Packet{pkt.request_id, ErrorResponse{ErrorCode::Version,
+                image_peer_unsupported}})));
       return;
     }
     if (std::holds_alternative<TerminalSendSignal>(pkt.message) &&

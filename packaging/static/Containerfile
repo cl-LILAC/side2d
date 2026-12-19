@@ -7,6 +7,7 @@ FROM registry.fedoraproject.org/fedora:41
 
 RUN dnf -y -q install \
     clang lld gcc gcc-c++ make cmake ninja-build pkgconf-pkg-config binutils \
+    libpng-devel libpng-static zlib-ng-compat-static \
     git curl xz gzip tar perl-core python3 \
     && dnf clean all
 

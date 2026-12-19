@@ -290,6 +290,11 @@ constexpr auto build_message_table() {
   set.template operator()<ImageData>("ImageData", OpKind::Read, Scope::All,
                                      false);
 
+  set.template operator()<ImageUpload>("ImageUpload", OpKind::NonIdempotentWrite,
+                                       Scope::TermWrite, true);
+  set.template operator()<ImageUploaded>("ImageUploaded", OpKind::Read,
+                                         Scope::All, false);
+
   // Config
   set.template operator()<ConfigFileMeta>("ConfigFileMeta", OpKind::Read,
                                           Scope::All, false);
@@ -339,11 +344,11 @@ constexpr auto build_message_table() {
 
 constexpr auto kMessageTable = build_message_table();
 
-static_assert(std::variant_size_v<Message> == 142,
+static_assert(std::variant_size_v<Message> == 144,
               "update daemon/ops.cpp message classification table when adding "
               "new Message alternatives");
 
-constexpr std::array<OpSpec, 67> kWsV2Methods{{
+constexpr std::array<OpSpec, 68> kWsV2Methods{{
     {"ping", OpKind::Read, Scope::None, true},
     {"resume", OpKind::Read, Scope::None, true},
     {"workspace.get", OpKind::Read, Scope::WorkspaceRead, true},
@@ -395,6 +400,7 @@ constexpr std::array<OpSpec, 67> kWsV2Methods{{
     {"prompt.list", OpKind::Read, Scope::PromptRead, true},
     {"prompt.answer", OpKind::NonIdempotentWrite, Scope::PromptAnswer, true},
     {"image.fetch", OpKind::Read, Scope::TranscriptRead, true},
+    {"image.upload", OpKind::NonIdempotentWrite, Scope::TermWrite, true},
     {"fleet.status", OpKind::Read, Scope::FleetRead, true},
     {"transcript.subscribe", OpKind::Read, Scope::TranscriptRead, true},
     {"transcript.unsubscribe", OpKind::IdempotentWrite, Scope::TranscriptRead,
@@ -668,7 +674,7 @@ OpSpec authorize_ws_v2_method(const CallerContext &ctx, std::string_view method,
     bool direct = method == "terminal.attach" || method == "terminal.detach" ||
                   method == "terminal.input" || method == "terminal.key" ||
                   method == "terminal.resize" || method == "terminal.scrollback" ||
-                  method == "terminal.list";
+                  method == "terminal.list" || method == "image.upload";
     // Agent RPCs carry both allowlists to the authoritative target. Numeric
     // restrictions must still be pinned to exactly one peer by the issuer.
     if (ctx.allowed_hosts.size() != 1 ||

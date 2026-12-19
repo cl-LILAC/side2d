@@ -1071,7 +1071,7 @@ def test_owner_revision(exe: str, root: Path, legacy=False):
                         elif op != 76:  # Suppress only workspace pushes.
                             if legacy and op == 113:  # ServerCapabilities
                                 caps, = struct.unpack_from(">Q", body)
-                                body = struct.pack(">Q", caps & ~((1 << 8) | (1 << 9) | (1 << 10))) + body[8:]
+                                body = struct.pack(">Q", caps & ~((1 << 8) | (1 << 9) | (1 << 10) | (1 << 11))) + body[8:]
                             front.sendall(ipc_encode(op, rid, body))
             except (EOFError, ConnectionError):
                 return
@@ -1109,6 +1109,10 @@ def test_owner_revision(exe: str, root: Path, legacy=False):
             sig = c.call("terminal.signal", {"host": "peer2", "session_id": "1", "signal": "INT"})
             assert not sig["ok"] and "peer lacks" in sig["error"]["message"], sig
             assert 134 not in forwarded and 13 not in forwarded, forwarded
+            image = c.call("image.upload", {"host": "peer2", "session_id": "1",
+                                           "mime_type": "image/png", "data_base64": "YQ=="})
+            assert not image["ok"] and image["error"]["code"] == "image_unsupported", image
+            assert 138 not in forwarded, "upload must never reach an old peer"
         else:
             assert 133 in forwarded and reply["error"]["code"] == "revision_conflict", reply
         assert 82 not in forwarded, "unexpected downgrade to unconditional TabUpdate"

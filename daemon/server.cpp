@@ -9,6 +9,7 @@
 #include "daemon/fleet.hpp"
 #include "daemon/holder.hpp"
 #include "daemon/image_fetch.hpp"
+#include "daemon/image_upload.hpp"
 #include "daemon/log.hpp"
 #include "daemon/lsp.hpp"
 #include "daemon/mcp.hpp"
@@ -471,7 +472,7 @@ class Server {
       WireCapCompactFrames | WireCapEventReplay | WireCapTranscriptPush |
       WireCapFleetMesh | WireCapHeartbeat | WireCapImageFetch |
       WireCapTerminalRename | WireCapLifecycleEvents | WireCapTabUpdateIfRevision |
-      WireCapTerminalSendSignal | WireCapWorkspaceEdits | WireCapAgentV1;
+      WireCapTerminalSendSignal | WireCapWorkspaceEdits | WireCapImageUpload | WireCapAgentV1;
   Store store;
   AuthStore auth_store;
   AuditLog audit_log;
@@ -1400,6 +1401,33 @@ class Server {
       }
       job.reply(std::move(result));
     }
+  }
+  void queue_upload(ImageUpload request, uint64_t cookie,
+                    HeldTerminal::RpcReply reply) {
+    auto sid = request.session_id;
+    if (!term(sid).summary.alive)
+      throw Problem(ErrorCode::Missing, "terminal has exited");
+    if (request.png.size() > max_upload_bytes)
+      throw Problem(ErrorCode::Limit, "PNG exceeds 2 MiB");
+    auto created = probes.at(sid).created_ms;
+    queue_file_task(
+        cookie,
+        [root = state_dir, req = std::move(request)](std::stop_token stop) {
+          return store_image_upload(root, req, stop);
+        },
+        [this, sid, created, reply = std::move(reply)](Message result) {
+          if (auto *file = std::get_if<ImageUploaded>(&result)) {
+            auto it = terminals.find(sid);
+            auto probe = probes.find(sid);
+            if (it == terminals.end() || !it->second->summary.alive ||
+                probe == probes.end() || probe->second.created_ms != created) {
+              unlink(file->path.c_str());
+              reply(ErrorResponse{ErrorCode::Missing, "terminal changed during upload"});
+              return;
+            }
+          }
+          reply(std::move(result));
+        });
   }
   bool dispatch_async_holder(Message &message, HeldTerminal::RpcReply respond,
                              Client *client = nullptr, uint64_t deadline = 0) {
@@ -2407,6 +2435,13 @@ class Server {
               continue;
             }
           }
+          if (auto *image = std::get_if<ImageUpload>(&packet.message);
+              c.ready && image) {
+            auto target = ipc_audit_target(packet.message);
+            queue_upload(std::move(*image), c.cookie, respond);
+            audit_ipc(c.caller, "ImageUpload", "term:write", target, "allow", "queued");
+            continue;
+          }
           if (auto *rpc = std::get_if<AgentRpc>(&packet.message); c.ready && rpc) {
             if (!c.fleet_hub || c.caller.auth_kind != "uds_peercred" ||
                 !(c.capabilities & WireCapAgentV1) || !agents)
@@ -3174,6 +3209,10 @@ public:
                                       std::function<void(Message)> reply) {
         try {
           authorize_message(caller, msg);
+          if (auto *image = std::get_if<ImageUpload>(&msg)) {
+            queue_upload(std::move(*image), 0, reply);
+            return;
+          }
           if (dispatch_async_holder(msg, reply))
             return;
           Client local;
@@ -3508,7 +3547,7 @@ public:
   void queue_file_task(uint64_t cookie, McpHostOps::FileTask work,
                        HeldTerminal::RpcReply reply) {
     if (file_queries.size() >= 4)
-      throw Problem(ErrorCode::Limit, "file search queue full");
+      throw Problem(ErrorCode::Limit, "file worker queue full");
     file_queries.push_back({cookie, std::move(work), std::move(reply)});
   }
   void poll_file_queries() {
@@ -3524,7 +3563,7 @@ public:
       } catch (const Problem &e) {
         result = ErrorResponse{e.code, e.what()};
       } catch (const std::exception &) {
-        result = ErrorResponse{ErrorCode::Io, "search failed"};
+        result = ErrorResponse{ErrorCode::Io, "file operation failed"};
       }
       if (reply)
         reply(std::move(result));
@@ -3539,7 +3578,7 @@ public:
     } catch (const std::system_error &) {
       auto reply = std::move(file_queries.front().reply);
       file_queries.pop_front();
-      reply(ErrorResponse{ErrorCode::Io, "file search unavailable"});
+      reply(ErrorResponse{ErrorCode::Io, "file worker unavailable"});
     }
   }
   void cancel_file_queries(uint64_t cookie) {

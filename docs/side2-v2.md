@@ -170,6 +170,7 @@ indices. Desktop methods require local peer credentials at the hub.
 | transcript.subscribe | session_id or path, harness?, epoch?, cursor?, limit? | subscription_id, session_id, epoch, cursor, resync_required, meta, entries[] |
 | transcript.unsubscribe | subscription_id, session_id or path | removed count |
 | image.fetch | path, cwd?, max_bytes? | path, mime_type, data_base64, mtime_ms |
+| image.upload | session_id, mime_type, data_base64 | host, session_id, path, mime_type, size_bytes |
 | buffer.list | — | buffers[] |
 | buffer.open | path | buffer snapshot |
 | buffer.get | buffer_id | buffer snapshot |
@@ -203,6 +204,51 @@ A session-scoped transcript subscription requires session_id and server-side
 resolution. To answer a prompt, verify the rendered host, session, prompt_id,
 prompt_epoch and option again. Use -1 to cancel. Keep the same request_id
 when explicitly retrying the same choice. A prompt can be resolved elsewhere.
+
+## Uploading an image to a running shell
+
+Check for `image_upload` in the welcome capabilities. A request on the existing
+v2 connection requires `term:write` for the target shell, plus `fleet:route`
+for a peer. The hub checks the same host and session grants as terminal
+input. It requires `WireCapImageUpload` on the peer before forwarding the
+new binary request. Upgrade both daemons for a routed upload.
+
+Use only these top-level fields. Supply the canonical host ID from the welcome
+or fleet listing. Omitting `host` selects the connected daemon. Aliases, nested
+parameters, path and filename fields are rejected. The example abbreviates
+the image and random filename.
+
+```json
+{"type":"image.upload","id":"37","host":"lab","session_id":"7","mime_type":"image/png","data_base64":"iVBOR..."}
+{"type":"response","id":"37","ok":true,"payload":{"host":"lab","session_id":"7","path":"/tmp/side2-images-1000-abc123def456/s7-....png","mime_type":"image/png","size_bytes":12345}}
+```
+
+Send canonical padded base64 of one still PNG. The file limit is 2 MiB
+before base64, 4096 pixels per side and 4,194,304 pixels total. The owner
+checks the PNG signature, chunk boundaries and checksums, exact end marker,
+dimensions and full pixel decode in its bounded file worker. It rejects
+animation, iCCP, zTXt and iTXt chunks. Clients should re-render selected
+images to remove original metadata before transmission.
+
+The owner creates a file with mode `0600` in a private `0700` directory.
+The path format is `/tmp/side2-images-<uid>-<12 hex>/s<session_id>-<32 hex>.png`
+with lowercase hex and a fresh random suffix. The directory is scoped to
+the daemon state root. Uploads share a 128-file and 64 MiB budget. Each new
+upload prunes generated files at least 24 hours old. System temporary file
+cleanup may remove them sooner. The agent needs access to the same user’s
+temporary directory on the owner.
+
+The v2 error `image_storage_full` indicates that the upload budget is
+exhausted. Wait for expiry or clear unneeded files on the owner.
+`image_unsupported` indicates that the selected peer needs an update.
+
+An upload writes no PTY input. Match the reply to the request and verify
+the host, session, file size, type and generated path before adding the
+path to an editable prompt. Only send the prompt on explicit user action.
+A timeout can leave a temporary file. Never replay uploads automatically.
+
+Build the daemon with libpng 1.6 and zlib development files. The static
+builder includes both archives and checks the resulting runtime dependencies.
 
 ## Events and attachment lifetime
 

@@ -39,7 +39,7 @@ target_include_directories(side2_shared PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${
 add_executable(side2d
   tools/side2_unified.cpp
   daemon/server.cpp daemon/store.cpp daemon/workspace_store.cpp
-  daemon/config_store.cpp daemon/image_fetch.cpp daemon/reaper.cpp
+  daemon/config_store.cpp daemon/image_fetch.cpp daemon/image_upload.cpp daemon/reaper.cpp
   daemon/reboot_recovery.cpp
   daemon/terminal.cpp daemon/agent_status.cpp daemon/agent_directory.cpp
   daemon/agent_api.cpp daemon/agent_store.cpp
@@ -64,6 +64,15 @@ else()
   target_link_libraries(side2_openssl_deps INTERFACE PkgConfig::side2_openssl)
 endif()
 
+if(SIDE2_STATIC_DEPS)
+  find_library(SIDE2_PNG_STATIC NAMES libpng16.a REQUIRED)
+  find_library(SIDE2_Z_STATIC NAMES libz.a REQUIRED)
+  target_link_libraries(side2d PRIVATE "${SIDE2_PNG_STATIC}" "${SIDE2_Z_STATIC}")
+else()
+  find_package(PNG 1.6 REQUIRED)
+  target_link_libraries(side2d PRIVATE PNG::PNG)
+endif()
+
 target_link_libraries(side2d PRIVATE side2_shared side2_grammars side2_json side2_openssl_deps ghostty-vt-static util)
 
 # Convenience symlinks so side2ctl / side2 resolve directly to the unified side2d binary.
@@ -75,7 +84,7 @@ add_custom_command(TARGET side2d POST_BUILD
 include(CTest)
 if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
-  foreach(suite activity mcp_server mcp_benchmark mcp_failover_test cli_and_resume phone_ws_test tui_test install_release_test ws_v2_test ws_tls_test event_pressure_test phase3_auth_mesh_test reboot_recovery_test)
+  foreach(suite activity mcp_server mcp_benchmark mcp_failover_test cli_and_resume phone_ws_test tui_test install_release_test ws_v2_test image_upload_test ws_tls_test event_pressure_test phase3_auth_mesh_test reboot_recovery_test)
     add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:side2d>)
     set_tests_properties(${suite} PROPERTIES TIMEOUT 40 ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
   endforeach()
