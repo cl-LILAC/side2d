@@ -24,7 +24,7 @@ else
   exit 1
 fi
 
-IMAGE="${SIDE2_STATIC_IMAGE:-localhost/side2-static-builder:fc41-openssl-3.5.10}"
+IMAGE="${SIDE2_STATIC_IMAGE:-localhost/side2-static-builder:fc41-openssl-3.5.10-png}"
 if [[ "${SIDE2_REBUILD_IMAGE:-0}" == "1" ]] || ! "$ENGINE" image exists "$IMAGE" 2>/dev/null; then
   echo "=== Building cached mostly-static builder image ($IMAGE) ==="
   "$ENGINE" build -t "$IMAGE" -f "$ROOT/packaging/static/Containerfile" "$ROOT/packaging/static"
@@ -71,7 +71,7 @@ mkdir -p "$ROOT/dist" "$ROOT/build-static"
     readelf -d /work/dist/side2d | grep NEEDED
     echo "=== Full ldd dist/side2d ==="
     ldd /work/dist/side2d
-    if readelf -d /work/dist/side2d | grep NEEDED | grep -E "libSDL3|libssl|libcrypto|libshaderc|libharfbuzz|libfreetype|libSPIRV|libfontconfig|libvulkan"; then
+    if readelf -d /work/dist/side2d | grep NEEDED | grep -E "libSDL3|libssl|libcrypto|libpng|libz\\.so|libshaderc|libharfbuzz|libfreetype|libSPIRV|libfontconfig|libvulkan"; then
       echo "ERROR: non-core or graphics shared library leaked into DT_NEEDED!" >&2
       exit 1
     fi

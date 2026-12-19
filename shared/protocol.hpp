@@ -36,6 +36,7 @@ enum WireCap : uint64_t {
   WireCapTabUpdateIfRevision = 1ULL << 8,
   WireCapTerminalSendSignal = 1ULL << 9,
   WireCapWorkspaceEdits = 1ULL << 10,
+  WireCapImageUpload = 1ULL << 11,
 };
 constexpr size_t max_frame = 16 * 1024 * 1024;
 using Bytes = std::vector<uint8_t>;
@@ -1070,6 +1071,18 @@ struct AuthenticateToken {
   std::string token;
   FIELDS(token)
 };
+// The wire accepts only PNG. The session owner chooses the file name.
+struct ImageUpload {
+  SessionId session_id;
+  std::string png;
+  FIELDS(session_id, png)
+};
+struct ImageUploaded {
+  SessionId session_id;
+  std::string path;
+  uint32_t size_bytes{};
+  FIELDS(session_id, path, size_bytes)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -1104,7 +1117,8 @@ using Message = std::variant<
     FleetPeerRemove, FleetPeerReconnect, FleetPeerUpdated, FleetBind,
     ImageFetch, ImageData, TerminalRename, TerminalLifecycleEvent,
     AuthenticateToken, TabUpdateIfRevision, TerminalSendSignal,
-    TabAddShellIfRevision, TabCloseIfRevision, SpaceUpdateIfRevision>;
+    TabAddShellIfRevision, TabCloseIfRevision, SpaceUpdateIfRevision,
+    ImageUpload, ImageUploaded>;
 struct Packet {
   RequestId request_id;
   Message message;
