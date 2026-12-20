@@ -681,18 +681,46 @@ bool direct_agent(pid_t root, std::string_view harness) {
   return !ec && native_agent_path(actual.native(), harness);
 }
 
-bool empty_agent_prompt(const TerminalFrame &frame, std::string_view harness) {
+bool empty_agent_prompt(const TerminalFrame &frame, std::string_view harness,
+                        bool prompt_v2) {
   if (!frame.is_full_snapshot || !frame.cursor.visible ||
-      frame.cursor.y >= frame.changed.size() || frame.cursor.x > 2)
+      frame.changed.size() != frame.rows || frame.cursor.y >= frame.rows ||
+      frame.cursor.x > 2 || frame.cursor.x >= frame.cols)
     return false;
+  for (size_t i = 0; i < frame.changed.size(); ++i)
+    if (frame.changed[i].y != i || frame.changed[i].cells.size() != frame.cols)
+      return false;
   const auto lines = frame_plain_lines(frame);
-  const auto y = frame.cursor.y;
-  if (lines.size() - y > 6)
-    return false;
+  const size_t y = frame.cursor.y;
+  const bool padded = lines.size() - y > 6;
+  // Match exactly the single NBSP painted by Claude after its chevron.
+  // Never trim Unicode whitespace from a draft or from another harness.
+  const bool nbsp = harness == "claude" && lines[y] == "❯\u00a0";
+  if (padded || nbsp) {
+    if (!prompt_v2 || frame.cursor.x != 2 || !y || y + 1 >= lines.size() ||
+        !is_horizontal_rule(lines[y - 1]) || !is_horizontal_rule(lines[y + 1]))
+      return false;
+    // agy can leave unused rows below its own footer. Require a complete,
+    // adjacent prompt box, the shortcuts footer and only blank rows after it.
+    if (padded) {
+      const auto &footer = lines[y + 2];
+      if (harness != "agy" || lines[y] != ">" ||
+          !(footer == "? for shortcuts" || footer.starts_with("? for shortcuts  ")) ||
+          std::any_of(lines.begin() + y + 3, lines.end(),
+                      [](const auto &row) { return !row.empty(); }))
+        return false;
+    }
+    // An explicit idle report cannot overrule visible approval or activity.
+    AgentStatusTracker visible(frame.session_id);
+    visible.set_identity(std::string(harness), "");
+    visible.observe_screen(lines);
+    if (visible.status().state != AgentState::Idle)
+      return false;
+  }
   auto prompt = trim(lines[y]);
   bool empty = (harness == "codex" &&
                 (prompt == "›" || prompt == "› Ask Codex to do anything")) ||
-               (harness == "claude" && prompt == "❯") ||
+               (harness == "claude" && (prompt == "❯" || nbsp)) ||
                (harness == "agy" && prompt == ">");
   if (!empty)
     return false;

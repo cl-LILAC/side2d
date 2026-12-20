@@ -528,7 +528,7 @@ void Terminal::submit_agent(const AgentSubmit &req) {
       !valid_agent_text(req.text) || req.generation != summary.generation ||
       last_input == summary.generation || submitted_agent_message ||
       !input.empty() || render_held_ || status.state != AgentState::Idle ||
-      status.harness != req.harness ||
+      status.harness != req.harness || question_pending(status) ||
       (!status.external_session_id.empty() &&
        status.external_session_id != req.external_session_id) ||
       ghostty_terminal_get(vt, GHOSTTY_TERMINAL_DATA_MODE, &mode) != GHOSTTY_SUCCESS ||

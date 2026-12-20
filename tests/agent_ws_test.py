@@ -51,7 +51,7 @@ def connect(stack, path):
     return client, welcome
 
 
-def seed(exe, root, fixture):
+def seed(exe, root, fixture, harness="codex"):
     # Prepare an ordinary workspace with no terminal, then reopen the private
     # state under only the narrow grants, as a fresh confirmation client.
     proc, _, path = start_daemon(exe, root)
@@ -66,13 +66,14 @@ def seed(exe, root, fixture):
     private = root / "work"
     private.mkdir(mode=0o700)
     (private / "fixture-only").touch()
-    endpoint = private / "codex"
+    assert harness in ("codex", "claude", "agy")
+    endpoint = private / harness
     shutil.copyfile(fixture, endpoint)
     endpoint.chmod(0o700)
     config = root / "state" / "agent-profiles.json"
     config.write_text(json.dumps({"profiles": [
         {"profile_id": "review", "label": "Review", "executable": str(endpoint),
-         "harness": "codex", "cwd": str(private), "space_ids": [space["space_id"]]}]}))
+         "harness": harness, "cwd": str(private), "space_ids": [space["space_id"]]}]}))
     config.chmod(0o600)
     return space["space_id"], tab["tab_id"], private
 
@@ -113,8 +114,11 @@ def flags(exe, root):
         stop_daemon(proc)
 
 
-def exercise(exe, root, fixture, *, held=False, routed=False, draft=False):
-    sp, tab, private = seed(exe, root, fixture)
+def exercise(exe, root, fixture, *, held=False, routed=False, draft=False,
+             harness="codex", unbracketed=False):
+    sp, tab, private = seed(exe, root, fixture, harness)
+    if unbracketed:
+        (private / "unbracketed").touch()
     if draft:
         (private / "draft").touch()
     with ExitStack() as stack:
@@ -156,7 +160,7 @@ def exercise(exe, root, fixture, *, held=False, routed=False, draft=False):
         initial = ok(ws, "agent.snapshot", **args)
         assert initial["host"] == args.get("host", hello["peer_id"])
         assert initial["profiles"] == [{"profile_id": "review", "label": "Review",
-                                        "harness": "codex", "space_ids": [sp]}], initial
+                                        "harness": harness, "space_ids": [sp]}], initial
         assert initial["sessions"] == []
         assert "SECRET" not in str(initial) and str(root) not in str(initial)
         epoch = initial["epoch"]
@@ -167,9 +171,9 @@ def exercise(exe, root, fixture, *, held=False, routed=False, draft=False):
         denied(ws, "agent.launch", "invalid", **launch, argv=["bad"])
         denied(ws, "agent.launch", "invalid", **launch, cwd="/")
         disabled = {**launch, "request_id": "disabled"}
-        (private / "codex").chmod(0o600)
+        (private / harness).chmod(0o600)
         denied(ws, "agent.launch", "profile_unavailable", **disabled)
-        (private / "codex").chmod(0o700)
+        (private / harness).chmod(0o700)
         denied(ws, "agent.launch", "profile_unavailable", **disabled)
         rejection = ok(ws, "agent.request.get", request_id="disabled", **args)
         assert rejection["status"] == "rejected" and rejection["error"] == "profile_unavailable"
@@ -202,13 +206,19 @@ def exercise(exe, root, fixture, *, held=False, routed=False, draft=False):
             return
 
         wait(lambda: current()["can_message"])
+        if unbracketed:
+            # The holder must re-check native terminal mode, even after the
+            # daemon recognizes the prompt. A refusal writes zero bytes.
+            denied(ws, "agent.message", "not_ready", **send)
+            assert not (private / "received").read_bytes()
+            return
         if routed:
             direct, _ = connect(stack, str(root / "run" / "ws.sock"))
             denied(direct, "agent.message", **{k: v for k, v in send.items() if k != "host"})
 
         def report(state, outcome=None):
             command = [exe, "ctl", "--socket", ipc, "report-agent", sid,
-                       "--state", state, "--source", "hook", "--harness", "codex",
+                       "--state", state, "--source", "hook", "--harness", harness,
                        "--detail", "SECRET detail", "--external-id-from-hook"]
             body = {"turn_id": "SECRET opaque turn", "session_id": "SECRET conversation"}
             if outcome:
@@ -222,6 +232,8 @@ def exercise(exe, root, fixture, *, held=False, routed=False, draft=False):
         denied(ws, "agent.message", "not_ready", **{**send, "request_id": "busy"})
         report("blocked")
         assert current()["needs_input"]
+        denied(ws, "agent.message", "not_ready", **{**send, "request_id": "blocked"})
+        assert not (private / "received").read_bytes()
         report("idle", "failed")
         last = current()
         assert last["outcome"] == "failed" and last["round_id"] == round_id
@@ -273,4 +285,9 @@ if __name__ == "__main__":
         exercise(binary, base / "a", inert)
         exercise(binary, base / "b", inert, draft=True)
         exercise(binary, base / "c", inert, held=True, routed=True)
+        for harness in ("claude", "agy"):
+            exercise(binary, base / (harness + "-direct"), inert, harness=harness)
+            exercise(binary, base / (harness + "-held"), inert, harness=harness, held=True, routed=True)
+            exercise(binary, base / (harness + "-draft"), inert, harness=harness, held=True, draft=True)
+            exercise(binary, base / (harness + "-mode"), inert, harness=harness, held=True, unbracketed=True)
     print("agent.v1 UDS, PTY and fleet checks passed")

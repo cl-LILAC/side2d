@@ -120,6 +120,86 @@ AgentStatusUpdate signal(AgentState state, uint64_t id = 7) {
           "SECRET detail", "codex", "SECRET uuid"};
 }
 
+void empty_prompts() {
+  // Reproduce the 80x24 layouts with a visible cursor at column 2. Empty
+  // trailing cells in a full snapshot are actual blanks, not omitted rows.
+  auto line = [](TerminalFrame &f, size_t y, std::u32string text) {
+    auto &row = f.changed.at(y);
+    row.y = y;
+    row.cells.assign(f.cols, Cell{});
+    for (size_t i = 0; i < text.size(); ++i)
+      row.cells.at(i).grapheme = {text[i]};
+  };
+  auto prompt = [&](uint16_t y, std::u32string text) {
+    TerminalFrame f;
+    f.is_full_snapshot = true;
+    f.cols = 80;
+    f.rows = 24;
+    f.cursor = {2, y, true, 0};
+    f.changed.resize(f.rows);
+    for (size_t i = 0; i < f.rows; ++i)
+      line(f, i, U"");
+    line(f, y - 1, std::u32string(f.cols, U'─'));
+    line(f, y, text);
+    line(f, y + 1, std::u32string(f.cols, U'─'));
+    line(f, y + 2, U"? for shortcuts                         model");
+    return f;
+  };
+  auto claude = prompt(21, U"❯\u00a0");
+  auto agy = prompt(13, U"> ");
+  CHECK(empty_agent_prompt(claude, "claude"));
+  CHECK(empty_agent_prompt(agy, "agy"));
+  CHECK(!empty_agent_prompt(claude, "claude", false));
+  CHECK(!empty_agent_prompt(agy, "agy", false));
+  CHECK(empty_agent_prompt(prompt(21, U"› "), "codex", false));
+  CHECK(empty_agent_prompt(prompt(21, U"❯ "), "claude"));
+  CHECK(empty_agent_prompt(prompt(21, U"> "), "agy"));
+  CHECK(empty_agent_prompt(prompt(21, U"› "), "codex"));
+  CHECK(!empty_agent_prompt(claude, "agy"));
+  CHECK(!empty_agent_prompt(agy, "claude"));
+  CHECK(!empty_agent_prompt(prompt(13, U"› "), "codex"));
+  CHECK(!empty_agent_prompt(prompt(13, U"❯\u00a0"), "claude"));
+  CHECK(!empty_agent_prompt(prompt(21, U"❯\u00a0draft"), "claude"));
+  CHECK(!empty_agent_prompt(prompt(21, U"❯\u00a0\u00a0"), "claude"));
+  CHECK(!empty_agent_prompt(prompt(21, U"❯\u200b"), "claude"));
+  CHECK(!empty_agent_prompt(prompt(13, U"> draft"), "agy"));
+  for (auto harness : {"claude", "agy"}) {
+    auto good = harness == std::string_view("claude") ? claude : agy;
+    auto y = good.cursor.y;
+    auto bad = good;
+    bad.cursor.visible = false;
+    CHECK(!empty_agent_prompt(bad, harness));
+    bad = good;
+    bad.cursor.x = 0;
+    CHECK(!empty_agent_prompt(bad, harness));
+    bad = good;
+    bad.is_full_snapshot = false;
+    CHECK(!empty_agent_prompt(bad, harness));
+    bad = good;
+    bad.changed.pop_back();
+    CHECK(!empty_agent_prompt(bad, harness));
+    bad = good;
+    line(bad, y - 1, U"");
+    CHECK(!empty_agent_prompt(bad, harness));
+    bad = good;
+    line(bad, y + 1, U"draft continuation");
+    CHECK(!empty_agent_prompt(bad, harness));
+    for (auto marker : {U"• Working (1s • esc to interrupt)", U"esc to cancel",
+                        U"Do you want to proceed?", U"Waiting for approval",
+                        U"tab to queue", U"Pasted content", U"Queued follow-up"}) {
+      bad = good;
+      line(bad, y - 2, marker);
+      CHECK(!empty_agent_prompt(bad, harness));
+    }
+  }
+  auto bad = agy;
+  line(bad, 15, U"");
+  CHECK(!empty_agent_prompt(bad, "agy"));
+  bad = agy;
+  line(bad, 23, U"unrelated text");
+  CHECK(!empty_agent_prompt(bad, "agy"));
+}
+
 void async_questions() {
   AgentDirectory d(123);
   AgentActor a;
@@ -653,6 +733,7 @@ int main() {
   try {
     metadata_is_read_only();
     agent_scope_matrix();
+    empty_prompts();
     async_questions();
     observations();
     policy_and_text();

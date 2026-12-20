@@ -361,7 +361,8 @@ class HolderServer {
               }
               // Send a known push before the attach reply. A restarted daemon
               // never sends an unknown submit opcode to a legacy holder.
-              enqueue({{}, ServerCapabilities{WireCapAgentSubmit, 0, 0, false}});
+              enqueue({{}, ServerCapabilities{WireCapAgentSubmit | WireCapAgentPromptV2,
+                                               0, 0, false}});
               auto frame = term->attach(m.last_seen_generation);
               return frame;
             } else if constexpr (std::is_same_v<T, AgentSubmit>) {
@@ -1110,7 +1111,7 @@ void HeldTerminal::ingest_push(Message m, std::vector<TerminalSignal> &sigs,
                                bool &frame_updated, bool &agent_updated,
                                std::vector<AgentTransition> &transitions) {
   if (auto *c = std::get_if<ServerCapabilities>(&m)) {
-    agent_submit_capable_ = (c->capabilities & WireCapAgentSubmit) != 0;
+    holder_capabilities_ = c->capabilities;
   } else if (auto *f = std::get_if<TerminalFrame>(&m)) {
     summary.cols = f->cols;
     summary.rows = f->rows;

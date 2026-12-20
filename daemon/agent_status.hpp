@@ -71,7 +71,9 @@ ForegroundAgent inspect_pty_foreground(pid_t root);
 // native agent as the PTY session leader, never a descendant of a shell.
 bool direct_agent(pid_t root, std::string_view harness);
 bool native_agent_path(std::string_view path, std::string_view harness);
-bool empty_agent_prompt(const TerminalFrame &frame, std::string_view harness);
+// A surviving older holder still enforces its own set of layouts.
+bool empty_agent_prompt(const TerminalFrame &frame, std::string_view harness,
+                        bool prompt_v2 = true);
 std::string session_id_from_fd_path(std::string_view harness,
                                     std::string_view target_path);
 std::string visible_agent_harness(const std::vector<std::string> &lines);

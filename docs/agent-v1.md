@@ -25,7 +25,7 @@ another peer, the active pane, an alias or a terminal-input method.
   has `host, daemon_id, epoch, cursor, active_space_id, spaces[], tabs[], sessions[], profiles[]`.
   Spaces have `space_id, name`, tabs `space_id, tab_id, title`, sessions
   `space_id, tab_id, session_id, session_ref, name, alive, harness, state,
-  round_id, outcome, owned, can_message`. Unknown round IDs/outcomes are
+  question_pending, round_id, outcome, owned, can_message`. Unknown round IDs/outcomes are
   null. Names are display metadata only. `profiles` is empty without launch
   permission. Each entry contains `profile_id, label, harness, space_ids`.
 - `agent.watch` is a replayable poll from the exclusive cursor. Returns
@@ -198,7 +198,17 @@ duplicate protection for that request.
 ## Compatibility and verification
 
 The negotiated fleet capability uses bit 12. The holder submission feature
-uses bit 13. Binary opcodes 140–143 follow the existing image upload pair.
+uses bit 13. Bit 14 is holder-only and advertises support for two more
+empty prompt layouts. Claude can put a single nonbreaking space immediately
+after the chevron. agy can leave blank rows below its ruled input box and
+shortcuts footer. Both require the cursor in the empty input position.
+The daemon checks this capability before offering readiness or submitting.
+A restart keeps existing holders running. An older submission-capable
+holder can still use previously supported layouts, but requires a new
+session for the additional layouts. No prompt check can be bypassed by
+sending a second confirmation or by using a fleet route.
+
+Binary opcodes 140–143 follow the existing image upload pair.
 No raw tunnel is granted by `fleet:route` alone. The agent RPC terminates on
 one trusted target and cannot be nested. Older peers remain available to
 their existing clients and do not accept agent requests.

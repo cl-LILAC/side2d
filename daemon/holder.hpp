@@ -47,7 +47,7 @@ private:
   TerminalFrame screen_;
   std::deque<TerminalFrame> ring_;
   AgentStatusUpdate agent_status_;
-  bool agent_submit_capable_{};
+  uint64_t holder_capabilities_{};
 
   void init_connected_holder(Fd conn, uint64_t handshake_timeout_ms = 2000);
   Message sync_rpc(const Message &req, uint64_t deadline_ms = 0);
@@ -105,7 +105,12 @@ public:
   bool has_pending_rpcs() const { return !pending_rpcs_.empty(); }
   bool resize(const TerminalResize &req);
   void queue(std::string_view bytes);
-  bool supports_submit() const { return local_ || agent_submit_capable_; }
+  bool supports_submit() const {
+    return local_ || (holder_capabilities_ & WireCapAgentSubmit);
+  }
+  bool supports_prompt_v2() const {
+    return local_ || (holder_capabilities_ & WireCapAgentPromptV2);
+  }
   void submit_local_agent(const AgentSubmit &req) { local_->submit_agent(req); }
   void paste(std::string utf8);
   void key(const TerminalKeyEvent &ev);

@@ -39,6 +39,7 @@ enum WireCap : uint64_t {
   WireCapImageUpload = 1ULL << 11,
   WireCapAgentV1 = 1ULL << 12,
   WireCapAgentSubmit = 1ULL << 13, // holder only
+  WireCapAgentPromptV2 = 1ULL << 14, // holder recognizes additional idle layouts
 };
 constexpr size_t max_frame = 16 * 1024 * 1024;
 using Bytes = std::vector<uint8_t>;

@@ -1090,7 +1090,9 @@ class Server {
     if (agents) {
       bool ready = ag.state == AgentState::Idle && probe.direct &&
                    probe.process.harness == ag.harness && t.supports_submit() &&
-                   t.fd.fd >= 0 && empty_agent_prompt(t.current_screen(), ag.harness);
+                   t.fd.fd >= 0 && !question_pending(ag) &&
+                   empty_agent_prompt(t.current_screen(), ag.harness,
+                                      t.supports_prompt_v2());
       if (turn && matches_report(ag, turn->report))
         agents->directory.status(ag, ready, turn->round_id, turn->outcome);
       else
@@ -1606,7 +1608,8 @@ class Server {
       return done(Result::Refused);
     auto status = resolved_status(t);
     if (status.state != AgentState::Idle || status.harness != s.harness ||
-        status.external_session_id != s.external)
+        status.external_session_id != s.external || question_pending(status) ||
+        !empty_agent_prompt(t.current_screen(), s.harness, t.supports_prompt_v2()))
       return done(Result::Refused);
     Message send = AgentSubmit{sid, t.summary.generation, s.harness, s.external, text};
     auto receive = [done](Message m) {

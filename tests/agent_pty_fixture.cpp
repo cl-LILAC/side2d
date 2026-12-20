@@ -16,10 +16,20 @@ int main(int argc, char **) {
   cfmakeraw(&tty);
   if (tcsetattr(STDIN_FILENO, TCSANOW, &tty))
     return 3;
-  std::string prompt =
-      "\033[?2004h\033[?25h\033[2J\033[26;1H----------"
-      "\033[27;1H› \033[28;1H----------\033[29;1H? for shortcuts"
-      "\033[27;3H";
+  // The test profile copies this binary under exactly one harness name.
+  const std::string harness = !access("agy", X_OK) ? "agy" :
+                              !access("claude", X_OK) ? "claude" : "codex";
+  std::string prompt = "\033[?25h\033[2J";
+  prompt += access("unbracketed", F_OK) ? "\033[?2004h" : "\033[?2004l";
+  if (harness == "agy")
+    prompt += "\033[18;1H────────────\033[19;1H> \033[20;1H────────────"
+              "\033[21;1H? for shortcuts             model\033[19;3H";
+  else if (harness == "claude")
+    prompt += "\033[26;1H────────────\033[27;1H❯\u00a0\033[28;1H────────────"
+              "\033[29;1H  shortcuts\033[27;3H";
+  else
+    prompt += "\033[26;1H----------\033[27;1H› \033[28;1H----------"
+              "\033[29;1H? for shortcuts\033[27;3H";
   if (!access("draft", F_OK))
     prompt += "UNSENT";
   if (write(1, prompt.data(), prompt.size()) != ssize_t(prompt.size()))
@@ -38,8 +48,8 @@ int main(int argc, char **) {
       return 6;
     // Both transitions in one PTY read. The agent watch must retain them.
     const std::string events =
-        "\033]7501;state=working;harness=codex;seq=" + std::to_string(seq + 1) +
-        "\007\033]7501;state=idle;harness=codex;seq=" +
+        "\033]7501;state=working;harness=" + harness + ";seq=" + std::to_string(seq + 1) +
+        "\007\033]7501;state=idle;harness=" + harness + ";seq=" +
         std::to_string(seq + 2) + "\007";
     seq += 2;
     if (write(1, events.data(), events.size()) != ssize_t(events.size()))
