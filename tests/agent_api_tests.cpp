@@ -236,7 +236,15 @@ void async_questions() {
   CHECK(sample({working, "What is a question?", "? 2 questions", "› draft",
                 "? for shortcuts"}) == before);
   CHECK(sample({working, queue, "↳ unrelated follow-up", "› draft"}) == before);
+  CHECK(sample({"I can submit this, skip the main prompt and keep working.",
+                working, "› Ask Codex to do anything"}) == before);
+  CHECK(sample({"? 1 question", "How do I decide what to answer",
+                working, "› Ask Codex to do anything"}) == before);
   CHECK(sample({working, queue, "? 0 questions", "⇧← to answer"}) == before);
+  CHECK(sample({"? 2 questions · 15s", "⇧← to answer"}).at("question_pending") == true);
+  CHECK(sample({"enter submit   ⌃] skip   ⇧→ main prompt"}).at("question_pending") == true);
+  CHECK(sample({"How should we submit or skip the main prompt?", "› Type a message"})
+            .at("question_pending") == false);
   auto idle = sample({queue, "? 1 question", "⇧← to answer", "› Type a message"});
   CHECK(idle.at("question_pending") == true && idle.at("state") == "idle");
   CHECK(idle.at("can_message") == false);

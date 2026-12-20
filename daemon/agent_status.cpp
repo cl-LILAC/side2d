@@ -220,6 +220,12 @@ codex_inline_question(const std::vector<std::string> &recent) {
          recent[header] != "• Queued follow-up inputs")
     ++header;
 
+  // Each footer hint is a key binding and an exact action. Matching the
+  // words independently also matches prose explaining those very controls.
+  auto hint = [](std::string_view part, std::string_view label) {
+    auto split = part.find(' ');
+    return split != 0 && split != part.npos && part.substr(split + 1) == label;
+  };
   bool compact = false;
   for (size_t i = 0; i < std::min<size_t>(header, 8); ++i) {
     std::string_view row = recent[i];
@@ -231,7 +237,7 @@ codex_inline_question(const std::vector<std::string> &recent) {
     if (ec != std::errc{} || !n)
       continue;
     row.remove_prefix(end - row.data());
-    auto label = n == 1 ? std::string_view(" question") : std::string_view(" questions");
+    std::string_view label = n == 1 ? " question" : " questions";
     if (!row.starts_with(label))
       continue;
     row.remove_prefix(label.size());
@@ -239,7 +245,7 @@ codex_inline_question(const std::vector<std::string> &recent) {
       continue;
     // A remapped or unbound shortcut can remove the answer hint. The
     // header can in turn be clipped by a tall draft.
-    if ((i && recent[i - 1].ends_with(" to answer")) ||
+    if ((i && hint(recent[i - 1], "to answer")) ||
         (header < recent.size() && header == i + 1)) {
       compact = true;
       break;
@@ -248,18 +254,26 @@ codex_inline_question(const std::vector<std::string> &recent) {
   if (!compact) {
     bool submit = false, skip = false, back = false;
     for (size_t i = 0; i < std::min<size_t>(header, 4); ++i) {
-      const auto &row = recent[i];
-      submit |= row.find(" submit") != std::string::npos;
-      skip |= row.find(" skip") != std::string::npos;
-      back |= row.find(" main prompt") != std::string::npos ||
-              row.find(" prev question") != std::string::npos;
+      std::string_view row = recent[i];
+      while (!row.empty()) {
+        auto split = row.find("  ");
+        auto part = row.substr(0, split);
+        submit |= hint(part, "submit");
+        skip |= hint(part, "skip");
+        back |= hint(part, "main prompt") || hint(part, "prev question");
+        if (split == row.npos)
+          break;
+        row.remove_prefix(split);
+        while (row.starts_with(' '))
+          row.remove_prefix(1);
+      }
     }
     if (!submit || !skip || !back)
       return std::nullopt;
   }
   // Ignore all question text and draft rows, including approval phrases,
-  // numbered options and the editor's selection caret. Only the status
-  // above the queue or the main prompt below a collapsed question count.
+  // numbered options and the editor's selection caret. Check for activity
+  // above the queue and for the main prompt below a collapsed question.
   if (header < recent.size() && header + 1 < recent.size() &&
       is_live_interrupt_status_line(recent[header + 1], true))
     return AgentState::Working;

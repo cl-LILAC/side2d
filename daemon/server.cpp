@@ -974,8 +974,8 @@ class Server {
     // Reclassify surviving holders in the daemon, including ones from
     // before inline questions existed. A hook owns the activity state.
     bool pending = question_pending(probe.screen_status) && ag.harness == "codex";
-    if (t.summary.alive && (pending || (t.is_held() &&
-                                       probe.screen_status.state != AgentState::Unknown))) {
+    if (t.summary.alive &&
+        (pending || (t.is_held() && probe.screen_status.state != AgentState::Unknown))) {
       auto source = activity_source(ag);
       bool holder_is_explicit = !source.empty() && source != "unknown" &&
                                 source != "hook" && !source.starts_with("screen:");

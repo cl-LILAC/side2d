@@ -72,8 +72,7 @@ bool AgentSession::may_message(const AgentActor &actor) const {
 
 bool AgentSession::can_message(const AgentActor &actor) const {
   return may_message(actor) && alive && !prompt && !question_pending &&
-         !active && ready &&
-         state == AgentState::Idle && !harness.empty();
+         !active && ready && state == AgentState::Idle && !harness.empty();
 }
 
 void AgentDirectory::publish(std::string kind, const AgentSession &s) {
