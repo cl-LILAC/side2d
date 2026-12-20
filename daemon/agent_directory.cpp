@@ -208,8 +208,14 @@ void AgentDirectory::event(const Message &msg) {
   } else if (auto *p = std::get_if<PromptOpened>(&msg)) {
     prompts[{p->prompt_id, p->prompt_epoch}] = p->session_id.value;
     prompt(p->session_id.value);
+  } else if (auto *p2 = std::get_if<PromptV2Opened>(&msg)) {
+    prompts[{p2->prompt_id, p2->prompt_epoch}] = p2->session_id.value;
+    prompt(p2->session_id.value);
   } else if (auto *r = std::get_if<PromptResult>(&msg)) {
     if (auto p = prompts.extract({r->prompt_id, r->prompt_epoch}))
+      prompt(p.mapped());
+  } else if (auto *r2 = std::get_if<PromptV2Result>(&msg)) {
+    if (auto p = prompts.extract({r2->prompt_id, r2->prompt_epoch}))
       prompt(p.mapped());
   }
 }

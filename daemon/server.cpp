@@ -472,7 +472,8 @@ class Server {
       WireCapCompactFrames | WireCapEventReplay | WireCapTranscriptPush |
       WireCapFleetMesh | WireCapHeartbeat | WireCapImageFetch |
       WireCapTerminalRename | WireCapLifecycleEvents | WireCapTabUpdateIfRevision |
-      WireCapTerminalSendSignal | WireCapWorkspaceEdits | WireCapImageUpload | WireCapAgentV1;
+      WireCapTerminalSendSignal | WireCapWorkspaceEdits | WireCapImageUpload |
+      WireCapAgentV1 | WireCapPromptV2;
   Store store;
   AuthStore auth_store;
   AuditLog audit_log;
@@ -736,6 +737,8 @@ class Server {
            std::holds_alternative<AgentStatusUpdate>(m) ||
            std::holds_alternative<PromptOpened>(m) ||
            std::holds_alternative<PromptResult>(m) ||
+           std::holds_alternative<PromptV2Opened>(m) ||
+           std::holds_alternative<PromptV2Result>(m) ||
            std::holds_alternative<ConfigChanged>(m) ||
            std::holds_alternative<TerminalExited>(m) ||
            std::holds_alternative<TerminalLifecycleEvent>(m);
@@ -750,7 +753,19 @@ class Server {
       if ((c.capabilities & WireCapLifecycleEvents) == 0 &&
           std::holds_alternative<TerminalLifecycleEvent>(ev))
         continue;
-      enqueue(c, std::make_shared<const Bytes>(encode({{}, ev})));
+      if ((c.capabilities & WireCapPromptV2) == 0) {
+        if (const auto *p2 = std::get_if<PromptV2Opened>(&ev)) {
+          enqueue(c, std::make_shared<const Bytes>(
+                         encode({{}, downgrade_prompt_v1(*p2)})));
+        } else if (const auto *r2 = std::get_if<PromptV2Result>(&ev)) {
+          enqueue(c, std::make_shared<const Bytes>(
+                         encode({{}, downgrade_result_v1(*r2)})));
+        } else {
+          enqueue(c, std::make_shared<const Bytes>(encode({{}, ev})));
+        }
+      } else {
+        enqueue(c, std::make_shared<const Bytes>(encode({{}, ev})));
+      }
       enqueue(c, std::make_shared<const Bytes>(
                      encode({{}, EventSeqMarker{seq}})));
       last_sent_seq = seq;
@@ -782,7 +797,10 @@ class Server {
     if (ws_v2)
       ws_v2->on_event(seq, m);
     std::shared_ptr<const Bytes> blob;
+    std::shared_ptr<const Bytes> v1_prompt_blob;
     std::shared_ptr<const Bytes> seq_blob;
+    const auto *p2 = std::get_if<PromptV2Opened>(&m);
+    const auto *r2 = std::get_if<PromptV2Result>(&m);
     for (auto &[fd, c] : clients)
       if (c.ready && !c.drop && !c.fleet_bound &&
           (c.config_capable || !std::holds_alternative<ConfigChanged>(m)) &&
@@ -790,9 +808,21 @@ class Server {
            !std::holds_alternative<TerminalLifecycleEvent>(m)) &&
           c.bridge == std::holds_alternative<McpNotification>(m) &&
           (!session || c.attached.contains(*session))) {
-        if (!blob)
-          blob = std::make_shared<const Bytes>(encode({{}, m}));
-        enqueue(c, blob);
+        if ((p2 || r2) && (c.capabilities & WireCapPromptV2) == 0) {
+          if (!v1_prompt_blob) {
+            if (p2)
+              v1_prompt_blob = std::make_shared<const Bytes>(
+                  encode({{}, downgrade_prompt_v1(*p2)}));
+            else
+              v1_prompt_blob = std::make_shared<const Bytes>(
+                  encode({{}, downgrade_result_v1(*r2)}));
+          }
+          enqueue(c, v1_prompt_blob);
+        } else {
+          if (!blob)
+            blob = std::make_shared<const Bytes>(encode({{}, m}));
+          enqueue(c, blob);
+        }
         if (seq && (c.capabilities & WireCapEventReplay) != 0) {
           if (!seq_blob)
             seq_blob = std::make_shared<const Bytes>(
@@ -1798,6 +1828,10 @@ class Server {
             return mcp->answer(m);
           else if constexpr (std::is_same_v<T, PromptsRead>)
             return mcp->prompts();
+          else if constexpr (std::is_same_v<T, PromptV2Answer>)
+            return mcp->answer_v2(m);
+          else if constexpr (std::is_same_v<T, PromptsV2Read>)
+            return mcp->prompts_v2();
           else if constexpr (std::is_same_v<T, AnnotationsRead>)
             return mcp->annotations(m.buffer_id);
           else if constexpr (std::is_same_v<T, WorkspaceSearch>)

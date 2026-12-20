@@ -687,6 +687,103 @@ void wire_v5(Fixture &f, const std::string &daemon_exe) {
   }
 #endif
 
+  // Prompt V2 binary negotiation & dual v1/v2 client fanout check.
+  {
+    Client v2_cli(f.socket, lifecycle_server_revision);
+    auto v2_caps = v2_cli.call<ServerCapabilities>(
+        ClientNegotiate{WireCapPromptV2 | WireCapEventReplay, 0, 0, 0});
+    check((v2_caps.capabilities & WireCapPromptV2) != 0,
+          "ServerCapabilities advertises WireCapPromptV2");
+
+    Client v1_cli(f.socket, lifecycle_server_revision);
+    Client mcp_cli(f.socket, lifecycle_server_revision);
+    send_packet(
+        mcp_cli.fd.fd,
+        {{++mcp_cli.seq},
+         McpRequest{
+             R"({"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"side2_ask_user","arguments":{"title":"Release check","question":"Pick targets","options":[{"label":"Linux","description":"x86_64","recommended":true},{"label":"ARM64","description":"aarch64"}],"multi_select":true,"allow_custom":true,"custom_placeholder":"Extra notes"}}})"}});
+
+    auto p2 = v2_cli.push<PromptV2Opened>(
+        [](const PromptV2Opened &p) { return p.title == "Release check"; });
+    check(p2.questions.size() == 1 && p2.questions[0].multi_select &&
+              p2.questions[0].allow_custom &&
+              p2.questions[0].options.size() == 2 &&
+              p2.questions[0].options[0].recommended &&
+              p2.questions[0].options[0].description == "x86_64",
+          "v2 client received full PromptV2Opened");
+
+    auto p1 = v1_cli.push<PromptOpened>(
+        [&](const PromptOpened &p) { return p.prompt_id == p2.prompt_id; });
+    check(p1.question == "Pick targets" &&
+              p1.options == std::vector<std::string>({"Linux", "ARM64"}),
+          "v1 client received downgraded PromptOpened");
+
+    auto list_v2 = v2_cli.call<PromptV2Listing>(PromptsV2Read{});
+    check(list_v2.prompts.size() == 1 &&
+              list_v2.prompts[0].prompt_id == p2.prompt_id,
+          "PromptsV2Read returns pending PromptV2Opened");
+    auto list_v1 = v1_cli.call<PromptListing>(PromptsRead{});
+    check(list_v1.prompts.size() == 1 &&
+              list_v1.prompts[0].prompt_id == p2.prompt_id,
+          "PromptsRead returns downgraded PromptOpened");
+
+    // Stale epoch returns already_resolved
+    auto stale = v2_cli.call<PromptV2Result>(PromptV2Answer{
+        p2.prompt_id, p2.prompt_epoch + 9, "req-stale", false,
+        {PromptQuestionAnswer{"q1", 0, -1, {0}, ""}}});
+    check(stale.status == "already_resolved" && stale.option_index == -1,
+          "stale prompt_epoch returns already_resolved");
+
+    // Multi-select + multiline custom text
+    PromptV2Answer ans{
+        p2.prompt_id,
+        p2.prompt_epoch,
+        "req-v2-multi",
+        false,
+        {PromptQuestionAnswer{"q1", 0, -1, {0, 1}, "ship now\nwith checksums"}}};
+    auto r2 = v2_cli.call<PromptV2Result>(ans);
+    check(r2.status == "answered" && r2.option_index == 0 &&
+              r2.answers.size() == 1 &&
+              r2.answers[0].selected_indices == std::vector<int32_t>({0, 1}) &&
+              r2.answers[0].selected_labels ==
+                  std::vector<std::string>({"Linux", "ARM64"}) &&
+              r2.answers[0].custom_text == "ship now\nwith checksums" &&
+              r2.answers[0].answer ==
+                  "Linux, ARM64: ship now\nwith checksums",
+          "PromptV2Answer multi-select + multiline custom_text result");
+
+    // Idempotent retry with same request_id returns original result
+    auto r2_retry = v2_cli.call<PromptV2Result>(ans);
+    check(r2_retry.status == "answered" && r2_retry.option_index == 0 &&
+              r2_retry.answers.size() == 1 &&
+              r2_retry.answers[0].answer == r2.answers[0].answer,
+          "PromptV2Answer idempotent retry returns identical result");
+
+    // Push events match client capabilities (v2 gets PromptV2Result, v1 gets PromptResult)
+    auto ev_r2 = v2_cli.push<PromptV2Result>(
+        [&](const PromptV2Result &r) { return r.prompt_id == p2.prompt_id; });
+    check(ev_r2.status == "answered" && ev_r2.answers.size() == 1,
+          "v2 client received PromptV2Result push");
+    auto ev_r1 = v1_cli.push<PromptResult>(
+        [&](const PromptResult &r) { return r.prompt_id == p2.prompt_id; });
+    check(ev_r1.status == "answered" && ev_r1.option_index == 0,
+          "v1 client received downgraded PromptResult push");
+
+    // MCP caller unblocked with v2 structuredContent
+    Packet mcp_pkt;
+    for (;;) {
+      mcp_pkt = receive_packet(mcp_cli.fd.fd);
+      if (mcp_pkt.request_id.value == mcp_cli.seq)
+        break;
+    }
+    auto *mcp_resp = std::get_if<McpResponse>(&mcp_pkt.message);
+    check(mcp_resp != nullptr &&
+              mcp_resp->json.find("\"schema_version\":2") != std::string::npos &&
+              mcp_resp->json.find("Linux, ARM64: ship now\\nwith checksums") !=
+                  std::string::npos,
+          "MCP side2_ask_user completed with v2 structuredContent");
+  }
+
   a.call<Ack>(TerminalInputBytes{sid, "\n"});
   check(a.push<TerminalExited>([&](const TerminalExited &e) {
            return e.session_id == sid;

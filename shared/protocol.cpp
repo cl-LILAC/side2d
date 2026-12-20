@@ -379,4 +379,88 @@ TerminalFrame unpack_frame(const CompactTerminalFrame &frame) {
   }
   return out;
 }
+
+PromptOpened downgrade_prompt_v1(const PromptV2Opened &p) {
+  PromptOpened out;
+  out.daemon_id = p.daemon_id;
+  out.session_id = p.session_id;
+  out.prompt_id = p.prompt_id;
+  out.prompt_epoch = p.prompt_epoch;
+  if (!p.questions.empty()) {
+    const auto &q0 = p.questions[0];
+    out.question = q0.question;
+    out.options.reserve(q0.options.size());
+    for (const auto &opt : q0.options)
+      out.options.push_back(opt.label);
+  } else {
+    out.question = p.title;
+  }
+  return out;
+}
+
+PromptV2Opened upgrade_prompt_v1(const PromptOpened &p) {
+  PromptV2Opened out;
+  out.daemon_id = p.daemon_id;
+  out.session_id = p.session_id;
+  out.prompt_id = p.prompt_id;
+  out.prompt_epoch = p.prompt_epoch;
+  PromptQuestionSpec q;
+  q.id = "q1";
+  q.question = p.question;
+  q.multi_select = false;
+  q.allow_custom = false;
+  q.options.reserve(p.options.size());
+  for (const auto &label : p.options)
+    q.options.push_back(PromptOptionSpec{label, {}, false});
+  out.questions.push_back(std::move(q));
+  return out;
+}
+
+PromptResult downgrade_result_v1(const PromptV2Result &r) {
+  return PromptResult{r.prompt_id, r.prompt_epoch, r.status, r.option_index};
+}
+
+PromptV2Result upgrade_result_v1(const PromptResult &r,
+                                 const PromptV2Opened *prompt) {
+  PromptV2Result out;
+  out.prompt_id = r.prompt_id;
+  out.prompt_epoch = r.prompt_epoch;
+  out.status = r.status;
+  out.option_index = r.option_index;
+  if (r.status == "answered" && r.option_index >= 0) {
+    PromptQuestionResult qr;
+    qr.id = (prompt && !prompt->questions.empty()) ? prompt->questions[0].id
+                                                   : "q1";
+    qr.question_index = 0;
+    qr.option_index = r.option_index;
+    qr.selected_indices.push_back(r.option_index);
+    if (prompt && !prompt->questions.empty() &&
+        size_t(r.option_index) < prompt->questions[0].options.size()) {
+      const auto &lbl =
+          prompt->questions[0].options[size_t(r.option_index)].label;
+      qr.selected_labels.push_back(lbl);
+      qr.answer = lbl;
+    }
+    out.answers.push_back(std::move(qr));
+  }
+  return out;
+}
+
+PromptV2Answer upgrade_answer_v1(const PromptAnswer &a) {
+  PromptV2Answer out;
+  out.prompt_id = a.prompt_id;
+  out.prompt_epoch = a.prompt_epoch;
+  out.request_id = a.request_id;
+  if (a.option_index == -1) {
+    out.cancel = true;
+  } else {
+    out.cancel = false;
+    PromptQuestionAnswer qa;
+    qa.question_index = 0;
+    qa.option_index = a.option_index;
+    qa.selected_indices.push_back(a.option_index);
+    out.answers.push_back(std::move(qa));
+  }
+  return out;
+}
 } // namespace side2

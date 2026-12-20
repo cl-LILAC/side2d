@@ -1623,6 +1623,63 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         assert p_hub.poll() is None, "Hub A crashed after WS disconnect"
         assert p_peer.poll() is None, "Peer B crashed after WS disconnect"
 
+        # Verify Fleet Prompt V2 forwarding (prompt.created, prompt.list, prompt.answer, prompt.resolved)
+        from mcp_test_client import Bridge
+        ctl = str(Path(exe).resolve().with_name("side2ctl"))
+        peer_bridge = Bridge(ctl, sock_peer)
+        try:
+            peer_bridge.initialize()
+            c.events.clear()
+            pseq = peer_bridge.send(
+                "tools/call",
+                {
+                    "name": "side2_ask_user",
+                    "arguments": {
+                        "title": "Remote Fleet Prompt",
+                        "question": "Enable remote modes?",
+                        "options": [
+                            {"label": "Fast", "description": "Quick mode", "recommended": True},
+                            {"label": "Safe", "description": "Strict mode"},
+                        ],
+                        "multi_select": True,
+                        "allow_custom": True,
+                    },
+                },
+            )
+            ev_pc = c.wait_event(
+                lambda e: e["event"] == "prompt.created" and e["host"] == "peer2"
+            )
+            rp = ev_pc["payload"]
+            assert rp["schema_version"] == 2 and rp["title"] == "Remote Fleet Prompt", rp
+            assert rp["multi_select"] is True and len(rp["questions"]) == 1, rp
+            rlist = c.call("prompt.list", {"host": "peer2"})
+            assert rlist["ok"] and any(
+                x["prompt_id"] == rp["prompt_id"] and x["title"] == "Remote Fleet Prompt"
+                for x in rlist["payload"]["prompts"]
+            ), rlist
+            rans = c.call(
+                "prompt.answer",
+                {
+                    "host": "peer2",
+                    "prompt_id": rp["prompt_id"],
+                    "prompt_epoch": rp["prompt_epoch"],
+                    "request_id": "fleet-v2-1",
+                    "selected_indices": [0, 1],
+                    "custom_text": "remote note\nline 2",
+                },
+            )
+            assert rans["ok"] and rans["payload"]["status"] == "answered", rans
+            assert rans["payload"]["selected_indices"] == [0, 1], rans
+            assert rans["payload"]["custom_text"] == "remote note\nline 2", rans
+            ev_pr = c.wait_event(
+                lambda e: e["event"] == "prompt.resolved" and e["host"] == "peer2"
+            )
+            assert ev_pr["payload"] == rans["payload"], ev_pr
+            preply = peer_bridge.reply(pseq)
+            assert preply["structuredContent"]["answer"] == "Fast, Safe: remote note\nline 2", preply
+        finally:
+            peer_bridge.close()
+
         # Original client remains fully functional and receives peer terminal.exited event
         c.events.clear()
         cl_peer = c.call(
@@ -1661,6 +1718,367 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         stop_daemon(p_peer)
 
 
+def test_prompt_v2(exe: str, root: Path):
+    """End-to-end Prompt V2 tests over MCP side2_ask_user + side2.v2 WebSocket:
+    1. Legacy v1 side2_ask_user + legacy prompt.answer (full backwards compat)
+    2. Multi-select + custom multiline text + option metadata
+    3. allow_custom=false rejection + pure freeform (options=[])
+    4. Batched multi-question round (single + multi + custom)
+    5. Idempotent request_id replay + stale prompt_epoch rejection
+    6. Cancel via legacy option_index=-1 and v2 cancel=true
+    """
+    from mcp_test_client import Bridge
+
+    proc, sock, ws_sock = start_daemon(exe, root)
+    ctl = str(Path(exe).resolve().with_name("side2ctl"))
+    c = UnixWsClient(ws_sock, protocol="side2.v2")
+    assert c.status == 101
+    _ = c.recv_json()  # welcome
+    bridge = Bridge(ctl, sock)
+    try:
+        bridge.initialize()
+
+        # 1. Legacy v1 side2_ask_user + legacy ws_v2 prompt.answer
+        seq = bridge.send(
+            "tools/call",
+            {
+                "name": "side2_ask_user",
+                "arguments": {
+                    "question": "Legacy question?",
+                    "options": ["Alpha", "Beta"],
+                },
+            },
+        )
+        ev = c.wait_event(lambda e: e["event"] == "prompt.created")
+        p = ev["payload"]
+        assert p["schema_version"] == 2, p
+        assert p["question"] == "Legacy question?", p
+        assert p["options"] == ["Alpha", "Beta"], p
+        assert p["multi_select"] is False and p["allow_custom"] is True, p
+        assert len(p["questions"]) == 1, p
+        assert p["questions"][0]["id"] == "q1", p
+        assert [o["label"] for o in p["questions"][0]["options"]] == ["Alpha", "Beta"], p
+
+        listed = c.call("prompt.list")
+        assert listed["ok"] and len(listed["payload"]["prompts"]) == 1, listed
+        assert listed["payload"]["prompts"][0]["prompt_id"] == p["prompt_id"], listed
+
+        # Stale prompt_epoch returns already_resolved
+        stale = c.call(
+            "prompt.answer",
+            {
+                "prompt_id": p["prompt_id"],
+                "prompt_epoch": str(int(p["prompt_epoch"]) + 5),
+                "request_id": "req-stale-1",
+                "option_index": 0,
+            },
+        )
+        assert stale["ok"] and stale["payload"]["status"] == "already_resolved", stale
+        assert stale["payload"]["option_index"] == -1, stale
+
+        ans1 = c.call(
+            "prompt.answer",
+            {
+                "prompt_id": p["prompt_id"],
+                "prompt_epoch": p["prompt_epoch"],
+                "request_id": "req-legacy-1",
+                "option_index": 1,
+            },
+        )
+        assert ans1["ok"], ans1
+        res1 = ans1["payload"]
+        assert res1["status"] == "answered" and res1["option_index"] == 1, res1
+        assert res1["selected_indices"] == [1] and res1["custom_text"] == "", res1
+        assert len(res1["answers"]) == 1 and res1["answers"][0]["answer"] == "Beta", res1
+
+        ev_res = c.wait_event(lambda e: e["event"] == "prompt.resolved")
+        assert ev_res["payload"] == res1, (ev_res, res1)
+
+        mcp_r1 = bridge.reply(seq)
+        assert not mcp_r1.get("isError", False), mcp_r1
+        sc1 = mcp_r1["structuredContent"]
+        assert sc1["status"] == "answered" and sc1["option_index"] == 1, sc1
+        assert sc1["answer"] == "Beta" and sc1["schema_version"] == 2, sc1
+        assert sc1["selected_indices"] == [1] and sc1["selected_labels"] == ["Beta"], sc1
+        assert sc1["custom_text"] == "" and len(sc1["answers"]) == 1, sc1
+
+        # Idempotent retry with same request_id returns identical result
+        retry1 = c.call(
+            "prompt.answer",
+            {
+                "prompt_id": p["prompt_id"],
+                "prompt_epoch": p["prompt_epoch"],
+                "request_id": "req-legacy-1",
+                "option_index": 1,
+            },
+        )
+        assert retry1["ok"] and retry1["payload"] == res1, retry1
+
+        # Different request_id on already-resolved prompt returns already_resolved
+        late1 = c.call(
+            "prompt.answer",
+            {
+                "prompt_id": p["prompt_id"],
+                "prompt_epoch": p["prompt_epoch"],
+                "request_id": "req-legacy-2",
+                "option_index": 0,
+            },
+        )
+        assert late1["ok"] and late1["payload"]["status"] == "already_resolved", late1
+
+        # 2. Multi-select + option descriptions/recommended + multiline custom_text
+        seq = bridge.send(
+            "tools/call",
+            {
+                "name": "side2_ask_user",
+                "arguments": {
+                    "title": "Build Options",
+                    "question": "Select features to enable",
+                    "options": [
+                        {"label": "TLS", "description": "Enable mTLS", "recommended": True},
+                        {"label": "Metrics", "description": "Prometheus endpoint"},
+                        "Tracing",
+                    ],
+                    "multi_select": True,
+                    "allow_custom": True,
+                    "custom_placeholder": "Extra flags...",
+                },
+            },
+        )
+        ev = c.wait_event(lambda e: e["event"] == "prompt.created")
+        p2 = ev["payload"]
+        assert p2["title"] == "Build Options" and p2["multi_select"] is True, p2
+        assert p2["custom_placeholder"] == "Extra flags...", p2
+        assert p2["questions"][0]["options"][0]["recommended"] is True, p2
+        assert p2["questions"][0]["options"][0]["description"] == "Enable mTLS", p2
+        assert p2["options"] == ["TLS", "Metrics", "Tracing"], p2
+
+        multiline = "enable debug logs\nkeep artifacts"
+        ans2 = c.call(
+            "prompt.answer",
+            {
+                "prompt_id": p2["prompt_id"],
+                "prompt_epoch": p2["prompt_epoch"],
+                "request_id": "req-multi-1",
+                "selected_indices": [2, 0, 2],  # tests dedupe + ascending sort
+                "custom_text": multiline,
+            },
+        )
+        assert ans2["ok"], ans2
+        res2 = ans2["payload"]
+        assert res2["status"] == "answered" and res2["option_index"] == 0, res2
+        assert res2["selected_indices"] == [0, 2], res2
+        assert res2["custom_text"] == multiline, res2
+        assert res2["answers"][0]["selected_labels"] == ["TLS", "Tracing"], res2
+        assert res2["answers"][0]["answer"] == f"TLS, Tracing: {multiline}", res2
+
+        mcp_r2 = bridge.reply(seq)
+        sc2 = mcp_r2["structuredContent"]
+        assert sc2["selected_indices"] == [0, 2], sc2
+        assert sc2["selected_labels"] == ["TLS", "Tracing"], sc2
+        assert sc2["custom_text"] == multiline, sc2
+        assert sc2["answer"] == f"TLS, Tracing: {multiline}", sc2
+        _ = c.wait_event(lambda e: e["event"] == "prompt.resolved")
+
+        # 3. allow_custom=false rejects custom text; empty options + allow_custom=false rejected
+        bad_ask = bridge.request(
+            "tools/call",
+            {
+                "name": "side2_ask_user",
+                "arguments": {
+                    "question": "Impossible",
+                    "options": [],
+                    "allow_custom": False,
+                },
+            },
+        )
+        assert bad_ask.get("isError") is True, bad_ask
+
+        seq = bridge.send(
+            "tools/call",
+            {
+                "name": "side2_ask_user",
+                "arguments": {
+                    "question": "Strict choice",
+                    "options": ["Yes", "No"],
+                    "allow_custom": False,
+                },
+            },
+        )
+        ev = c.wait_event(lambda e: e["event"] == "prompt.created")
+        p3 = ev["payload"]
+        assert p3["allow_custom"] is False, p3
+
+        bad_custom = c.call(
+            "prompt.answer",
+            {
+                "prompt_id": p3["prompt_id"],
+                "prompt_epoch": p3["prompt_epoch"],
+                "request_id": "req-strict-bad",
+                "custom_text": "nope",
+            },
+        )
+        assert bad_custom["ok"] is False, bad_custom
+
+        # Cancel via v2 cancel=true
+        cancel3 = c.call(
+            "prompt.answer",
+            {
+                "prompt_id": p3["prompt_id"],
+                "prompt_epoch": p3["prompt_epoch"],
+                "request_id": "req-strict-cancel",
+                "cancel": True,
+            },
+        )
+        assert cancel3["ok"] and cancel3["payload"]["status"] == "cancelled", cancel3
+        assert cancel3["payload"]["option_index"] == -1, cancel3
+        mcp_r3 = bridge.reply(seq)
+        assert mcp_r3.get("isError") is True, mcp_r3
+        assert mcp_r3["structuredContent"]["status"] == "cancelled", mcp_r3
+        _ = c.wait_event(lambda e: e["event"] == "prompt.resolved")
+
+        # 4. Pure freeform question (options: [], allow_custom: true)
+        seq = bridge.send(
+            "tools/call",
+            {
+                "name": "side2_ask_user",
+                "arguments": {
+                    "question": "Describe the bug",
+                    "options": [],
+                    "allow_custom": True,
+                    "custom_placeholder": "Steps to reproduce...",
+                },
+            },
+        )
+        ev = c.wait_event(lambda e: e["event"] == "prompt.created")
+        p4 = ev["payload"]
+        assert p4["options"] == [] and p4["allow_custom"] is True, p4
+
+        free_text = "1. Open app\n2. Click button"
+        ans4 = c.call(
+            "prompt.answer",
+            {
+                "prompt_id": p4["prompt_id"],
+                "prompt_epoch": p4["prompt_epoch"],
+                "request_id": "req-free-1",
+                "custom_text": free_text,
+            },
+        )
+        assert ans4["ok"] and ans4["payload"]["option_index"] == -1, ans4
+        assert ans4["payload"]["custom_text"] == free_text, ans4
+        assert ans4["payload"]["answers"][0]["answer"] == free_text, ans4
+        mcp_r4 = bridge.reply(seq)
+        assert not mcp_r4.get("isError", False), mcp_r4
+        assert mcp_r4["structuredContent"]["answer"] == free_text, mcp_r4
+        assert mcp_r4["structuredContent"]["option_index"] == -1, mcp_r4
+        _ = c.wait_event(lambda e: e["event"] == "prompt.resolved")
+
+        # 5. Batched multi-question round (3 mixed single / multi / freeform questions)
+        seq = bridge.send(
+            "tools/call",
+            {
+                "name": "side2_ask_user",
+                "arguments": {
+                    "title": "Architecture Review",
+                    "questions": [
+                        {
+                            "id": "db",
+                            "header": "Database",
+                            "question": "Primary storage?",
+                            "options": [
+                                {"label": "SQLite", "description": "Embedded", "recommended": True},
+                                {"label": "Postgres", "description": "Server"},
+                            ],
+                            "allow_custom": False,
+                        },
+                        {
+                            "id": "obs",
+                            "header": "Observability",
+                            "question": "Telemetry layers?",
+                            "options": ["Logs", "Metrics", "Traces"],
+                            "multi_select": True,
+                        },
+                        {
+                            "id": "notes",
+                            "header": "Notes",
+                            "question": "Any rollout constraints?",
+                            "options": [],
+                            "allow_custom": True,
+                        },
+                    ],
+                },
+            },
+        )
+        ev = c.wait_event(lambda e: e["event"] == "prompt.created")
+        p5 = ev["payload"]
+        assert p5["title"] == "Architecture Review" and len(p5["questions"]) == 3, p5
+        assert p5["question"] == "Primary storage?" and p5["options"] == ["SQLite", "Postgres"], p5
+
+        # Incomplete batch rejected while prompt stays pending
+        incomplete = c.call(
+            "prompt.answer",
+            {
+                "prompt_id": p5["prompt_id"],
+                "prompt_epoch": p5["prompt_epoch"],
+                "request_id": "req-batch-bad",
+                "answers": [{"id": "db", "option_index": 0}],
+            },
+        )
+        assert incomplete["ok"] is False, incomplete
+
+        # Duplicate question_index rejected
+        dup_qi = c.call(
+            "prompt.answer",
+            {
+                "prompt_id": p5["prompt_id"],
+                "prompt_epoch": p5["prompt_epoch"],
+                "request_id": "req-batch-dup",
+                "answers": [
+                    {"question_index": 0, "option_index": 0},
+                    {"question_index": 0, "option_index": 1},
+                    {"question_index": 2, "custom_text": "hi"},
+                ],
+            },
+        )
+        assert dup_qi["ok"] is False, dup_qi
+
+        # Full batch answered by id (out-of-order to verify id matching)
+        ans5 = c.call(
+            "prompt.answer",
+            {
+                "prompt_id": p5["prompt_id"],
+                "prompt_epoch": p5["prompt_epoch"],
+                "request_id": "req-batch-ok",
+                "answers": [
+                    {"id": "notes", "custom_text": "Zero downtime\nCanary first"},
+                    {"id": "db", "option_index": 0},
+                    {"id": "obs", "selected_indices": [0, 2]},
+                ],
+            },
+        )
+        assert ans5["ok"], ans5
+        res5 = ans5["payload"]
+        assert res5["status"] == "answered" and res5["option_index"] == 0, res5
+        assert len(res5["answers"]) == 3, res5
+        assert res5["answers"][0]["id"] == "db" and res5["answers"][0]["answer"] == "SQLite", res5
+        assert res5["answers"][1]["id"] == "obs" and res5["answers"][1]["selected_labels"] == ["Logs", "Traces"], res5
+        assert res5["answers"][2]["id"] == "notes" and res5["answers"][2]["custom_text"] == "Zero downtime\nCanary first", res5
+
+        ev_res5 = c.wait_event(lambda e: e["event"] == "prompt.resolved")
+        assert ev_res5["payload"] == res5, ev_res5
+
+        mcp_r5 = bridge.reply(seq)
+        assert not mcp_r5.get("isError", False), mcp_r5
+        sc5 = mcp_r5["structuredContent"]
+        assert sc5["schema_version"] == 2 and sc5["title"] == "Architecture Review", sc5
+        assert len(sc5["answers"]) == 3 and sc5["answers"][1]["answer"] == "Logs, Traces", sc5
+        assert sc5["answers"][2]["answer"] == "Zero downtime\nCanary first", sc5
+    finally:
+        bridge.close()
+        c.close()
+        stop_daemon(proc)
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: ws_v2_test.py <path/to/side2d>", file=sys.stderr)
@@ -1688,6 +2106,7 @@ def main():
         test_forked_peer_fd_reuse(exe, root / "reuse")
         test_fleet_metadata_before_attach(exe, root / "meta")
         test_fleet_remote_attach_and_streaming(exe, root / "fleet_remote")
+        test_prompt_v2(exe, root / "prompt_v2")
         print("ws_v2_test: ALL CHECKS PASSED")
     finally:
         shutil.rmtree(root, ignore_errors=True)

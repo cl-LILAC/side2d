@@ -1069,24 +1069,85 @@ Json json_terminal_summary(const TerminalSummary &s) {
   };
 }
 
-Json json_prompt(const PromptOpened &p) {
+Json json_prompt_v2(const PromptV2Opened &p) {
+  const PromptQuestionSpec *q0 = p.questions.empty() ? nullptr : &p.questions[0];
+  Json v1_options = Json::array();
+  if (q0) {
+    for (const auto &o : q0->options)
+      v1_options.push_back(o.label);
+  }
+  Json qs = Json::array();
+  for (const auto &q : p.questions) {
+    Json opts = Json::array();
+    for (const auto &o : q.options) {
+      opts.push_back({
+          {"label", o.label},
+          {"description", o.description},
+          {"recommended", o.recommended},
+      });
+    }
+    qs.push_back({
+        {"id", q.id},
+        {"header", q.header},
+        {"question", q.question},
+        {"options", std::move(opts)},
+        {"multi_select", q.multi_select},
+        {"allow_custom", q.allow_custom},
+        {"custom_placeholder", q.custom_placeholder},
+    });
+  }
   return {
       {"daemon_id", u64_str(p.daemon_id.value)},
       {"session_id", u64_str(p.session_id.value)},
       {"prompt_id", u64_str(p.prompt_id)},
       {"prompt_epoch", u64_str(p.prompt_epoch)},
-      {"question", p.question},
-      {"options", p.options},
+      {"question", q0 ? q0->question : p.title},
+      {"options", std::move(v1_options)},
+      {"schema_version", 2},
+      {"title", p.title},
+      {"multi_select", q0 ? q0->multi_select : false},
+      {"allow_custom", q0 ? q0->allow_custom : true},
+      {"custom_placeholder", q0 ? q0->custom_placeholder : std::string{}},
+      {"questions", std::move(qs)},
   };
 }
 
-Json json_prompt_result(const PromptResult &r) {
+Json json_prompt(const PromptOpened &p) {
+  return json_prompt_v2(upgrade_prompt_v1(p));
+}
+
+Json json_prompt_result_v2(const PromptV2Result &r) {
+  Json ans_arr = Json::array();
+  for (const auto &a : r.answers) {
+    ans_arr.push_back({
+        {"id", a.id},
+        {"question_index", a.question_index},
+        {"option_index", a.option_index},
+        {"selected_indices", a.selected_indices},
+        {"selected_labels", a.selected_labels},
+        {"custom_text", a.custom_text},
+        {"answer", a.answer},
+    });
+  }
+  Json sel_indices = Json::array();
+  std::string custom_text;
+  if (!r.answers.empty()) {
+    sel_indices = r.answers[0].selected_indices;
+    custom_text = r.answers[0].custom_text;
+  }
   return {
       {"prompt_id", u64_str(r.prompt_id)},
       {"prompt_epoch", u64_str(r.prompt_epoch)},
       {"status", r.status},
       {"option_index", r.option_index},
+      {"selected_indices", std::move(sel_indices)},
+      {"custom_text", std::move(custom_text)},
+      {"answers", std::move(ans_arr)},
   };
+}
+
+Json json_prompt_result(const PromptResult &r) {
+  return json_prompt_result_v2(upgrade_result_v1(r));
 }
 
 Json json_fleet_peer(const FleetPeerInfo &p) {
@@ -1210,8 +1271,16 @@ std::optional<EncodedEvent> translate_message_to_event(const Message &msg) {
              {"alive", st->alive},
              {"exit_status", st->exit_status}}};
   }
+  if (const auto *po2 = std::get_if<PromptV2Opened>(&msg)) {
+    return EncodedEvent{"prompt.created", Scope::PromptRead,
+                        json_prompt_v2(*po2)};
+  }
   if (const auto *po = std::get_if<PromptOpened>(&msg)) {
     return EncodedEvent{"prompt.created", Scope::PromptRead, json_prompt(*po)};
+  }
+  if (const auto *pr2 = std::get_if<PromptV2Result>(&msg)) {
+    return EncodedEvent{"prompt.resolved", Scope::PromptRead,
+                        json_prompt_result_v2(*pr2)};
   }
   if (const auto *pr = std::get_if<PromptResult>(&msg)) {
     return EncodedEvent{"prompt.resolved", Scope::PromptRead,
@@ -2352,7 +2421,9 @@ struct WsV2Server::Impl {
       host.forward_peer_packet(
           pcookie,
           Packet{RequestId{neg_rid},
-                 ClientNegotiate{WireCapLifecycleEvents | WireCapTranscriptPush, 16, 0, 0}});
+                 ClientNegotiate{WireCapLifecycleEvents |
+                                     WireCapTranscriptPush | WireCapPromptV2,
+                                 16, 0, 0}});
       pit = c.peer_bindings.find(eff_host);
       if (pit == c.peer_bindings.end())
         throw Problem(ErrorCode::Io, "peer disconnected during bind");
@@ -2597,6 +2668,10 @@ struct WsV2Server::Impl {
                    std::get_if<TerminalStatusUpdate>(&pkt.message)) {
       if (constrained &&
           !allows_session(c.caller, st->session_id.value, std::nullopt))
+        return;
+    } else if (const auto *po2 = std::get_if<PromptV2Opened>(&pkt.message)) {
+      if (constrained && po2->session_id.value &&
+          !allows_session(c.caller, po2->session_id.value, std::nullopt))
         return;
     } else if (const auto *po = std::get_if<PromptOpened>(&pkt.message)) {
       if (constrained && po->session_id.value &&
@@ -2961,8 +3036,12 @@ struct WsV2Server::Impl {
                 : std::nullopt;
         return allows_session(call_ctx, st->session_id.value, owning_sp);
       }
+      if (const auto *po2 = std::get_if<PromptV2Opened>(&ev))
+        return may_see_prompt(call_ctx, po2->session_id);
       if (const auto *po = std::get_if<PromptOpened>(&ev))
         return may_see_prompt(call_ctx, po->session_id);
+      if (const auto *pr2 = std::get_if<PromptV2Result>(&ev))
+        return may_see_result(call_ctx, pr2->prompt_id, pr2->prompt_epoch);
       if (const auto *pr = std::get_if<PromptResult>(&ev))
         return may_see_result(call_ctx, pr->prompt_id, pr->prompt_epoch);
       return true;
@@ -4129,7 +4208,16 @@ struct WsV2Server::Impl {
 
       if (method == "prompt.list") {
         enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
-        dispatch_msg(PromptsRead{}, [this, call_ctx](const Message &reply) -> Json {
+        dispatch_msg(PromptsV2Read{}, [this, call_ctx](const Message &reply) -> Json {
+          if (const auto *pl2 = std::get_if<PromptV2Listing>(&reply)) {
+            Json arr = Json::array();
+            for (const auto &p : pl2->prompts) {
+              if (!may_see_prompt(call_ctx, p.session_id))
+                continue;
+              arr.push_back(json_prompt_v2(p));
+            }
+            return {{"prompts", std::move(arr)}};
+          }
           if (const auto *pl = std::get_if<PromptListing>(&reply)) {
             Json arr = Json::array();
             for (const auto &p : pl->prompts) {
@@ -4146,15 +4234,139 @@ struct WsV2Server::Impl {
 
       if (method == "prompt.answer") {
         enforce_resource(call_ctx, eff_host, std::nullopt, std::nullopt);
-        PromptAnswer pa;
+        PromptV2Answer pa;
         pa.prompt_id = req_u64(req, "prompt_id");
         pa.prompt_epoch = req_u64(req, "prompt_epoch", 0);
         if (!may_see_result(call_ctx, pa.prompt_id, pa.prompt_epoch))
           throw PermissionDenied("permission_denied: prompt outside grant");
         pa.request_id = req_str(req, "request_id", "");
-        pa.option_index = int32_t(req_i64(req, "option_index"));
+
+        const Json *cancel_p = lookup_param(req, "cancel");
+        const Json *opt_p = lookup_param(req, "option_index");
+        const Json *sel_p = lookup_param(req, "selected_indices");
+        const Json *custom_p = lookup_param(req, "custom_text");
+        const Json *answers_p = lookup_param(req, "answers");
+        bool has_cancel = cancel_p && !cancel_p->is_null();
+        bool has_opt = opt_p && !opt_p->is_null();
+        bool has_sel = sel_p && !sel_p->is_null();
+        bool has_custom = custom_p && !custom_p->is_null();
+        bool has_answers = answers_p && !answers_p->is_null();
+
+        auto parse_i32_array = [](const Json &arr, const char *field) {
+          if (!arr.is_array())
+            throw Problem(ErrorCode::Invalid,
+                          std::string("expected array field: ") + field);
+          std::vector<int32_t> out;
+          out.reserve(arr.size());
+          for (const auto &el : arr) {
+            if (!el.is_number_integer())
+              throw Problem(ErrorCode::Invalid,
+                            std::string("expected integer in ") + field);
+            int64_t v = el.get<int64_t>();
+            if (v < INT32_MIN || v > INT32_MAX)
+              throw Problem(ErrorCode::Invalid,
+                            std::string("integer out of range in ") + field);
+            out.push_back(int32_t(v));
+          }
+          return out;
+        };
+
+        if (has_cancel && req_bool(req, "cancel", false)) {
+          pa.cancel = true;
+        } else if (has_answers) {
+          if (!answers_p->is_array())
+            throw Problem(ErrorCode::Invalid,
+                          "expected array field: answers");
+          pa.answers.reserve(answers_p->size());
+          for (size_t i = 0; i < answers_p->size(); ++i) {
+            const auto &item = (*answers_p)[i];
+            if (!item.is_object())
+              throw Problem(ErrorCode::Invalid,
+                            "expected object in answers array");
+            PromptQuestionAnswer qa;
+            if (auto it = item.find("id");
+                it != item.end() && !it->is_null()) {
+              if (!it->is_string())
+                throw Problem(ErrorCode::Invalid,
+                              "expected string field: id");
+              qa.id = it->get<std::string>();
+            }
+            if (auto it = item.find("question_index");
+                it != item.end() && !it->is_null()) {
+              auto qi = parse_u64_val(*it);
+              if (!qi || *qi > UINT32_MAX)
+                throw Problem(ErrorCode::Invalid,
+                              "invalid uint32 field: question_index");
+              qa.question_index = uint32_t(*qi);
+            } else if (qa.id.empty()) {
+              qa.question_index = uint32_t(i);
+            }
+            if (auto it = item.find("option_index");
+                it != item.end() && !it->is_null()) {
+              if (!it->is_number_integer())
+                throw Problem(ErrorCode::Invalid,
+                              "expected integer field: option_index");
+              int64_t v = it->get<int64_t>();
+              if (v < INT32_MIN || v > INT32_MAX)
+                throw Problem(ErrorCode::Invalid,
+                              "integer out of range: option_index");
+              qa.option_index = int32_t(v);
+            }
+            if (auto it = item.find("selected_indices");
+                it != item.end() && !it->is_null()) {
+              qa.selected_indices = parse_i32_array(*it, "selected_indices");
+            }
+            if (auto it = item.find("custom_text");
+                it != item.end() && !it->is_null()) {
+              if (!it->is_string())
+                throw Problem(ErrorCode::Invalid,
+                              "expected string field: custom_text");
+              qa.custom_text = it->get<std::string>();
+            }
+            pa.answers.push_back(std::move(qa));
+          }
+        } else if (has_opt && !has_cancel && !has_sel && !has_custom) {
+          int64_t opt = req_i64(req, "option_index");
+          if (opt < INT32_MIN || opt > INT32_MAX)
+            throw Problem(ErrorCode::Invalid,
+                          "integer out of range: option_index");
+          if (opt == -1) {
+            pa.cancel = true;
+          } else {
+            PromptQuestionAnswer qa;
+            qa.question_index = 0;
+            qa.option_index = int32_t(opt);
+            qa.selected_indices.push_back(int32_t(opt));
+            pa.answers.push_back(std::move(qa));
+          }
+        } else if (has_opt || has_sel || has_custom) {
+          PromptQuestionAnswer qa;
+          qa.question_index = 0;
+          if (has_opt) {
+            int64_t opt = req_i64(req, "option_index");
+            if (opt < INT32_MIN || opt > INT32_MAX)
+              throw Problem(ErrorCode::Invalid,
+                            "integer out of range: option_index");
+            qa.option_index = int32_t(opt);
+          }
+          if (has_sel)
+            qa.selected_indices = parse_i32_array(*sel_p, "selected_indices");
+          if (has_custom) {
+            if (!custom_p->is_string())
+              throw Problem(ErrorCode::Invalid,
+                            "expected string field: custom_text");
+            qa.custom_text = custom_p->get<std::string>();
+          }
+          pa.answers.push_back(std::move(qa));
+        } else {
+          throw Problem(ErrorCode::Invalid,
+                        "missing answer payload for prompt.answer");
+        }
+
         audit_target = "prompt:" + u64_str(pa.prompt_id);
         dispatch_msg(std::move(pa), [](const Message &reply) -> Json {
+          if (const auto *pr2 = std::get_if<PromptV2Result>(&reply))
+            return json_prompt_result_v2(*pr2);
           if (const auto *pr = std::get_if<PromptResult>(&reply))
             return json_prompt_result(*pr);
           throw Problem(ErrorCode::Io, "unexpected reply for prompt.answer");
@@ -5956,8 +6168,14 @@ struct WsV2Server::Impl {
           if (!allows_session(c.caller, st->session_id.value, owning_sp))
             continue;
         }
+      } else if (const auto *po2 = std::get_if<PromptV2Opened>(&msg)) {
+        if (!may_see_prompt(c.caller, po2->session_id))
+          continue;
       } else if (const auto *po = std::get_if<PromptOpened>(&msg)) {
         if (!may_see_prompt(c.caller, po->session_id))
+          continue;
+      } else if (const auto *pr2 = std::get_if<PromptV2Result>(&msg)) {
+        if (!may_see_result(c.caller, pr2->prompt_id, pr2->prompt_epoch))
           continue;
       } else if (const auto *pr = std::get_if<PromptResult>(&msg)) {
         if (!may_see_result(c.caller, pr->prompt_id, pr->prompt_epoch))

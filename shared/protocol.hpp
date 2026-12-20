@@ -40,6 +40,7 @@ enum WireCap : uint64_t {
   WireCapAgentV1 = 1ULL << 12,
   WireCapAgentSubmit = 1ULL << 13, // holder only
   WireCapAgentPromptV2 = 1ULL << 14, // holder recognizes additional idle layouts
+  WireCapPromptV2 = 1ULL << 15,
 };
 constexpr size_t max_frame = 16 * 1024 * 1024;
 using Bytes = std::vector<uint8_t>;
@@ -1111,6 +1112,69 @@ struct AgentSubmit {
   std::string harness, external_session_id, text;
   FIELDS(session_id, generation, harness, external_session_id, text)
 };
+// --- Prompt V2 additive extensions (negotiated via WireCapPromptV2) ---
+struct PromptOptionSpec {
+  std::string label, description;
+  bool recommended{};
+  FIELDS(label, description, recommended)
+};
+struct PromptQuestionSpec {
+  std::string id, header, question;
+  std::vector<PromptOptionSpec> options;
+  bool multi_select{};
+  bool allow_custom{true};
+  std::string custom_placeholder;
+  FIELDS(id, header, question, options, multi_select, allow_custom,
+         custom_placeholder)
+};
+struct PromptV2Opened {
+  DaemonId daemon_id;
+  SessionId session_id;
+  uint64_t prompt_id{}, prompt_epoch{};
+  std::string title;
+  std::vector<PromptQuestionSpec> questions;
+  FIELDS(daemon_id, session_id, prompt_id, prompt_epoch, title, questions)
+};
+struct PromptsV2Read {
+  FIELDS()
+};
+struct PromptV2Listing {
+  std::vector<PromptV2Opened> prompts;
+  FIELDS(prompts)
+};
+struct PromptQuestionAnswer {
+  std::string id;
+  uint32_t question_index{};
+  int32_t option_index{-1};
+  std::vector<int32_t> selected_indices;
+  std::string custom_text;
+  FIELDS(id, question_index, option_index, selected_indices, custom_text)
+};
+struct PromptV2Answer {
+  uint64_t prompt_id{}, prompt_epoch{};
+  std::string request_id;
+  bool cancel{};
+  std::vector<PromptQuestionAnswer> answers;
+  FIELDS(prompt_id, prompt_epoch, request_id, cancel, answers)
+};
+struct PromptQuestionResult {
+  std::string id;
+  uint32_t question_index{};
+  int32_t option_index{-1};
+  std::vector<int32_t> selected_indices;
+  std::vector<std::string> selected_labels;
+  std::string custom_text;
+  std::string answer;
+  FIELDS(id, question_index, option_index, selected_indices, selected_labels,
+         custom_text, answer)
+};
+struct PromptV2Result {
+  uint64_t prompt_id{}, prompt_epoch{};
+  std::string status;
+  int32_t option_index{-1};
+  std::vector<PromptQuestionResult> answers;
+  FIELDS(prompt_id, prompt_epoch, status, option_index, answers)
+};
 // The zero-based position is the v1 wire opcode. Append new types or bump the
 // version.
 using Message = std::variant<
@@ -1147,7 +1211,9 @@ using Message = std::variant<
     AuthenticateToken, TabUpdateIfRevision, TerminalSendSignal,
     TabAddShellIfRevision, TabCloseIfRevision, SpaceUpdateIfRevision,
     ImageUpload, ImageUploaded,
-    AgentRpc, AgentRpcResult, AgentTurnReport, AgentSubmit>;
+    AgentRpc, AgentRpcResult, AgentTurnReport, AgentSubmit,
+    PromptV2Opened, PromptsV2Read, PromptV2Listing, PromptV2Answer,
+    PromptV2Result>;
 struct Packet {
   RequestId request_id;
   Message message;
@@ -1160,4 +1226,10 @@ uint32_t payload_size(std::span<const uint8_t> prefix);
 bool valid_utf8(std::string_view);
 CompactTerminalFrame pack_frame(const TerminalFrame &frame);
 TerminalFrame unpack_frame(const CompactTerminalFrame &frame);
+PromptOpened downgrade_prompt_v1(const PromptV2Opened &p);
+PromptV2Opened upgrade_prompt_v1(const PromptOpened &p);
+PromptResult downgrade_result_v1(const PromptV2Result &r);
+PromptV2Result upgrade_result_v1(const PromptResult &r,
+                                 const PromptV2Opened *prompt = nullptr);
+PromptV2Answer upgrade_answer_v1(const PromptAnswer &a);
 } // namespace side2

@@ -50,6 +50,8 @@ static_assert(WireCapWorkspaceEdits == (1ULL << 10));
 static_assert(WireCapImageUpload == (1ULL << 11));
 static_assert(WireCapAgentV1 == (1ULL << 12));
 static_assert(WireCapAgentSubmit == (1ULL << 13));
+static_assert(WireCapAgentPromptV2 == (1ULL << 14));
+static_assert(WireCapPromptV2 == (1ULL << 15));
 
 // --- Freeze every existing Message variant ordinal (0..143) ---
 static_assert(std::variant_size_v<Message> >= 144,
@@ -198,6 +200,11 @@ static_assert(variant_index<AgentRpc, Message>() == 140);
 static_assert(variant_index<AgentRpcResult, Message>() == 141);
 static_assert(variant_index<AgentTurnReport, Message>() == 142);
 static_assert(variant_index<AgentSubmit, Message>() == 143);
+static_assert(variant_index<PromptV2Opened, Message>() == 144);
+static_assert(variant_index<PromptsV2Read, Message>() == 145);
+static_assert(variant_index<PromptV2Listing, Message>() == 146);
+static_assert(variant_index<PromptV2Answer, Message>() == 147);
+static_assert(variant_index<PromptV2Result, Message>() == 148);
 
 int g_failures = 0;
 
@@ -822,6 +829,151 @@ int main() {
         return a.session_id == b.session_id && a.path == b.path &&
                a.size_bytes == b.size_bytes;
       });
+
+  // Prompt V2 binary codec roundtrip & v1/v2 conversion checks.
+  {
+    PromptV2Opened p2{
+        DaemonId{42},
+        SessionId{7},
+        99,
+        3,
+        "Deploy plan",
+        {
+            PromptQuestionSpec{
+                "env",
+                "Environment",
+                "Where should we deploy?",
+                {
+                    PromptOptionSpec{"Staging", "Safe sandbox", true},
+                    PromptOptionSpec{"Prod", "Live traffic", false},
+                },
+                false,
+                true,
+                "Or specify region...",
+            },
+            PromptQuestionSpec{
+                "checks",
+                "Checks",
+                "Which checks to run?",
+                {
+                    PromptOptionSpec{"Unit", "", true},
+                    PromptOptionSpec{"E2E", "Full suite", false},
+                },
+                true,
+                false,
+                "",
+            },
+        },
+    };
+    auto wire = encode(Packet{RequestId{30}, p2});
+    check(payload_size(wire) == wire.size() - 4, "PromptV2Opened_size",
+          "payload_size mismatch");
+    auto dec = decode(std::span<const uint8_t>(wire).subspan(4));
+    check(dec.request_id == RequestId{30}, "PromptV2Opened_req", "req mismatch");
+    auto *got = std::get_if<PromptV2Opened>(&dec.message);
+    check(got != nullptr && got->daemon_id == p2.daemon_id &&
+              got->session_id == p2.session_id && got->prompt_id == 99 &&
+              got->prompt_epoch == 3 && got->title == "Deploy plan" &&
+              got->questions.size() == 2 &&
+              got->questions[0].id == "env" &&
+              got->questions[0].header == "Environment" &&
+              got->questions[0].options.size() == 2 &&
+              got->questions[0].options[0].label == "Staging" &&
+              got->questions[0].options[0].description == "Safe sandbox" &&
+              got->questions[0].options[0].recommended &&
+              got->questions[0].allow_custom &&
+              got->questions[0].custom_placeholder == "Or specify region..." &&
+              got->questions[1].multi_select &&
+              !got->questions[1].allow_custom,
+          "PromptV2Opened_roundtrip", "decoded fields mismatch");
+
+    auto v1 = downgrade_prompt_v1(p2);
+    check(v1.daemon_id == p2.daemon_id && v1.session_id == p2.session_id &&
+              v1.prompt_id == 99 && v1.prompt_epoch == 3 &&
+              v1.question == "Where should we deploy?" &&
+              v1.options == std::vector<std::string>{"Staging", "Prod"},
+          "downgrade_prompt_v1", "v1 projection mismatch");
+
+    auto up = upgrade_prompt_v1(v1);
+    check(up.prompt_id == 99 && up.questions.size() == 1 &&
+              up.questions[0].id == "q1" &&
+              up.questions[0].question == "Where should we deploy?" &&
+              up.questions[0].options.size() == 2 &&
+              up.questions[0].options[1].label == "Prod" &&
+              !up.questions[0].multi_select && !up.questions[0].allow_custom,
+          "upgrade_prompt_v1", "upgraded v2 fields mismatch");
+
+    auto rd_wire = encode(Packet{RequestId{31}, PromptsV2Read{}});
+    auto rd_dec = decode(std::span<const uint8_t>(rd_wire).subspan(4));
+    check(std::holds_alternative<PromptsV2Read>(rd_dec.message),
+          "PromptsV2Read_roundtrip", "expected PromptsV2Read");
+
+    PromptV2Listing listing{{p2}};
+    auto ls_wire = encode(Packet{RequestId{32}, listing});
+    auto ls_dec = decode(std::span<const uint8_t>(ls_wire).subspan(4));
+    auto *ls_got = std::get_if<PromptV2Listing>(&ls_dec.message);
+    check(ls_got != nullptr && ls_got->prompts.size() == 1 &&
+              ls_got->prompts[0].prompt_id == 99,
+          "PromptV2Listing_roundtrip", "listing mismatch");
+
+    PromptV2Answer ans{
+        99,
+        3,
+        "req-v2-1",
+        false,
+        {
+            PromptQuestionAnswer{"env", 0, 0, {0}, "line1\nline2"},
+            PromptQuestionAnswer{"checks", 1, 0, {0, 1}, ""},
+        },
+    };
+    auto ans_wire = encode(Packet{RequestId{33}, ans});
+    auto ans_dec = decode(std::span<const uint8_t>(ans_wire).subspan(4));
+    auto *ans_got = std::get_if<PromptV2Answer>(&ans_dec.message);
+    check(ans_got != nullptr && ans_got->prompt_id == 99 &&
+              ans_got->prompt_epoch == 3 && ans_got->request_id == "req-v2-1" &&
+              !ans_got->cancel && ans_got->answers.size() == 2 &&
+              ans_got->answers[0].custom_text == "line1\nline2" &&
+              ans_got->answers[1].selected_indices ==
+                  std::vector<int32_t>({0, 1}),
+          "PromptV2Answer_roundtrip", "answer mismatch");
+
+    PromptV2Result res{
+        99,
+        3,
+        "answered",
+        0,
+        {
+            PromptQuestionResult{"env", 0, 0, {0}, {"Staging"}, "line1\nline2",
+                                 "Staging: line1\nline2"},
+            PromptQuestionResult{"checks", 1, 0, {0, 1}, {"Unit", "E2E"}, "",
+                                 "Unit, E2E"},
+        },
+    };
+    auto res_wire = encode(Packet{RequestId{34}, res});
+    auto res_dec = decode(std::span<const uint8_t>(res_wire).subspan(4));
+    auto *res_got = std::get_if<PromptV2Result>(&res_dec.message);
+    check(res_got != nullptr && res_got->prompt_id == 99 &&
+              res_got->status == "answered" && res_got->option_index == 0 &&
+              res_got->answers.size() == 2 &&
+              res_got->answers[0].answer == "Staging: line1\nline2" &&
+              res_got->answers[1].selected_labels ==
+                  std::vector<std::string>({"Unit", "E2E"}),
+          "PromptV2Result_roundtrip", "result mismatch");
+
+    auto v1_res = downgrade_result_v1(res);
+    check(v1_res.prompt_id == 99 && v1_res.prompt_epoch == 3 &&
+              v1_res.status == "answered" && v1_res.option_index == 0,
+          "downgrade_result_v1", "v1 result mismatch");
+
+    auto up_ans = upgrade_answer_v1(PromptAnswer{99, 3, "legacy-1", 1});
+    check(!up_ans.cancel && up_ans.answers.size() == 1 &&
+              up_ans.answers[0].option_index == 1 &&
+              up_ans.answers[0].selected_indices == std::vector<int32_t>({1}),
+          "upgrade_answer_v1_select", "select upgrade mismatch");
+    auto up_cancel = upgrade_answer_v1(PromptAnswer{99, 3, "legacy-2", -1});
+    check(up_cancel.cancel && up_cancel.answers.empty(),
+          "upgrade_answer_v1_cancel", "cancel upgrade mismatch");
+  }
 
   // Negative codec checks: trailing bytes, unknown opcode, invalid frame length.
   {

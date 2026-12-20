@@ -258,6 +258,26 @@ std::string FleetMesh::classify_transport(const std::string &target) {
   return "custom";
 }
 
+std::optional<PromptAnswer>
+try_downgrade_prompt_v2_answer(const PromptV2Answer &a) {
+  if (a.cancel)
+    return PromptAnswer{a.prompt_id, a.prompt_epoch, a.request_id, -1};
+  if (a.answers.size() == 1) {
+    const auto &qa = a.answers[0];
+    if (qa.question_index == 0 && qa.custom_text.empty()) {
+      if (qa.selected_indices.size() == 1 && qa.selected_indices[0] >= 0) {
+        return PromptAnswer{a.prompt_id, a.prompt_epoch, a.request_id,
+                            qa.selected_indices[0]};
+      }
+      if (qa.selected_indices.empty() && qa.option_index >= 0) {
+        return PromptAnswer{a.prompt_id, a.prompt_epoch, a.request_id,
+                            qa.option_index};
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 struct FleetMesh::Impl {
   enum class Phase {
     Idle,
@@ -288,6 +308,8 @@ struct FleetMesh::Impl {
     SessionId attach_sid;
     FleetMesh::RpcReplyFn rpc_reply;
     uint64_t deadline_ms{};
+    bool upgrade_prompt_reply{};
+    std::optional<PromptV2Opened> cached_prompt;
   };
 
   struct BoundClient {
@@ -308,6 +330,7 @@ struct FleetMesh::Impl {
   struct Peer {
     FleetPeerSpec spec;
     FleetPeerInfo info;
+    std::vector<PromptV2Opened> prompts_v2;
     bool dirty{};
     bool want_connect{};
 
@@ -755,6 +778,7 @@ struct FleetMesh::Impl {
     p.info.statuses.clear();
     p.info.agent_statuses.clear();
     p.info.prompts.clear();
+    p.prompts_v2.clear();
     p.cached_welcome = Welcome{};
     p.server_caps = ServerCapabilities{};
 
@@ -887,7 +911,8 @@ struct FleetMesh::Impl {
                                WireCapTranscriptPush | WireCapHeartbeat |
                                WireCapLifecycleEvents | WireCapTabUpdateIfRevision |
                                WireCapTerminalSendSignal | WireCapWorkspaceEdits |
-                               WireCapImageUpload | WireCapAgentV1;
+                               WireCapImageUpload | WireCapAgentV1 |
+                               WireCapPromptV2;
           send_internal(p, ClientNegotiate{want_caps, 0, 0, 0},
                         InflightKind::Handshake);
         } else {
@@ -947,12 +972,25 @@ struct FleetMesh::Impl {
       }
       // Older daemons may return ErrorResponse for AgentStatusList; continue.
       p.phase = Phase::WaitPrompts;
-      send_internal(p, PromptsRead{}, InflightKind::Handshake);
+      if ((p.info.capabilities & WireCapPromptV2) != 0)
+        send_internal(p, PromptsV2Read{}, InflightKind::Handshake);
+      else
+        send_internal(p, PromptsRead{}, InflightKind::Handshake);
       return;
     }
     case Phase::WaitPrompts: {
-      if (auto *pl = std::get_if<PromptListing>(&msg)) {
+      if (auto *pl2 = std::get_if<PromptV2Listing>(&msg)) {
+        p.prompts_v2 = std::move(pl2->prompts);
+        p.info.prompts.clear();
+        p.info.prompts.reserve(p.prompts_v2.size());
+        for (const auto &pr : p.prompts_v2)
+          p.info.prompts.push_back(downgrade_prompt_v1(pr));
+      } else if (auto *pl = std::get_if<PromptListing>(&msg)) {
         p.info.prompts = std::move(pl->prompts);
+        p.prompts_v2.clear();
+        p.prompts_v2.reserve(p.info.prompts.size());
+        for (const auto &pr : p.info.prompts)
+          p.prompts_v2.push_back(upgrade_prompt_v1(pr));
       }
       complete_handshake(p, now);
       return;
@@ -970,6 +1008,55 @@ struct FleetMesh::Impl {
       }
     }
     p.info.terminals.push_back(ts);
+  }
+
+  const PromptV2Opened *find_cached_prompt_v2(const Peer &p, uint64_t pid,
+                                              uint64_t epoch) const {
+    for (const auto &cur : p.prompts_v2) {
+      if (cur.prompt_id == pid && cur.prompt_epoch == epoch)
+        return &cur;
+    }
+    return nullptr;
+  }
+
+  void upsert_prompt_mirror(Peer &p, const PromptV2Opened &po2) {
+    bool found_v2 = false;
+    for (auto &cur : p.prompts_v2) {
+      if (cur.prompt_id == po2.prompt_id &&
+          cur.prompt_epoch == po2.prompt_epoch) {
+        cur = po2;
+        found_v2 = true;
+        break;
+      }
+    }
+    if (!found_v2)
+      p.prompts_v2.push_back(po2);
+    PromptOpened v1 = downgrade_prompt_v1(po2);
+    bool found_v1 = false;
+    for (auto &cur : p.info.prompts) {
+      if (cur.prompt_id == v1.prompt_id &&
+          cur.prompt_epoch == v1.prompt_epoch) {
+        cur = v1;
+        found_v1 = true;
+        break;
+      }
+    }
+    if (!found_v1)
+      p.info.prompts.push_back(std::move(v1));
+    p.dirty = true;
+  }
+
+  void erase_prompt_mirror(Peer &p, uint64_t pid, uint64_t epoch) {
+    auto before_v1 = p.info.prompts.size();
+    auto before_v2 = p.prompts_v2.size();
+    std::erase_if(p.info.prompts, [&](const PromptOpened &cur) {
+      return cur.prompt_id == pid && cur.prompt_epoch == epoch;
+    });
+    std::erase_if(p.prompts_v2, [&](const PromptV2Opened &cur) {
+      return cur.prompt_id == pid && cur.prompt_epoch == epoch;
+    });
+    if (p.info.prompts.size() != before_v1 || p.prompts_v2.size() != before_v2)
+      p.dirty = true;
   }
 
   void mirror_push(Peer &p, const Message &msg) {
@@ -1016,27 +1103,14 @@ struct FleetMesh::Impl {
       if (!found)
         p.info.agent_statuses.push_back(*ag);
       p.dirty = true;
+    } else if (const auto *po2 = std::get_if<PromptV2Opened>(&msg)) {
+      upsert_prompt_mirror(p, *po2);
     } else if (const auto *po = std::get_if<PromptOpened>(&msg)) {
-      bool found = false;
-      for (auto &cur : p.info.prompts) {
-        if (cur.prompt_id == po->prompt_id &&
-            cur.prompt_epoch == po->prompt_epoch) {
-          cur = *po;
-          found = true;
-          break;
-        }
-      }
-      if (!found)
-        p.info.prompts.push_back(*po);
-      p.dirty = true;
+      upsert_prompt_mirror(p, upgrade_prompt_v1(*po));
+    } else if (const auto *pr2 = std::get_if<PromptV2Result>(&msg)) {
+      erase_prompt_mirror(p, pr2->prompt_id, pr2->prompt_epoch);
     } else if (const auto *pr = std::get_if<PromptResult>(&msg)) {
-      auto before = p.info.prompts.size();
-      std::erase_if(p.info.prompts, [&](const PromptOpened &cur) {
-        return cur.prompt_id == pr->prompt_id &&
-               cur.prompt_epoch == pr->prompt_epoch;
-      });
-      if (p.info.prompts.size() != before)
-        p.dirty = true;
+      erase_prompt_mirror(p, pr->prompt_id, pr->prompt_epoch);
     } else if (const auto *ex = std::get_if<TerminalExited>(&msg)) {
       int32_t exit_status =
           ex->term_signal ? 128 + ex->term_signal : ex->exit_code;
@@ -1170,10 +1244,73 @@ struct FleetMesh::Impl {
       return;
     }
 
+    std::optional<PromptV2Opened> cached_for_result;
+    if (const auto *pr = std::get_if<PromptResult>(&pkt.message)) {
+      if (const auto *cp =
+              find_cached_prompt_v2(p, pr->prompt_id, pr->prompt_epoch))
+        cached_for_result = *cp;
+    }
+
     mirror_push(p, pkt.message);
 
     if (p.phase != Phase::Connected || p.bound_cookies.empty())
       return;
+
+    // Prompt v1/v2 pushes: convert per downstream client WireCapPromptV2.
+    if (std::holds_alternative<PromptV2Opened>(pkt.message) ||
+        std::holds_alternative<PromptOpened>(pkt.message) ||
+        std::holds_alternative<PromptV2Result>(pkt.message) ||
+        std::holds_alternative<PromptResult>(pkt.message)) {
+      std::shared_ptr<const Bytes> v2_bytes;
+      std::shared_ptr<const Bytes> v1_bytes;
+      std::vector<uint64_t> cookies(p.bound_cookies.begin(),
+                                    p.bound_cookies.end());
+      for (uint64_t cookie : cookies) {
+        auto it = bound_clients.find(cookie);
+        if (it == bound_clients.end() ||
+            !should_deliver_push(it->second, pkt.message))
+          continue;
+        bool wants_v2 = (it->second.negotiated_caps & WireCapPromptV2) != 0;
+        if (wants_v2) {
+          if (!v2_bytes) {
+            if (std::holds_alternative<PromptV2Opened>(pkt.message) ||
+                std::holds_alternative<PromptV2Result>(pkt.message)) {
+              v2_bytes = std::make_shared<const Bytes>(encode(pkt));
+            } else if (const auto *po =
+                           std::get_if<PromptOpened>(&pkt.message)) {
+              v2_bytes = std::make_shared<const Bytes>(
+                  encode(Packet{{}, upgrade_prompt_v1(*po)}));
+            } else if (const auto *pr =
+                           std::get_if<PromptResult>(&pkt.message)) {
+              v2_bytes = std::make_shared<const Bytes>(
+                  encode(Packet{{},
+                                upgrade_result_v1(
+                                    *pr, cached_for_result
+                                             ? &*cached_for_result
+                                             : nullptr)}));
+            }
+          }
+          deliver_to_client(cookie, v2_bytes);
+        } else {
+          if (!v1_bytes) {
+            if (std::holds_alternative<PromptOpened>(pkt.message) ||
+                std::holds_alternative<PromptResult>(pkt.message)) {
+              v1_bytes = std::make_shared<const Bytes>(encode(pkt));
+            } else if (const auto *po2 =
+                           std::get_if<PromptV2Opened>(&pkt.message)) {
+              v1_bytes = std::make_shared<const Bytes>(
+                  encode(Packet{{}, downgrade_prompt_v1(*po2)}));
+            } else if (const auto *pr2 =
+                           std::get_if<PromptV2Result>(&pkt.message)) {
+              v1_bytes = std::make_shared<const Bytes>(
+                  encode(Packet{{}, downgrade_result_v1(*pr2)}));
+            }
+          }
+          deliver_to_client(cookie, v1_bytes);
+        }
+      }
+      return;
+    }
 
     // Terminal frames: route only to bound clients attached to that session,
     // converting CompactTerminalFrame <-> TerminalFrame per client capability.
@@ -1306,8 +1443,20 @@ struct FleetMesh::Impl {
       } else if (const auto *ws = std::get_if<WorkspaceState>(&pkt.message)) {
         p.info.workspace = *ws;
         p.dirty = true;
+      } else if (const auto *pl2 =
+                     std::get_if<PromptV2Listing>(&pkt.message)) {
+        p.prompts_v2 = pl2->prompts;
+        p.info.prompts.clear();
+        p.info.prompts.reserve(p.prompts_v2.size());
+        for (const auto &pr : p.prompts_v2)
+          p.info.prompts.push_back(downgrade_prompt_v1(pr));
+        p.dirty = true;
       } else if (const auto *pl = std::get_if<PromptListing>(&pkt.message)) {
         p.info.prompts = pl->prompts;
+        p.prompts_v2.clear();
+        p.prompts_v2.reserve(p.info.prompts.size());
+        for (const auto &pr : p.info.prompts)
+          p.prompts_v2.push_back(upgrade_prompt_v1(pr));
         p.dirty = true;
       } else if (const auto *al =
                      std::get_if<AgentStatusListing>(&pkt.message)) {
@@ -1329,6 +1478,22 @@ struct FleetMesh::Impl {
             else
               --rc->second;
           }
+        }
+      }
+
+      if (entry.upgrade_prompt_reply) {
+        if (auto *pl = std::get_if<PromptListing>(&pkt.message)) {
+          PromptV2Listing out;
+          out.prompts.reserve(pl->prompts.size());
+          for (const auto &pr : pl->prompts)
+            out.prompts.push_back(upgrade_prompt_v1(pr));
+          pkt.message = std::move(out);
+        } else if (auto *pr = std::get_if<PromptResult>(&pkt.message)) {
+          const PromptV2Opened *cp =
+              entry.cached_prompt
+                  ? &*entry.cached_prompt
+                  : find_cached_prompt_v2(p, pr->prompt_id, pr->prompt_epoch);
+          pkt.message = upgrade_result_v1(*pr, cp);
         }
       }
 
@@ -1807,6 +1972,41 @@ struct FleetMesh::Impl {
     if (std::holds_alternative<TabUpdateIfRevision>(msg) &&
         !(p->info.capabilities & WireCapTabUpdateIfRevision))
       throw Problem(ErrorCode::Version, "peer lacks revision-checked tab edits");
+    if (std::holds_alternative<PromptsV2Read>(msg) &&
+        !(p->info.capabilities & WireCapPromptV2)) {
+      msg = PromptsRead{};
+      auto orig_reply = std::move(reply);
+      reply = [orig_reply = std::move(orig_reply)](Message m) mutable {
+        if (auto *pl = std::get_if<PromptListing>(&m)) {
+          PromptV2Listing out;
+          out.prompts.reserve(pl->prompts.size());
+          for (const auto &pr : pl->prompts)
+            out.prompts.push_back(upgrade_prompt_v1(pr));
+          orig_reply(std::move(out));
+          return;
+        }
+        orig_reply(std::move(m));
+      };
+    } else if (auto *pa2 = std::get_if<PromptV2Answer>(&msg);
+               pa2 && !(p->info.capabilities & WireCapPromptV2)) {
+      auto v1 = try_downgrade_prompt_v2_answer(*pa2);
+      if (!v1)
+        throw Problem(ErrorCode::Version, "peer lacks prompt v2 support");
+      std::optional<PromptV2Opened> cached;
+      if (const auto *cp =
+              find_cached_prompt_v2(*p, pa2->prompt_id, pa2->prompt_epoch))
+        cached = *cp;
+      msg = std::move(*v1);
+      auto orig_reply = std::move(reply);
+      reply = [orig_reply = std::move(orig_reply),
+               cached = std::move(cached)](Message m) mutable {
+        if (auto *pr = std::get_if<PromptResult>(&m)) {
+          orig_reply(upgrade_result_v1(*pr, cached ? &*cached : nullptr));
+          return;
+        }
+        orig_reply(std::move(m));
+      };
+    }
     RequestId up_id{++p->next_req_id};
     uint64_t deadline = timeout_ms ? steady_now_ms() + timeout_ms : 0;
     Inflight inf;
@@ -1871,6 +2071,43 @@ struct FleetMesh::Impl {
         deliver_to_client(client_cookie, std::make_shared<const Bytes>(encode(
             Packet{pkt.request_id, ErrorResponse{ErrorCode::Version,
                 "peer lacks revision-checked tab edits"}})));
+      return;
+    }
+    if (std::holds_alternative<PromptsV2Read>(pkt.message) &&
+        !(p.info.capabilities & WireCapPromptV2)) {
+      RequestId up_id{++p.next_req_id};
+      Inflight inf;
+      inf.kind = pkt.request_id.value != 0 ? InflightKind::ClientRpc
+                                           : InflightKind::DropReply;
+      inf.client_cookie = client_cookie;
+      inf.orig_req_id = pkt.request_id;
+      inf.upgrade_prompt_reply = true;
+      p.inflight[up_id.value] = std::move(inf);
+      queue_upstream(p, Packet{up_id, PromptsRead{}});
+      return;
+    }
+    if (auto *pa2 = std::get_if<PromptV2Answer>(&pkt.message);
+        pa2 && !(p.info.capabilities & WireCapPromptV2)) {
+      auto v1 = try_downgrade_prompt_v2_answer(*pa2);
+      if (!v1) {
+        if (pkt.request_id.value)
+          deliver_to_client(client_cookie, std::make_shared<const Bytes>(encode(
+              Packet{pkt.request_id, ErrorResponse{ErrorCode::Version,
+                  "peer lacks prompt v2 support"}})));
+        return;
+      }
+      RequestId up_id{++p.next_req_id};
+      Inflight inf;
+      inf.kind = pkt.request_id.value != 0 ? InflightKind::ClientRpc
+                                           : InflightKind::DropReply;
+      inf.client_cookie = client_cookie;
+      inf.orig_req_id = pkt.request_id;
+      inf.upgrade_prompt_reply = true;
+      if (const auto *cp =
+              find_cached_prompt_v2(p, pa2->prompt_id, pa2->prompt_epoch))
+        inf.cached_prompt = *cp;
+      p.inflight[up_id.value] = std::move(inf);
+      queue_upstream(p, Packet{up_id, std::move(*v1)});
       return;
     }
 

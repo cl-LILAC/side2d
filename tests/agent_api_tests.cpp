@@ -559,6 +559,22 @@ void actions() {
   d.event(PromptOpened{DaemonId{1}, SessionId{11}, 5, 9, "secret", {}});
   CHECK(rpc(api, c, message(d, 11, "prompt")).error == "not_ready");
   d.event(PromptResult{5, 9, "cancelled", 0});
+  d.event(PromptV2Opened{
+      DaemonId{1},
+      SessionId{11},
+      6,
+      10,
+      "SECRET title",
+      {PromptQuestionSpec{"q1", "SECRET header", "SECRET question",
+                          {PromptOptionSpec{"SECRET opt", "SECRET desc", true}},
+                          false, true, "SECRET placeholder"}}});
+  CHECK(d.find(11)->prompt);
+  CHECK(rpc(api, c, message(d, 11, "prompt-v2")).error == "not_ready");
+  CHECK(rpc(api, c, {{"type", "agent.snapshot"}, {"id", "snap-v2"}})
+            .payload.dump()
+            .find("SECRET") == std::string::npos);
+  d.event(PromptV2Result{6, 10, "answered", 0, {}});
+  CHECK(!d.find(11)->prompt);
   CHECK(messages == 2);
   delivery = AgentBackend::Submission::Uncertain;
   auto lost = message(d, 11, "maybe");

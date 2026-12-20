@@ -268,6 +268,16 @@ constexpr auto build_message_table() {
       "PromptAnswer", OpKind::NonIdempotentWrite, Scope::PromptAnswer, true);
   set.template operator()<PromptResult>("PromptResult", OpKind::Read,
                                         Scope::All, false);
+  set.template operator()<PromptV2Opened>("PromptV2Opened", OpKind::Read,
+                                          Scope::PromptRead, false);
+  set.template operator()<PromptsV2Read>("PromptsV2Read", OpKind::Read,
+                                         Scope::PromptRead, true);
+  set.template operator()<PromptV2Listing>("PromptV2Listing", OpKind::Read,
+                                           Scope::PromptRead, false);
+  set.template operator()<PromptV2Answer>(
+      "PromptV2Answer", OpKind::NonIdempotentWrite, Scope::PromptAnswer, true);
+  set.template operator()<PromptV2Result>("PromptV2Result", OpKind::Read,
+                                          Scope::PromptRead, false);
 
   // Transcripts & images
   set.template operator()<TranscriptFind>("TranscriptFind", OpKind::Read,
@@ -344,7 +354,7 @@ constexpr auto build_message_table() {
 
 constexpr auto kMessageTable = build_message_table();
 
-static_assert(std::variant_size_v<Message> == 144,
+static_assert(std::variant_size_v<Message> == 149,
               "update daemon/ops.cpp message classification table when adding "
               "new Message alternatives");
 

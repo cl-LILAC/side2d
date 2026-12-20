@@ -468,13 +468,120 @@ uint64_t read_now_ms() {
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
 }
-Json prompt_json(const PromptOpened &p) {
+bool valid_prompt_str(std::string_view s, size_t min_len, size_t max_len) {
+  return s.size() >= min_len && s.size() <= max_len &&
+         s.find('\0') == std::string_view::npos && valid_utf8(s);
+}
+std::string opt_prompt_str(const Json &obj, const char *key, size_t max_len) {
+  auto it = obj.find(key);
+  if (it == obj.end() || it->is_null())
+    return {};
+  if (!it->is_string())
+    throw Problem(ErrorCode::Invalid, std::string("invalid ") + key);
+  auto val = it->get<std::string>();
+  if (!valid_prompt_str(val, 0, max_len))
+    throw Problem(ErrorCode::Invalid, std::string("invalid ") + key);
+  return val;
+}
+bool opt_prompt_bool(const Json &obj, const char *key, bool def) {
+  auto it = obj.find(key);
+  if (it == obj.end() || it->is_null())
+    return def;
+  if (!it->is_boolean())
+    throw Problem(ErrorCode::Invalid, std::string("invalid ") + key);
+  return it->get<bool>();
+}
+std::vector<PromptOptionSpec> parse_prompt_options(const Json &opts_json) {
+  if (!opts_json.is_array() || opts_json.size() > 9)
+    throw Problem(ErrorCode::Invalid, "invalid option count");
+  std::vector<PromptOptionSpec> out;
+  out.reserve(opts_json.size());
+  for (const auto &item : opts_json) {
+    PromptOptionSpec opt;
+    if (item.is_string()) {
+      opt.label = item.get<std::string>();
+      if (!valid_prompt_str(opt.label, 1, 512))
+        throw Problem(ErrorCode::Invalid, "invalid option");
+    } else if (item.is_object()) {
+      auto lit = item.find("label");
+      if (lit == item.end() || !lit->is_string())
+        throw Problem(ErrorCode::Invalid, "invalid option label");
+      opt.label = lit->get<std::string>();
+      if (!valid_prompt_str(opt.label, 1, 512))
+        throw Problem(ErrorCode::Invalid, "invalid option label");
+      opt.description = opt_prompt_str(item, "description", 1024);
+      opt.recommended = opt_prompt_bool(item, "recommended", false);
+    } else {
+      throw Problem(ErrorCode::Invalid, "invalid option");
+    }
+    out.push_back(std::move(opt));
+  }
+  return out;
+}
+PromptQuestionSpec parse_prompt_question(const Json &qobj, size_t idx) {
+  if (!qobj.is_object())
+    throw Problem(ErrorCode::Invalid, "invalid question object");
+  PromptQuestionSpec q;
+  q.id = opt_prompt_str(qobj, "id", 64);
+  if (q.id.empty())
+    q.id = "q" + std::to_string(idx + 1);
+  q.header = opt_prompt_str(qobj, "header", 64);
+  auto qit = qobj.find("question");
+  if (qit == qobj.end() || !qit->is_string())
+    throw Problem(ErrorCode::Invalid, "missing or invalid question");
+  q.question = qit->get<std::string>();
+  if (!valid_prompt_str(q.question, 1, 4096))
+    throw Problem(ErrorCode::Invalid, "invalid question");
+  if (auto oit = qobj.find("options"); oit != qobj.end() && !oit->is_null())
+    q.options = parse_prompt_options(*oit);
+  q.multi_select = opt_prompt_bool(qobj, "multi_select", false);
+  q.allow_custom = opt_prompt_bool(qobj, "allow_custom", true);
+  q.custom_placeholder = opt_prompt_str(qobj, "custom_placeholder", 256);
+  if (q.options.empty() && !q.allow_custom)
+    throw Problem(ErrorCode::Invalid,
+                  "options cannot be empty when allow_custom is false");
+  return q;
+}
+Json prompt_question_result_json(const PromptQuestionResult &qr) {
+  return {{"id", qr.id},
+          {"question_index", qr.question_index},
+          {"option_index", qr.option_index},
+          {"selected_indices", qr.selected_indices},
+          {"selected_labels", qr.selected_labels},
+          {"custom_text", qr.custom_text},
+          {"answer", qr.answer}};
+}
+Json prompt_json(const PromptV2Opened &p) {
+  const PromptQuestionSpec *q0 = p.questions.empty() ? nullptr : &p.questions[0];
+  Json v1_opts = array();
+  if (q0) {
+    for (const auto &o : q0->options)
+      v1_opts.push_back(o.label);
+  }
+  Json qs = array();
+  for (const auto &q : p.questions) {
+    Json opts = array();
+    for (const auto &o : q.options)
+      opts.push_back({{"label", o.label},
+                      {"description", o.description},
+                      {"recommended", o.recommended}});
+    qs.push_back({{"id", q.id},
+                  {"header", q.header},
+                  {"question", q.question},
+                  {"options", std::move(opts)},
+                  {"multi_select", q.multi_select},
+                  {"allow_custom", q.allow_custom},
+                  {"custom_placeholder", q.custom_placeholder}});
+  }
   return {{"daemon_id", std::to_string(p.daemon_id.value)},
           {"session_id", p.session_id.value},
           {"prompt_id", p.prompt_id},
           {"prompt_epoch", p.prompt_epoch},
-          {"question", p.question},
-          {"options", p.options}};
+          {"question", q0 ? q0->question : p.title},
+          {"options", std::move(v1_opts)},
+          {"schema_version", 2},
+          {"title", p.title},
+          {"questions", std::move(qs)}};
 }
 bool boundary(const std::string &s, uint64_t p) {
   return p <= s.size() && (p == s.size() || (uint8_t(s[p]) & 192) != 128);
@@ -524,6 +631,31 @@ Json builtin_specs() {
         {"properties",
          {{"start_byte", num}, {"end_byte", num}, {"replacement_utf8", str}}},
         {"required", {"start_byte", "end_byte", "replacement_utf8"}}}}};
+  Json opt_obj = {
+      {"type", "object"},
+      {"properties",
+       {{"label", str}, {"description", str}, {"recommended", flag}}},
+      {"required", {"label"}},
+      {"additionalProperties", false}};
+  Json opt_item = {{"oneOf", Json::array({str, opt_obj})}};
+  Json opt_arr = {
+      {"type", "array"}, {"minItems", 0}, {"maxItems", 9}, {"items", opt_item}};
+  Json question_obj = {
+      {"type", "object"},
+      {"properties",
+       {{"id", str},
+        {"header", str},
+        {"question", str},
+        {"options", opt_arr},
+        {"multi_select", flag},
+        {"allow_custom", flag},
+        {"custom_placeholder", str}}},
+      {"required", {"question"}},
+      {"additionalProperties", false}};
+  Json questions_arr = {{"type", "array"},
+                        {"minItems", 1},
+                        {"maxItems", 8},
+                        {"items", question_obj}};
   return Json::array(
       {schema("side2_read_buffer",
               "Read a UTF-8 byte range or the active selection and its current "
@@ -546,16 +678,19 @@ Json builtin_specs() {
               {{"path", str}, {"line", num}, {"col", num}, {"end_byte", num}},
               {"path"}),
        schema("side2_ask_user",
-              "Ask one structured question. The call completes when answered "
-              "or cancelled.",
-              {{"question", str},
-               {"options",
-                {{"type", "array"},
-                 {"minItems", 1},
-                 {"maxItems", 9},
-                 {"items", str}}},
-               {"session_id", num}},
-              {"question", "options"}),
+              "Ask one structured question (using 'question') or a batched "
+              "round of up to 8 questions (using 'questions'). Supports "
+              "option descriptions/recommended flags, multi-select, and custom "
+              "multiline text replies. The call completes when answered or "
+              "cancelled.",
+              {{"title", str},
+               {"question", str},
+               {"options", opt_arr},
+               {"multi_select", flag},
+               {"allow_custom", flag},
+               {"custom_placeholder", str},
+               {"questions", questions_arr},
+               {"session_id", num}}),
        schema(
            "side2_annotate", "Set a line note. Pass clear=true to remove it.",
            {{"buffer_id", num}, {"line", num}, {"text", str}, {"clear", flag}},
@@ -759,6 +894,12 @@ Json Mcp::fleet_directory_json(const CallerContext &caller,
 }
 PromptListing Mcp::prompts() const {
   PromptListing out;
+  for (auto &[id, p] : pending)
+    out.prompts.push_back(downgrade_prompt_v1(p.prompt));
+  return out;
+}
+PromptV2Listing Mcp::prompts_v2() const {
+  PromptV2Listing out;
   for (auto &[id, p] : pending)
     out.prompts.push_back(p.prompt);
   return out;
@@ -1716,21 +1857,47 @@ Json Mcp::tool(const std::string &name, const Json &a, SessionId caller_sid,
   }
   throw Problem(ErrorCode::Missing, "unknown tool: " + name);
 }
-void Mcp::finish(uint64_t id, std::string status, int choice,
+void Mcp::finish(uint64_t id, std::string status, int32_t option_index,
+                 std::vector<PromptQuestionResult> answers,
                  const std::string &request) {
   auto p = std::move(pending.at(id));
   pending.erase(id);
-  PromptResult r{id, p.prompt.prompt_epoch, status, choice};
+  PromptV2Result r{id, p.prompt.prompt_epoch, std::move(status), option_index,
+                   std::move(answers)};
   answered[id] = {r, request, p.prompt.session_id};
   if (answered.size() > 1024)
     answered.erase(answered.begin());
   emit(r);
   auto data = prompt_json(p.prompt);
-  data["status"] = status;
-  data["option_index"] = choice;
-  if (choice >= 0)
-    data["answer"] = p.prompt.options.at(choice);
-  p.reply(response(p.rpc_id, result(data, status != "answered")));
+  data["status"] = r.status;
+  data["option_index"] = r.option_index;
+  Json ans_arr = array();
+  for (const auto &qr : r.answers)
+    ans_arr.push_back(prompt_question_result_json(qr));
+  data["answers"] = std::move(ans_arr);
+  if (!r.answers.empty()) {
+    data["selected_indices"] = r.answers[0].selected_indices;
+    data["selected_labels"] = r.answers[0].selected_labels;
+    data["custom_text"] = r.answers[0].custom_text;
+    if (r.status == "answered") {
+      if (r.answers.size() == 1) {
+        data["answer"] = r.answers[0].answer;
+      } else {
+        std::string combined;
+        for (size_t i = 0; i < r.answers.size(); ++i) {
+          if (i > 0)
+            combined += "\n";
+          combined += r.answers[i].id + ": " + r.answers[i].answer;
+        }
+        data["answer"] = std::move(combined);
+      }
+    }
+  } else {
+    data["selected_indices"] = array();
+    data["selected_labels"] = array();
+    data["custom_text"] = "";
+  }
+  p.reply(response(p.rpc_id, result(data, r.status != "answered")));
 }
 SessionId Mcp::prompt_session(uint64_t id, uint64_t prompt_epoch) const {
   if (auto it = pending.find(id); it != pending.end() &&
@@ -1743,7 +1910,11 @@ SessionId Mcp::prompt_session(uint64_t id, uint64_t prompt_epoch) const {
 }
 
 PromptResult Mcp::answer(const PromptAnswer &a) {
-  if (a.request_id.empty() || a.request_id.size() > 128)
+  return downgrade_result_v1(answer_v2(upgrade_answer_v1(a)));
+}
+
+PromptV2Result Mcp::answer_v2(const PromptV2Answer &a) {
+  if (!valid_prompt_str(a.request_id, 1, 128))
     throw Problem(ErrorCode::Invalid, "invalid answer request_id");
   if (auto i = answered.find(a.prompt_id);
       i != answered.end() && i->second.result.prompt_epoch == a.prompt_epoch &&
@@ -1751,12 +1922,90 @@ PromptResult Mcp::answer(const PromptAnswer &a) {
     return i->second.result;
   auto it = pending.find(a.prompt_id);
   if (it == pending.end() || it->second.prompt.prompt_epoch != a.prompt_epoch)
-    return {a.prompt_id, a.prompt_epoch, "already_resolved", -1};
-  if (a.option_index < -1 ||
-      a.option_index >= int(it->second.prompt.options.size()))
-    throw Problem(ErrorCode::Invalid, "invalid option index");
-  finish(a.prompt_id, a.option_index < 0 ? "cancelled" : "answered",
-         a.option_index, a.request_id);
+    return {a.prompt_id, a.prompt_epoch, "already_resolved", -1, {}};
+  if (a.cancel) {
+    finish(a.prompt_id, "cancelled", -1, {}, a.request_id);
+    return answered.at(a.prompt_id).result;
+  }
+  const auto &qs = it->second.prompt.questions;
+  const size_t n = qs.size();
+  if (a.answers.size() != n)
+    throw Problem(ErrorCode::Invalid, "answer count does not match questions");
+  std::vector<const PromptQuestionAnswer *> matched(n, nullptr);
+  for (const auto &qa : a.answers) {
+    size_t target = n;
+    if (!qa.id.empty()) {
+      for (size_t i = 0; i < n; ++i) {
+        if (qs[i].id == qa.id) {
+          target = i;
+          break;
+        }
+      }
+      if (target == n)
+        throw Problem(ErrorCode::Invalid, "unknown question id");
+      if (qa.question_index != 0 && qa.question_index != target)
+        throw Problem(ErrorCode::Invalid,
+                      "question_index does not match question id");
+    } else {
+      if (qa.question_index >= n)
+        throw Problem(ErrorCode::Invalid, "invalid question_index");
+      target = qa.question_index;
+    }
+    if (matched[target] != nullptr)
+      throw Problem(ErrorCode::Invalid, "duplicate answer for question");
+    matched[target] = &qa;
+  }
+  std::vector<PromptQuestionResult> results;
+  results.reserve(n);
+  for (size_t idx = 0; idx < n; ++idx) {
+    const auto &q = qs[idx];
+    const auto &qa = *matched[idx];
+    if (!valid_prompt_str(qa.custom_text, 0, 4096))
+      throw Problem(ErrorCode::Invalid, "invalid custom_text");
+    if (!qa.custom_text.empty() && !q.allow_custom)
+      throw Problem(ErrorCode::Invalid,
+                    "custom text is not allowed for this question");
+    std::vector<int32_t> sel = qa.selected_indices;
+    if (sel.empty() && qa.option_index >= 0)
+      sel.push_back(qa.option_index);
+    else if (sel.empty() && qa.option_index < -1)
+      throw Problem(ErrorCode::Invalid, "invalid option index");
+    for (int32_t oi : sel) {
+      if (oi < 0 || size_t(oi) >= q.options.size())
+        throw Problem(ErrorCode::Invalid, "invalid option index");
+    }
+    std::sort(sel.begin(), sel.end());
+    sel.erase(std::unique(sel.begin(), sel.end()), sel.end());
+    if (!q.multi_select && sel.size() > 1)
+      throw Problem(ErrorCode::Invalid,
+                    "multiple selections not allowed for single-select question");
+    if (sel.empty() && qa.custom_text.empty())
+      throw Problem(ErrorCode::Invalid,
+                    "answer requires a selection or custom text");
+    PromptQuestionResult qr;
+    qr.id = q.id;
+    qr.question_index = uint32_t(idx);
+    qr.option_index = sel.empty() ? -1 : sel.front();
+    qr.selected_indices = sel;
+    std::string joined;
+    for (size_t i = 0; i < sel.size(); ++i) {
+      const auto &lbl = q.options[size_t(sel[i])].label;
+      qr.selected_labels.push_back(lbl);
+      if (i > 0)
+        joined += ", ";
+      joined += lbl;
+    }
+    qr.custom_text = qa.custom_text;
+    if (!joined.empty() && !qr.custom_text.empty())
+      qr.answer = joined + ": " + qr.custom_text;
+    else if (!joined.empty())
+      qr.answer = std::move(joined);
+    else
+      qr.answer = qr.custom_text;
+    results.push_back(std::move(qr));
+  }
+  int32_t top_opt = results.empty() ? -1 : results[0].option_index;
+  finish(a.prompt_id, "answered", top_opt, std::move(results), a.request_id);
   return answered.at(a.prompt_id).result;
 }
 void Mcp::disconnected(uint64_t owner) {
@@ -1767,7 +2016,7 @@ void Mcp::disconnected(uint64_t owner) {
     if (p.owner == owner)
       ids.push_back(id);
   for (auto id : ids)
-    finish(id, "disconnected", -1, "");
+    finish(id, "disconnected", -1, {}, "");
 }
 void Mcp::event(const Message &) {}
 void Mcp::rpc(uint64_t owner, SessionId caller_sid, const std::string &wire,
@@ -1810,7 +2059,7 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const CallerContext &caller,
         }
         for (auto &[key, p] : pending)
           if (p.owner == owner && p.rpc_id == params["requestId"]) {
-            finish(key, "cancelled", -1, "");
+            finish(key, "cancelled", -1, {}, "");
             break;
           }
       }
@@ -1953,14 +2202,46 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const CallerContext &caller,
           throw PermissionDenied(
               "permission_denied: side2_ask_user requires prompt:read, "
               "prompt:answer, or term:write");
-        auto question = args.at("question").get<std::string>();
-        auto options = args.at("options").get<std::vector<std::string>>();
-        if (question.empty() || question.size() > 4096 || options.empty() ||
-            options.size() > 9 || pending.size() >= 64)
-          throw Problem(ErrorCode::Invalid, "invalid question or option count");
-        for (auto &o : options)
-          if (o.empty() || o.size() > 512)
-            throw Problem(ErrorCode::Invalid, "invalid option");
+        if (!args.is_object())
+          throw Problem(ErrorCode::Invalid, "arguments must be an object");
+        if (pending.size() >= 64)
+          throw Problem(ErrorCode::Invalid, "too many pending prompts");
+        std::string title = opt_prompt_str(args, "title", 160);
+        bool has_question =
+            args.contains("question") && !args["question"].is_null();
+        bool has_questions =
+            args.contains("questions") && !args["questions"].is_null();
+        if (has_question == has_questions)
+          throw Problem(ErrorCode::Invalid,
+                        "provide either 'question' or 'questions'");
+        std::vector<PromptQuestionSpec> questions;
+        if (has_question) {
+          questions.push_back(parse_prompt_question(args, 0));
+        } else {
+          if ((args.contains("options") && !args["options"].is_null()) ||
+              (args.contains("multi_select") &&
+               !args["multi_select"].is_null()) ||
+              (args.contains("allow_custom") &&
+               !args["allow_custom"].is_null()) ||
+              (args.contains("custom_placeholder") &&
+               !args["custom_placeholder"].is_null()))
+            throw Problem(
+                ErrorCode::Invalid,
+                "cannot mix top-level single-question fields with 'questions'");
+          const auto &qarr = args.at("questions");
+          if (!qarr.is_array() || qarr.empty() || qarr.size() > 8)
+            throw Problem(ErrorCode::Invalid,
+                          "questions must be an array of 1..8 items");
+          questions.reserve(qarr.size());
+          std::set<std::string> seen_ids;
+          for (size_t i = 0; i < qarr.size(); ++i) {
+            auto q = parse_prompt_question(qarr[i], i);
+            if (!seen_ids.insert(q.id).second)
+              throw Problem(ErrorCode::Invalid,
+                            "duplicate question id: " + q.id);
+            questions.push_back(std::move(q));
+          }
+        }
         uint64_t default_sid =
             caller_sid.value ? caller_sid.value : context.session_id.value;
         SessionId sid{args.value("session_id", default_sid)};
@@ -1985,7 +2266,8 @@ void Mcp::rpc(uint64_t owner, SessionId caller_sid, const CallerContext &caller,
                            [&](auto &t) { return t.session_id == sid; }))
             throw Problem(ErrorCode::Missing, "unknown session");
         }
-        PromptOpened p{daemon, sid, ++next_prompt, ++epoch, question, options};
+        PromptV2Opened p{daemon, sid, ++next_prompt, ++epoch, std::move(title),
+                         std::move(questions)};
         pending.emplace(p.prompt_id, Pending{p, owner, id, reply});
         emit(p);
         return;

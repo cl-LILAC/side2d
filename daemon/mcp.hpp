@@ -54,13 +54,13 @@ class Mcp {
   void check_session_access(SessionId sid, std::string_view action,
                             const CallerContext &, const McpConstraints &);
   struct Pending {
-    PromptOpened prompt;
+    PromptV2Opened prompt;
     uint64_t owner;
     Json rpc_id;
     Reply reply;
   };
   struct Answered {
-    PromptResult result;
+    PromptV2Result result;
     std::string request;
     SessionId session_id;
   };
@@ -82,7 +82,8 @@ class Mcp {
                             const McpConstraints &constraints) const;
   Json tools() const;
   Json resources() const;
-  void finish(uint64_t, std::string, int, const std::string &);
+  void finish(uint64_t, std::string, int32_t, std::vector<PromptQuestionResult>,
+              const std::string &);
 
 public:
   Mcp(DaemonId, Call, Emit, bool, Send = {}, McpHostOps = {});
@@ -96,7 +97,9 @@ public:
            const std::string &wire, Reply reply,
            const McpConstraints &constraints = {});
   PromptResult answer(const PromptAnswer &);
+  PromptV2Result answer_v2(const PromptV2Answer &);
   PromptListing prompts() const;
+  PromptV2Listing prompts_v2() const;
   SessionId prompt_session(uint64_t id, uint64_t epoch) const;
   AnnotationsUpdated annotations(BufferId) const;
   void set_context(EditorContext c) { context = std::move(c); }
