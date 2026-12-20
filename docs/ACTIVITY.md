@@ -23,7 +23,7 @@ the activity socket or the filtered HTTPS output.
   Unsafe or overly long labels fall back to generic names. The view
   excludes prompt text, terminal buffers, commands, paths, source details,
   connection targets and session identifiers.
-* A pending Side2 prompt or a blocked agent sets `needs_input`. Reported
+* An open Side2 prompt, a visible inline question or a blocked agent sets `needs_input`. Reported
   states are `working`, `idle`, `blocked` and `unknown`. The observer uses
   published state, so accuracy depends on harness reporting and detection.
   A label alone cannot establish the contents of a task.

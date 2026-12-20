@@ -1,5 +1,6 @@
 #include "daemon/agent_api.hpp"
 #include "daemon/agent_text.hpp"
+#include "daemon/agent_status.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -117,6 +118,58 @@ WorkspaceState fixture_workspace() {
 AgentStatusUpdate signal(AgentState state, uint64_t id = 7) {
   return {SessionId{id},   state,   "hook",
           "SECRET detail", "codex", "SECRET uuid"};
+}
+
+void async_questions() {
+  AgentDirectory d(123);
+  AgentActor a;
+  a.grants.scopes = Scope::AgentObserve;
+  d.workspace(fixture_workspace());
+  AgentStatusTracker tr(SessionId{7});
+  tr.set_identity("codex", "");
+  auto sample = [&](std::vector<std::string> lines) {
+    tr.observe_screen(lines);
+    d.status(tr.status(), true);
+    return d.snapshot(a)["sessions"].at(0);
+  };
+  const std::string working = "• Working (1s • esc to interrupt)";
+  const std::string queue = "• Queued follow-up inputs";
+  auto before = sample({working, "› Ask Codex to do anything"});
+  auto compact = sample({working, queue, "? 2 questions · 15s",
+                         "⇧← to answer", "› Ask Codex to do anything"});
+  CHECK(compact.at("needs_input") == true);
+  CHECK(compact.at("question_pending") == true);
+  CHECK(compact.at("state") == "working");
+  CHECK(compact.at("round_id") == before.at("round_id"));
+  CHECK(compact.at("round_state") == "active");
+  auto cursor = d.snapshot(a).at("cursor");
+  auto expanded = sample({working, queue, "1 of 2", "Do you want to proceed?",
+                          "› 1. SECRET", "  2. Other",
+                          "enter submit   ⌃] skip   ⇧→ main prompt",
+                          "⇧← next question"});
+  CHECK(expanded == compact && d.snapshot(a).at("cursor") == cursor);
+  CHECK(tr.status().detail.find("SECRET") == std::string::npos);
+  CHECK(sample({working, queue, "A draft", "enter submit   ⌃] skip",
+                "⌥↓ prev question   ⌥↑ queued messages"}) == compact);
+  auto clear = sample({working, "› Ask Codex to do anything"});
+  CHECK(clear == before && d.snapshot(a).at("cursor") != cursor);
+  CHECK(sample({working, "What is a question?", "? 2 questions", "› draft",
+                "? for shortcuts"}) == before);
+  CHECK(sample({working, queue, "↳ unrelated follow-up", "› draft"}) == before);
+  CHECK(sample({working, queue, "? 0 questions", "⇧← to answer"}) == before);
+  auto idle = sample({queue, "? 1 question", "⇧← to answer", "› Type a message"});
+  CHECK(idle.at("question_pending") == true && idle.at("state") == "idle");
+  CHECK(idle.at("can_message") == false);
+  CHECK(sample({"Do you want to proceed?", "yes, allow"}).at("state") ==
+        "blocked");
+  tr.apply_report({SessionId{7}, AgentState::Working, "hook", "Work",
+                   "codex", "", 2});
+  auto live = sample({queue, "Free text", "enter submit   ⌃] skip   ⇧→ main prompt"});
+  CHECK(live.at("question_pending") == true && live.at("state") == "working");
+  CHECK(sample({"› draft"}).at("question_pending") == false);
+  tr.set_identity("agy", "");
+  CHECK(sample({working, queue, "? 1 question", "⇧← to answer"})
+            .at("question_pending") == false);
 }
 
 void observations() {
@@ -600,6 +653,7 @@ int main() {
   try {
     metadata_is_read_only();
     agent_scope_matrix();
+    async_questions();
     observations();
     policy_and_text();
     actions();

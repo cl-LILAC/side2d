@@ -1198,6 +1198,25 @@ def test_fleet_metadata_before_attach(exe: str, root: Path):
                             "--harness", "codex", "--state", state, "--source", "hook"],
                            check=True, capture_output=True, timeout=5)
             event(viewer, "terminal.status", agent_state=state)
+            if state == "working":
+                # Drive the inert local cat fixture only. The routed observer
+                # never attaches, reads cells or types into the session.
+                def render(text):
+                    data = "\x1b[2J\x1b[H" + text + "\n"
+                    assert owner.call("terminal.input", {"session_id": sid, "data": data})["ok"]
+
+                render("• Working (1s • esc to interrupt)\n• Queued follow-up inputs\n"
+                       "? 1 question\n⇧← to answer\n› Ask Codex to do anything")
+                event(viewer, "terminal.status", question_pending=True,
+                      agent_state="working", source="hook")
+                fresh = connect(ws)
+                pending, = fresh.call("terminal.list", {"host": "peer2"})["payload"]["terminals"]
+                assert pending["question_pending"] is True and pending["agent_state"] == "working"
+                welcome = stack.enter_context(closing(UnixWsClient(peer_ws))).recv_json()
+                assert welcome["terminals"][0]["question_pending"] is True
+                render("• Working (2s • esc to interrupt)\n› Ask Codex to do anything")
+                for c in (viewer, fresh):
+                    event(c, "terminal.status", question_pending=False, agent_state="working")
         event(viewer, "terminal.status", unread=True)
         target = {"host": "peer2", "session_id": sid}
         for op in ("terminal.attach", "terminal.clear_flags", "transcript.subscribe"):

@@ -210,6 +210,66 @@ bool is_live_interrupt_status_line(std::string_view line,
   return false;
 }
 
+// Codex can keep running underneath its answer editor. Match the paired
+// controls at the bottom, never a question mark or an option in prose.
+// The input is trimmed, bottom first, with blank rows omitted.
+std::optional<AgentState>
+codex_inline_question(const std::vector<std::string> &recent) {
+  size_t header = 0;
+  while (header < recent.size() &&
+         recent[header] != "• Queued follow-up inputs")
+    ++header;
+
+  bool compact = false;
+  for (size_t i = 0; i < std::min<size_t>(header, 8); ++i) {
+    std::string_view row = recent[i];
+    if (!row.starts_with("? "))
+      continue;
+    row.remove_prefix(2);
+    unsigned n{};
+    auto [end, ec] = std::from_chars(row.data(), row.data() + row.size(), n);
+    if (ec != std::errc{} || !n)
+      continue;
+    row.remove_prefix(end - row.data());
+    auto label = n == 1 ? std::string_view(" question") : std::string_view(" questions");
+    if (!row.starts_with(label))
+      continue;
+    row.remove_prefix(label.size());
+    if (!row.empty() && !row.starts_with(" · "))
+      continue;
+    // A remapped or unbound shortcut can remove the answer hint. The
+    // header can in turn be clipped by a tall draft.
+    if ((i && recent[i - 1].ends_with(" to answer")) ||
+        (header < recent.size() && header == i + 1)) {
+      compact = true;
+      break;
+    }
+  }
+  if (!compact) {
+    bool submit = false, skip = false, back = false;
+    for (size_t i = 0; i < std::min<size_t>(header, 4); ++i) {
+      const auto &row = recent[i];
+      submit |= row.find(" submit") != std::string::npos;
+      skip |= row.find(" skip") != std::string::npos;
+      back |= row.find(" main prompt") != std::string::npos ||
+              row.find(" prev question") != std::string::npos;
+    }
+    if (!submit || !skip || !back)
+      return std::nullopt;
+  }
+  // Ignore all question text and draft rows, including approval phrases,
+  // numbered options and the editor's selection caret. Only the status
+  // above the queue or the main prompt below a collapsed question count.
+  if (header < recent.size() && header + 1 < recent.size() &&
+      is_live_interrupt_status_line(recent[header + 1], true))
+    return AgentState::Working;
+  if (compact)
+    for (size_t i = 0; i < std::min<size_t>(header, 5); ++i)
+      if (recent[i].starts_with("›"))
+        return AgentState::Idle;
+  return AgentState::Unknown;
+}
+
 bool is_question_footer_line(std::string_view line, size_t numbered_options) {
   bool has_nav_arrows = contains_ci(line, "↑/↓ navigate") ||
                         contains_ci(line, "↑/↓ to navigate");
@@ -945,6 +1005,7 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
   screen_source.clear();
   screen_detail.clear();
   screen_is_approval = false;
+  screen_question_pending = false;
 
   // Scan bottom ~16 non-empty lines for approval prompts, spinners, and prompts
   std::vector<std::string> recent;
@@ -953,6 +1014,18 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
     auto t = trim(*it);
     if (!t.empty())
       recent.push_back(std::move(t));
+  }
+
+  if (harness == "codex") {
+    if (auto activity = codex_inline_question(recent)) {
+      screen_question_pending = true;
+      screen_state = *activity;
+      if (*activity != AgentState::Unknown)
+        screen_source = *activity == AgentState::Working ? "screen:working"
+                                                        : "screen:prompt";
+      recompute();
+      return;
+    }
   }
 
   // 1. High-priority approval / confirmation prompt detection
@@ -1283,6 +1356,9 @@ void AgentStatusTracker::recompute() {
     next.source = "unknown";
     next.detail.clear();
   }
+
+  if (screen_question_pending && harness == "codex")
+    mark_question_pending(next);
 
   if (next.state != resolved.state || next.source != resolved.source ||
       next.detail != resolved.detail || next.harness != resolved.harness ||

@@ -141,6 +141,17 @@ of the full workspace and terminal APIs. Discover targets through
 each one. `term:meta` permits reading metadata. Clearing flags and publishing
 an agent report, including via binary IPC, require `term:write`.
 
+`question_pending` is an optional boolean on agent status, welcome and routed
+list rows. A visible inline Codex question can coexist with `working` or
+`idle`. Preserve the flag across partial updates, clear it on explicit false
+or exit and treat a missing flag on a new session as false. This is a
+best-effort observation of a visible question counter or answer editor.
+A hidden or clipped control can be missed. The field has no question text
+or answer action. Open the terminal to reply. Opening it or clearing flags
+does not answer the question. The binary fleet protocol keeps its existing
+record layout and qualifies the activity source with `+question`. V2 keeps
+`source` and `question_pending` separate.
+
 ## Requests
 
 The table lists primary fields at the top level. A question mark marks an
@@ -282,7 +293,7 @@ per stream. Refresh peer snapshots after fleet changes.
 | workspace.updated | Replace this peer's workspace including layout and labels. |
 | fleet.updated | Refresh the affected peer's metadata and connection state. |
 | terminal.created | Start a new lifecycle for session_id. |
-| terminal.status | Merge status fields such as alive, attention, unread or agent_state, detail and harness. |
+| terminal.status | Merge status fields such as alive, attention, unread, agent_state, question_pending, detail and harness. |
 | terminal.exited | Retain the terminal and its exit status. |
 | terminal.detached | The terminal may still be alive. |
 | terminal.removed | Invalidate attachments and suppress later updates until creation or an authoritative snapshot. |

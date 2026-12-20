@@ -26,7 +26,7 @@ struct AgentSession {
   AgentLocation location;
   std::string ref, harness, external, owner;
   AgentState state{AgentState::Unknown};
-  bool alive{true}, prompt{}, ready{};
+  bool alive{true}, prompt{}, question_pending{}, ready{};
   std::optional<int32_t> exit_status;
   // Local round identity survives enrichment by an explicit hook. External
   // identifiers are only used for matching, never returned to observers.

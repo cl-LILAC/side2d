@@ -11,13 +11,33 @@ namespace side2 {
 const char *agent_state_name(AgentState s);
 std::optional<AgentState> parse_agent_state(std::string_view s);
 
+// The binary holder/fleet record is frozen. Qualify its source instead of
+// adding a field to each vector element. v2 exposes the flag separately.
+inline constexpr std::string_view kQuestionSuffix = "+question";
+inline bool question_pending(const AgentStatusUpdate &a) {
+  return a.source.ends_with(kQuestionSuffix);
+}
+inline std::string_view activity_source(const AgentStatusUpdate &a) {
+  auto source = std::string_view(a.source);
+  if (question_pending(a))
+    source.remove_suffix(kQuestionSuffix.size());
+  return source;
+}
+inline void mark_question_pending(AgentStatusUpdate &a) {
+  if (a.state == AgentState::Exited || a.state == AgentState::Blocked)
+    return;
+  if (!question_pending(a))
+    a.source += kQuestionSuffix;
+  a.detail = "Question pending";
+}
+
 // A stale hook can be acknowledged with the current status instead. Do not
 // attach its metadata to a different round or agent.
 inline bool matches_report(const AgentStatusUpdate &a, const AgentReport &r) {
   return a.session_id == r.session_id && a.state == r.state && a.seq == r.seq &&
          (r.harness.empty() || a.harness == r.harness) &&
          (r.external_session_id.empty() || a.external_session_id == r.external_session_id) &&
-         (r.source.empty() || r.source == a.source);
+         (r.source.empty() || r.source == activity_source(a));
 }
 
 // Pure OSC 7501 streaming scanner (\x1b]7501;...(\x07|\x1b\\)).
@@ -81,6 +101,7 @@ class AgentStatusTracker {
   std::string screen_source;
   std::string screen_detail;
   bool screen_is_approval{};
+  bool screen_question_pending{};
 
   AgentStatusUpdate resolved;
   bool dirty{};

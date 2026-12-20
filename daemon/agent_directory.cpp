@@ -36,7 +36,9 @@ Json metadata(const AgentSession &s, const AgentActor &actor) {
           {"exit_status", s.exit_status ? Json(*s.exit_status) : Json(nullptr)},
           {"harness", optional_text(s.harness)},
           {"state", agent_state_name(s.state)},
-          {"needs_input", s.prompt || s.state == AgentState::Blocked},
+          {"question_pending", s.question_pending},
+          {"needs_input", s.prompt || s.question_pending ||
+                              s.state == AgentState::Blocked},
           {"round_id", optional_text(s.round)},
           {"round_state", s.round.empty()
                               ? Json(nullptr)
@@ -69,7 +71,8 @@ bool AgentSession::may_message(const AgentActor &actor) const {
 }
 
 bool AgentSession::can_message(const AgentActor &actor) const {
-  return may_message(actor) && alive && !prompt && !active && ready &&
+  return may_message(actor) && alive && !prompt && !question_pending &&
+         !active && ready &&
          state == AgentState::Idle && !harness.empty();
 }
 
@@ -162,7 +165,7 @@ void AgentDirectory::exit(uint64_t id, int32_t status) {
   if (!s.alive && (s.exit_status || status < 0))
     return;
   s.state = AgentState::Exited;
-  s.alive = s.active = s.ready = s.prompt = false;
+  s.alive = s.active = s.ready = s.prompt = s.question_pending = false;
   if (status >= 0)
     s.exit_status = status;
   publish("exited", s);
@@ -229,6 +232,7 @@ void AgentDirectory::status(const AgentStatusUpdate &a, bool ready,
   if (!a.external_session_id.empty())
     s.external = a.external_session_id;
   s.ready = ready;
+  s.question_pending = question_pending(a);
   s.state = a.state;
   if (a.state == AgentState::Working && !s.active)
     begin(s);

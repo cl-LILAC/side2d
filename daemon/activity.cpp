@@ -1,4 +1,5 @@
 #include "daemon/activity.hpp"
+#include "daemon/agent_status.hpp"
 #include "daemon/log.hpp"
 #include <algorithm>
 #include <array>
@@ -65,7 +66,7 @@ void append(Json &out, const std::string &host, const WorkspaceState &ws,
         continue;
       auto a = reports[id];
       auto state = a ? a->state : AgentState::Unknown;
-      bool prompt = waiting.contains(id);
+      bool prompt = waiting.contains(id) || (a && question_pending(*a));
       if (!prompt &&
           (state == AgentState::Exited ||
            (state == AgentState::Unknown && (!a || a->harness.empty()) &&

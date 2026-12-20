@@ -1,6 +1,7 @@
 #include "daemon/ws_v2.hpp"
 #include "daemon/accept_ready.hpp"
 #include "daemon/agent_api.hpp"
+#include "daemon/agent_status.hpp"
 #include "daemon/child_wait.hpp"
 #include "daemon/image_upload.hpp"
 #include "daemon/log.hpp"
@@ -998,7 +999,8 @@ Json json_workspace(const WorkspaceState &ws) {
 
 Json json_agent(const AgentStatusUpdate &a) {
   return {{"session_id", u64_str(a.session_id.value)},
-          {"agent_state", agent_state_str(a.state)}, {"source", a.source},
+          {"agent_state", agent_state_str(a.state)}, {"source", activity_source(a)},
+          {"question_pending", question_pending(a)},
           {"detail", a.detail}, {"harness", a.harness},
           {"external_session_id", a.external_session_id}, {"seq", u64_str(a.seq)}};
 }
@@ -1049,6 +1051,7 @@ Json json_terminal_info(const WsV2TerminalInfo &ti) {
       {"attention", ti.attention},
       {"unread", ti.unread},
       {"agent_state", agent_state_str(ti.agent.state)},
+      {"question_pending", question_pending(ti.agent)},
       {"detail", ti.agent.detail},
       {"harness", ti.agent.harness},
       {"external_session_id", ti.agent.external_session_id},

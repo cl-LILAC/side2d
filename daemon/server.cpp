@@ -823,6 +823,7 @@ class Server {
       AgentStatusUpdate item{};
       item.session_id = sid;
       item.state = probe.published_state;
+      item.source = probe.published_source;
       item.harness = probe.published.first;
       reports.push_back(std::move(item));
     }
@@ -941,8 +942,10 @@ class Server {
       pid_t root = t.is_held() ? holder_pty_child(t.fd.fd) : t.local_pid();
       auto process = inspect_pty_foreground(root);
       if (process.pid != probe.process.pid ||
-          process.harness != probe.process.harness)
+          process.harness != probe.process.harness) {
         probe.discovered = {};
+        probe.screen_generation.reset();
+      }
       probe.direct = process.pid == root && direct_agent(root, process.harness);
       probe.process = std::move(process);
       probe.next_probe_ms = now + 1000;
@@ -950,7 +953,7 @@ class Server {
     if (probe.screen_generation != t.summary.generation) {
       auto lines = frame_plain_lines(t.current_screen());
       probe.screen_harness = visible_agent_harness(lines);
-      if (t.is_held() && t.summary.alive) {
+      if (t.summary.alive && (t.is_held() || probe.process.harness == "codex")) {
         AgentStatusTracker local_screen(t.summary.session_id);
         std::string h = !t.current_agent_status().harness.empty()
                             ? t.current_agent_status().harness
@@ -968,21 +971,26 @@ class Server {
     }
     auto ag = with_detected_identity(t.current_agent_status(), probe.process,
                                      probe.screen_harness);
-    if (t.is_held() && t.summary.alive &&
-        probe.screen_status.state != AgentState::Unknown) {
-      bool holder_is_explicit =
-          !ag.source.empty() && ag.source != "unknown" &&
-          ag.source != "hook" && !ag.source.starts_with("screen:");
+    // Reclassify surviving holders in the daemon, including ones from
+    // before inline questions existed. A hook owns the activity state.
+    bool pending = question_pending(probe.screen_status) && ag.harness == "codex";
+    if (t.summary.alive && (pending || (t.is_held() &&
+                                       probe.screen_status.state != AgentState::Unknown))) {
+      auto source = activity_source(ag);
+      bool holder_is_explicit = !source.empty() && source != "unknown" &&
+                                source != "hook" && !source.starts_with("screen:");
       bool daemon_high_priority =
           probe.screen_status.source == "screen:approval" ||
           probe.screen_status.source == "screen:question";
       if (!holder_is_explicit &&
-          (daemon_high_priority || ag.source.empty() ||
-           ag.source == "unknown" || ag.source.starts_with("screen:"))) {
+          (daemon_high_priority || source.empty() ||
+           source == "unknown" || source.starts_with("screen:"))) {
         ag.state = probe.screen_status.state;
         ag.source = probe.screen_status.source;
         ag.detail = probe.screen_status.detail;
       }
+      if (pending)
+        mark_question_pending(ag);
     }
     if (ag.harness.empty())
       ag.harness = probe.discovered.harness;

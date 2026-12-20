@@ -60,11 +60,14 @@ skip intervening pages. Watch the exact tuple `(host, epoch, session_id,
 session_ref, round_id)`. A replacement or removal invalidates the old target.
 
 ```json
-{"type":"response","id":"2","ok":true,"payload":{"host":"lab","daemon_id":"25","epoch":"80","cursor":"10","reset":false,"more":false,"events":[{"cursor":"10","kind":"updated","session":{"space_id":"5","tab_id":"9","session_id":"140","session_ref":"80.1","name":"review","alive":true,"exit_status":null,"harness":"codex","state":"idle","needs_input":false,"round_id":"3","round_state":"ended","round_source":"reported","outcome":"completed","owned":true,"can_message":true}}]}}
+{"type":"response","id":"2","ok":true,"payload":{"host":"lab","daemon_id":"25","epoch":"80","cursor":"10","reset":false,"more":false,"events":[{"cursor":"10","kind":"updated","session":{"space_id":"5","tab_id":"9","session_id":"140","session_ref":"80.1","name":"review","alive":true,"exit_status":null,"harness":"codex","state":"idle","question_pending":false,"needs_input":false,"round_id":"3","round_state":"ended","round_source":"reported","outcome":"completed","owned":true,"can_message":true}}]}}
 ```
 
 - `state` is `working|idle|blocked|unknown|exited`. `needs_input` also covers
-  pending questions. `exit_status` is the terminal exit code when known.
+  open prompts and asynchronous questions. `question_pending` is true when
+  the terminal shows a supported inline question, even during `working`.
+  This flag alone cannot end a round or authorize an answer. `can_message`
+  stays false while it is set. `exit_status` is the terminal exit code when known.
 - `round_id` is a target-local opaque string, assigned when a round is
   observed. `round_state` is `active|ended` and `round_source` is
   `observed|reported`. All three are null without a known round.
