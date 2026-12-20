@@ -125,6 +125,16 @@ and prompt.list. Apply the three snapshots independently in any reply order.
 Key entities by peer and ID. Drop outstanding requests when a connection
 ends. Preserve drafts, reattach visible terminals and fetch fresh snapshots.
 
+On the local Unix socket, a desktop using same-user peer credentials starts
+receiving authorized events for a remote host when it requests that host's
+`terminal.list`. These include terminal lifecycle, unread and agent state
+updates even when no pane is open. The snapshot includes the peer's current
+`unread` and `attention` flags when known. Reading leaves both flags intact.
+Repeated requests reuse one binding per connection and peer. Listing never
+attaches a terminal or subscribes to a transcript.
+Process events while waiting for the snapshot. Request the list again after
+either end reconnects. Bearer clients retain their existing behavior.
+
 Agent clients can use the [agent.v1 contract](agent-v1.md) independently
 of the full workspace and terminal APIs. Discover targets through
 `welcome.agent_hosts` and obtain a separate snapshot and watch cursor for

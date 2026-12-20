@@ -1155,6 +1155,77 @@ def test_forked_peer_fd_reuse(exe: str, root: Path):
         stop_daemon(peer)
 
 
+def test_fleet_metadata_before_attach(exe: str, root: Path):
+    """A desktop monitoring a peer must see turns before opening any pane."""
+    with ExitStack() as stack:
+        hub, ipc, ws = start_daemon(exe, root / "h", env_extra={
+            "SIDE2_WS_V2_DEFAULT_SCOPES": "term:meta,fleet:read,fleet:route"})
+        stack.callback(stop_daemon, hub)
+        peer, remote, peer_ws = start_daemon(exe, root / "p")
+        stack.callback(stop_daemon, peer)
+        register_peer(exe, ipc, remote)
+
+        def connect(path):
+            c = stack.enter_context(closing(UnixWsClient(path)))
+            assert c.recv_json()["type"] == "welcome"
+            return c
+
+        owner = connect(peer_ws)
+        viewer = connect(ws)
+        local = connect(ws)
+        deadline = time.monotonic() + 6
+        while not any(h["id"] == "peer2" and h["state"] == "connected"
+                      for h in viewer.call("fleet.status")["payload"]["hosts"]):
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        assert local.call("terminal.list")["ok"]
+        for _ in range(2):  # Repeated snapshots must not duplicate delivery.
+            assert viewer.call("terminal.list", {"host": "peer2"})["payload"]["terminals"] == []
+
+        created = owner.call("terminal.create", {"argv": ["/bin/cat"], "cwd": str(root),
+                                                 "cols": 80, "rows": 24})
+        sid = created["payload"]["session_id"]
+
+        def event(client, name, **fields):
+            client.wait_event(lambda e: e["event"] == name and e.get("host") == "peer2"
+                              and e["payload"].get("session_id") == sid
+                              and all(e["payload"].get(k) == v for k, v in fields.items()), timeout=3)
+
+        event(viewer, "terminal.created")
+        assert owner.call("space.create", {"name": "private", "cwd": str(root)})["ok"]
+        for state in ("working", "idle"):
+            subprocess.run([exe, "ctl", "--socket", remote, "report-agent", sid,
+                            "--harness", "codex", "--state", state, "--source", "hook"],
+                           check=True, capture_output=True, timeout=5)
+            event(viewer, "terminal.status", agent_state=state)
+        event(viewer, "terminal.status", unread=True)
+        target = {"host": "peer2", "session_id": sid}
+        for op in ("terminal.attach", "terminal.clear_flags", "transcript.subscribe"):
+            assert viewer.call(op, target)["error"]["code"] == "permission_denied"
+
+        # A second desktop can join after the transition. Reading metadata
+        # must not consume the result on either connection.
+        late = connect(ws)
+        snapshot = late.call("terminal.list", {"host": "peer2"})
+        row, = snapshot["payload"]["terminals"]
+        assert row["session_id"] == sid and row["agent_state"] == "idle"
+        assert row.get("unread") is True
+        assert owner.call("terminal.clear_flags", {"session_id": sid})["ok"]
+        for client in (late, viewer):
+            event(client, "terminal.status", unread=False)
+            rows = client.call("terminal.list", {"host": "peer2"})["payload"]["terminals"]
+            assert rows[0]["unread"] is False
+        assert owner.call("terminal.close", {"session_id": sid, "signal": "SIGTERM"})["ok"]
+        event(viewer, "terminal.exited")
+        event(late, "terminal.exited")
+        for c in (viewer, late, local):
+            assert c.call("ping", {"nonce": 1})["ok"]
+            assert not c.binary_frames
+            assert not any(e["event"] in ("workspace.updated", "terminal.frame", "transcript.entries",
+                                          "terminal.created", "terminal.exited") for e in c.events)
+        assert not any(e.get("host") == "peer2" for e in local.events)
+
+
 def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
     p_hub, sock_hub, ws_hub = start_daemon(exe, root / "hub")
     p_peer, sock_peer, _ = start_daemon(exe, root / "peer")
@@ -1596,6 +1667,7 @@ def main():
         test_owner_revision(exe, root / "stale")
         test_owner_revision(exe, root / "older", legacy=True)
         test_forked_peer_fd_reuse(exe, root / "reuse")
+        test_fleet_metadata_before_attach(exe, root / "meta")
         test_fleet_remote_attach_and_streaming(exe, root / "fleet_remote")
         print("ws_v2_test: ALL CHECKS PASSED")
     finally:

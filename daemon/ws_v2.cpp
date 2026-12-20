@@ -3764,34 +3764,54 @@ struct WsV2Server::Impl {
                            {{"host", eff_host}, {"terminals", std::move(arr)}}));
           return;
         }
-        std::map<SessionId, AgentStatusUpdate> agents;
-        if (remote_host && host.list_fleet_peers) {
-          auto peers = host.list_fleet_peers();
-          for (const auto &peer : peers.peers)
-            if (peer.id == eff_host && peer.state == FleetPeerState::Connected)
+        // An unopened peer in the desktop sidebar still needs lifecycle and
+        // status updates. Bind once before the snapshot. Frames and transcripts
+        // still require their own explicit attachments or subscriptions.
+        const bool watch_peer = remote_host && !c.is_network &&
+                                call_ctx.auth_kind == "uds_peercred" &&
+                                !call_ctx.resource_scoped();
+        if (watch_peer)
+          ensure_peer_binding(c, eff_host);
+
+        dispatch_msg(TerminalList{}, [this, call_ctx, eff_host, remote_host,
+                                      watch_peer](const Message &reply) -> Json {
+          const auto *tl = std::get_if<TerminalListing>(&reply);
+          if (!tl)
+            throw Problem(ErrorCode::Io, "unexpected reply for terminal.list");
+
+          Json arr = Json::array();
+          std::map<SessionId, size_t> rows;
+          for (const auto &s : tl->terminals) {
+            if (!allows_session(call_ctx, s.session_id.value, std::nullopt))
+              continue;
+            rows.emplace(s.session_id, arr.size());
+            Json entry = json_terminal_summary(s);
+            entry["host"] = eff_host;
+            arr.push_back(std::move(entry));
+          }
+
+          // Merge at reply time so a slow list cannot overwrite a newer push.
+          // Only enrich sessions present in this caller's filtered snapshot.
+          if (remote_host && host.list_fleet_peers) {
+            for (const auto &peer : host.list_fleet_peers().peers) {
+              if (peer.id != eff_host || peer.state != FleetPeerState::Connected)
+                continue;
               for (const auto &a : peer.agent_statuses)
-                agents[a.session_id] = a;
-        }
-        dispatch_msg(TerminalList{},
-                     [call_ctx, eff_host, agents = std::move(agents)](const Message &reply) -> Json {
-                       if (const auto *tl = std::get_if<TerminalListing>(&reply)) {
-                         Json arr = Json::array();
-                         for (const auto &s : tl->terminals) {
-                           if (!allows_session(call_ctx, s.session_id.value,
-                                               std::nullopt))
-                             continue;
-                           Json entry = json_terminal_summary(s);
-                           if (auto a = agents.find(s.session_id); a != agents.end())
-                             entry.update(json_agent(a->second));
-                           entry["host"] = eff_host;
-                           arr.push_back(std::move(entry));
-                         }
-                         return {{"host", eff_host},
-                                 {"terminals", std::move(arr)}};
-                       }
-                       throw Problem(ErrorCode::Io,
-                                     "unexpected reply for terminal.list");
-                     });
+                if (auto it = rows.find(a.session_id); it != rows.end())
+                  arr[it->second].update(json_agent(a));
+              if (watch_peer) {
+                for (const auto &st : peer.statuses) {
+                  if (auto it = rows.find(st.session_id); it != rows.end()) {
+                    arr[it->second]["attention"] = st.attention;
+                    arr[it->second]["unread"] = st.unread;
+                  }
+                }
+              }
+              break;
+            }
+          }
+          return {{"host", eff_host}, {"terminals", std::move(arr)}};
+        });
         return;
       }
 
