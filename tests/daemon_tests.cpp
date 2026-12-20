@@ -2651,8 +2651,11 @@ void agent_status(Fixture &f) {
     c.call<Ack>(TerminalKeyEvent{ksid, GHOSTTY_KEY_W, 1, GHOSTTY_MODS_CTRL, "w"});
     c.call<Ack>(TerminalKeyEvent{ksid, GHOSTTY_KEY_U, 1, GHOSTTY_MODS_CTRL, "u"});
     // Kitty CSI 111;5u + CSI 119;5u + CSI 117;5u
-    see(c, "1b5b3131313b35751b5b3131393b35751b5b3131373b3575");
-    see(c, "LEGACY_READY");
+    // The PTY may coalesce the byte dump and the mode change. see()
+    // consumes the whole frame, including any later rows in that repaint.
+    auto encoded = see(c, "1b5b3131313b35751b5b3131393b35751b5b3131373b3575");
+    if (!contains(encoded, "LEGACY_READY"))
+      see(c, "LEGACY_READY");
     c.call<Ack>(TerminalKeyEvent{ksid, GHOSTTY_KEY_O, 1, GHOSTTY_MODS_CTRL, "o"});
     c.call<Ack>(TerminalKeyEvent{ksid, GHOSTTY_KEY_W, 1, GHOSTTY_MODS_CTRL, "w"});
     c.call<Ack>(TerminalKeyEvent{ksid, GHOSTTY_KEY_U, 1, GHOSTTY_MODS_CTRL, "u"});
