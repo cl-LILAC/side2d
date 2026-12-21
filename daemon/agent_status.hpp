@@ -61,6 +61,7 @@ std::vector<std::string> frame_plain_lines(const TerminalFrame &frame);
 struct ForegroundAgent {
   std::string harness, external_session_id, cwd;
   pid_t pid{};
+  uint64_t start_time_ms{};
 };
 
 // root is the forkpty session leader. For detached terminals, the holder

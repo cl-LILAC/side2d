@@ -2571,6 +2571,51 @@ void agent_status(Fixture &f) {
                 codex_work.status().source == "screen:prompt",
             "Codex quoting esc to interrupt in reply prose stays Idle");
 
+      // Live Codex waiting on a background terminal appends ` · ...` after `esc to interrupt)`
+      // and stacks multiple `└` detail rows above the input rule.
+      codex_work.observe_screen({
+          "• Waiting for background terminal (8m 43s • esc to interrupt) · 1 background terminal running · /ps to view · /stop to close",
+          "  └ switchyard compute run --scope \"Build and verify Workbench desktop\"",
+          "  └ Tip: Press f3 to search this conversation.",
+          "────────────────────────────────────────────────────────",
+          "› Ask Codex to do anything",
+          "────────────────────────────────────────────────────────",
+          "GPT-6.3-Astra xhigh · ~/Repos/lilac/generix · Read workbench QoL brief",
+          "← for agents · ? for shortcuts",
+      });
+      check(codex_work.status().state == AgentState::Working &&
+                codex_work.status().source == "screen:working",
+            "Codex background-terminal status line with trailing chrome suffix sets Working");
+
+      // Multiple stacked `└` lines must not push the working status line out of the scan window.
+      codex_work.observe_screen({
+          "• Waiting for background terminal (12m 01s • esc to interrupt) · 3 background terminals running · /ps to view · /stop to close",
+          "  └ job 1",
+          "  └ job 2",
+          "  └ job 3",
+          "  └ Tip: Press f3 to search this conversation.",
+          "────────────────────────────────────────────────────────",
+          "› Ask Codex to do anything",
+          "────────────────────────────────────────────────────────",
+          "GPT-6.3-Astra xhigh · ~/Repos/lilac/generix · Read workbench QoL brief",
+          "← for agents · ? for shortcuts",
+      });
+      check(codex_work.status().state == AgentState::Working &&
+                codex_work.status().source == "screen:working",
+            "Codex background-terminal status line above 4 detail rows sets Working");
+
+      // Quoted prose mentioning the background-terminal suffix still stays Idle.
+      codex_work.observe_screen({
+          "• note: '• Waiting for background terminal (8m 43s • esc to interrupt) · 1 background terminal running'",
+          "────────────────────────────────────────────────────────",
+          "› Ask Codex to do anything",
+          "────────────────────────────────────────────────────────",
+          "← for agents · ? for shortcuts",
+      });
+      check(codex_work.status().state == AgentState::Idle &&
+                codex_work.status().source == "screen:prompt",
+            "quoted background-terminal status prose stays Idle");
+
       // Interactive question TUIs: agy ask_question (beats prior hook Working!)
       agy.apply_report({SessionId{101}, AgentState::Working, "hook", "Running",
                         "agy", "ext-agy", 1});

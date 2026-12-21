@@ -801,92 +801,117 @@ int install_harness_hooks(const std::string &harness, bool dry_run,
     else if (harness == "codex")
       config_path = h + "/.codex/hooks.json";
     else if (harness == "agy")
-      config_path = h + "/.gemini/antigravity/hooks.json";
+      config_path = h + "/.gemini/config/hooks.json";
     else
       throw std::runtime_error("unknown harness (expected claude|codex|agy): " +
                                harness);
   }
   HarnessFile settings(config_path);
   auto root = settings.json_object();
-  if (!root.contains("hooks") || !root["hooks"].is_object())
-    root["hooks"] = nlohmann::json::object();
 
   // Fail-open shell snippet: only fires inside a SIDE2 terminal (SIDE2_SESSION_ID set)
   auto make_cmd = [&](const char *state, bool read_id = true) {
-    return std::string("[ -n \"${SIDE2_SESSION_ID:-}\" ] && "
-                       "(side2ctl --socket \"${SIDE2_SOCKET:-}\" report-agent "
-                       "\"$SIDE2_SESSION_ID\" --state ") +
-           state + " --source hook --harness " + harness +
-           (read_id ? " --external-id-from-hook" : "") +
-           " >/dev/null 2>&1 || true)";
+    auto base = std::string("[ -n \"${SIDE2_SESSION_ID:-}\" ] && "
+                            "(side2ctl --socket \"${SIDE2_SOCKET:-}\" report-agent "
+                            "\"$SIDE2_SESSION_ID\" --state ") +
+                state + " --source hook --harness " + harness +
+                (read_id ? " --external-id-from-hook" : "") +
+                " >/dev/null 2>&1 || true)";
+    if (harness == "agy")
+      base += "; printf '{}'";
+    return base;
   };
 
-  const bool nested_hooks = (harness == "claude" || harness == "codex");
   nlohmann::json preview = nlohmann::json::object();
-  auto ensure_hook = [&](const char *event_name, const char *state) {
-    auto cmd_str = make_cmd(state);
-    if (dry_run)
-      preview[event_name] = cmd_str;
-    auto &arr = root["hooks"][event_name];
-    if (!arr.is_array())
-      arr = nlohmann::json::array();
-    for (auto &entry : arr) {
-      if (nested_hooks && entry.is_object() && entry.contains("hooks") &&
-          entry["hooks"].is_array()) {
-        for (auto &hook : entry["hooks"]) {
-          if (!hook.is_object())
-            continue;
-          auto command = hook.value("command", std::string{});
-          if (command == cmd_str)
-            return;
-          if (command == make_cmd(state, false) ||
-              (harness == "claude" &&
-               std::string_view(event_name) == "Notification" &&
-               (command == make_cmd("blocked") ||
-                command == make_cmd("blocked", false)))) {
-            hook["command"] = cmd_str;
-            return;
-          }
-        }
-      } else if (entry.is_object()) {
+  if (harness == "agy") {
+    if (!root.contains("side2") || !root["side2"].is_object())
+      root["side2"] = nlohmann::json::object();
+    auto &side2_hook = root["side2"];
+    side2_hook["enabled"] = true;
+    auto ensure_agy = [&](const char *event_name, const char *state) {
+      auto cmd_str = make_cmd(state);
+      if (dry_run)
+        preview[event_name] = cmd_str;
+      auto &arr = side2_hook[event_name];
+      if (!arr.is_array())
+        arr = nlohmann::json::array();
+      for (auto &entry : arr) {
+        if (!entry.is_object())
+          continue;
         auto command = entry.value("command", std::string{});
         if (command == cmd_str || command == make_cmd(state, false)) {
           entry["command"] = cmd_str;
           return;
         }
       }
-    }
-    if (harness == "claude") {
-      arr.push_back(nlohmann::json{
-          {"matcher", ""},
-          {"hooks",
-           nlohmann::json::array({nlohmann::json{
-               {"type", "command"}, {"command", cmd_str}, {"timeout", 3}}})}});
-    } else if (harness == "codex") {
-      arr.push_back(nlohmann::json{
-          {"hooks",
-           nlohmann::json::array({nlohmann::json{
-               {"type", "command"}, {"command", cmd_str}, {"timeout", 3}}})}});
-    } else {
       arr.push_back(nlohmann::json{
           {"type", "command"}, {"command", cmd_str}, {"timeout", 3}});
-    }
-  };
-
-  if (harness == "claude") {
-    ensure_hook("UserPromptSubmit", "working");
-    ensure_hook("PreToolUse", "working");
-    ensure_hook("Notification", "claude-notification");
-    ensure_hook("Stop", "idle");
-  } else if (harness == "codex") {
-    ensure_hook("SessionStart", "idle");
-    ensure_hook("UserPromptSubmit", "working");
-    ensure_hook("PermissionRequest", "blocked");
-    ensure_hook("Stop", "idle");
+    };
+    ensure_agy("SessionStart", "idle");
+    ensure_agy("PreInvocation", "working");
+    ensure_agy("Stop", "idle");
   } else {
-    ensure_hook("on_turn_start", "working");
-    ensure_hook("on_approval_required", "blocked");
-    ensure_hook("on_turn_end", "idle");
+    if (!root.contains("hooks") || !root["hooks"].is_object())
+      root["hooks"] = nlohmann::json::object();
+    const bool nested_hooks = (harness == "claude" || harness == "codex");
+    auto ensure_hook = [&](const char *event_name, const char *state) {
+      auto cmd_str = make_cmd(state);
+      if (dry_run)
+        preview[event_name] = cmd_str;
+      auto &arr = root["hooks"][event_name];
+      if (!arr.is_array())
+        arr = nlohmann::json::array();
+      for (auto &entry : arr) {
+        if (nested_hooks && entry.is_object() && entry.contains("hooks") &&
+            entry["hooks"].is_array()) {
+          for (auto &hook : entry["hooks"]) {
+            if (!hook.is_object())
+              continue;
+            auto command = hook.value("command", std::string{});
+            if (command == cmd_str)
+              return;
+            if (command == make_cmd(state, false) ||
+                (harness == "claude" &&
+                 std::string_view(event_name) == "Notification" &&
+                 (command == make_cmd("blocked") ||
+                  command == make_cmd("blocked", false)))) {
+              hook["command"] = cmd_str;
+              return;
+            }
+          }
+        } else if (entry.is_object()) {
+          auto command = entry.value("command", std::string{});
+          if (command == cmd_str || command == make_cmd(state, false)) {
+            entry["command"] = cmd_str;
+            return;
+          }
+        }
+      }
+      if (harness == "claude") {
+        arr.push_back(nlohmann::json{
+            {"matcher", ""},
+            {"hooks",
+             nlohmann::json::array({nlohmann::json{
+                 {"type", "command"}, {"command", cmd_str}, {"timeout", 3}}})}});
+      } else {
+        arr.push_back(nlohmann::json{
+            {"hooks",
+             nlohmann::json::array({nlohmann::json{
+                 {"type", "command"}, {"command", cmd_str}, {"timeout", 3}}})}});
+      }
+    };
+
+    if (harness == "claude") {
+      ensure_hook("UserPromptSubmit", "working");
+      ensure_hook("PreToolUse", "working");
+      ensure_hook("Notification", "claude-notification");
+      ensure_hook("Stop", "idle");
+    } else {
+      ensure_hook("SessionStart", "idle");
+      ensure_hook("UserPromptSubmit", "working");
+      ensure_hook("PermissionRequest", "blocked");
+      ensure_hook("Stop", "idle");
+    }
   }
 
   if (dry_run) {

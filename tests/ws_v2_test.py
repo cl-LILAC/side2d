@@ -945,13 +945,21 @@ def test_ambiguous_codex_transcript_guard(exe: str, sock: str, c: UnixWsClient, 
     id_b = "01a29600-0000-7000-8000-00000000000b"
     now = time.time()
     write_rollout("19-28-03", id_a, "esp32 tracker prompt", now - 60)
-    write_rollout("19-28-50", id_b, "nightly review prompt", now - 5)
+    write_rollout("19-28-50", id_b, "nightly review prompt", now - 30)
 
     sid_a = c.call("terminal.create", {"cwd": str(shared_cwd), "cols": 60, "rows": 8,
                    "argv": ["/bin/cat"]})["payload"]["session_id"]
     sid_b = c.call("terminal.create", {"cwd": str(shared_cwd), "cols": 60, "rows": 8,
                    "argv": ["/bin/cat"]})["payload"]["session_id"]
     try:
+        # Wait until both holders' children finish chdir(shared_cwd) and probe catches up.
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            terms = {t["session_id"]: t for t in c.call("terminal.list")["payload"]["terminals"]}
+            if (terms.get(sid_a, {}).get("cwd") == str(shared_cwd) and
+                    terms.get(sid_b, {}).get("cwd") == str(shared_cwd)):
+                break
+            time.sleep(0.05)
         for sid in (sid_a, sid_b):
             subprocess.run([exe, "ctl", "--socket", sock, "report-agent", sid,
                             "--state", "idle", "--source", "hook", "--harness", "codex"],
@@ -987,6 +995,60 @@ def test_ambiguous_codex_transcript_guard(exe: str, sock: str, c: UnixWsClient, 
             assert sub_c["ok"] is False and sub_c["error"]["code"] == "not_found", sub_c
         finally:
             c.call("terminal.close", {"session_id": sid_c, "signal": "SIGTERM"})
+
+        # Start-time disambiguation: a real `codex`-named foreground process sharing the same
+        # cwd matches an unowned rollout whose session_meta.timestamp matches its start time,
+        # even when an older unowned rollout in the same cwd has a newer file mtime.
+        fake_bin = root / "fake-codex-bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        fake_codex = fake_bin / "codex"
+        if not fake_codex.exists():
+            fake_codex.symlink_to("/bin/cat")
+        sid_d = c.call("terminal.create", {"cwd": str(shared_cwd), "cols": 60, "rows": 8,
+                       "argv": [str(fake_codex)]})["payload"]["session_id"]
+        try:
+            import datetime
+            now_dt = datetime.datetime.now(datetime.timezone.utc)
+            id_old = "01a29600-0000-7000-8000-00000000000e"
+            ts_old = (now_dt - datetime.timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+            p_old = day_dir / f"rollout-2026-12-20T22-58-00-{id_old}.jsonl"
+            p_old.write_text("\n".join([
+                json.dumps({"timestamp": ts_old, "type": "session_meta",
+                            "payload": {"id": id_old, "timestamp": ts_old, "cwd": str(shared_cwd)}}),
+                json.dumps({"timestamp": ts_old, "type": "response_item",
+                            "payload": {"type": "message", "id": "uo1", "role": "user",
+                                        "content": [{"type": "input_text", "text": "older conversation newer mtime"}]}}),
+            ]) + "\n", encoding="utf-8")
+
+            id_d = "01a296ff-0000-7000-8000-00000000000d"
+            ts_d = now_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+            p_d = day_dir / f"rollout-2026-12-20T23-00-00-{id_d}.jsonl"
+            p_d.write_text("\n".join([
+                json.dumps({"timestamp": ts_d, "type": "session_meta",
+                            "payload": {"id": id_d, "timestamp": ts_d, "cwd": str(shared_cwd)}}),
+                json.dumps({"timestamp": ts_d, "type": "response_item",
+                            "payload": {"type": "message", "id": "ud1", "role": "user",
+                                        "content": [{"type": "input_text", "text": "start-time matched prompt"}]}}),
+            ]) + "\n", encoding="utf-8")
+            # Wait until fake_codex has finished execve and chdir(shared_cwd).
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                terms = {t["session_id"]: t for t in c.call("terminal.list")["payload"]["terminals"]}
+                td = terms.get(sid_d, {})
+                if td.get("cwd") == str(shared_cwd) and td.get("agent_harness") == "codex":
+                    break
+                time.sleep(0.05)
+            # Make the older conversation's file mtime newer than id_d so mtime-only matching would fail.
+            os.utime(p_d, (time.time() - 1, time.time() - 1))
+            os.utime(p_old, (time.time() + 10, time.time() + 10))
+            sub_d = c.call("transcript.subscribe", {"session_id": sid_d, "harness": "codex"})
+            assert sub_d and sub_d["ok"] and any(
+                "start-time matched prompt" in e.get("markdown", "")
+                for e in sub_d["payload"]["entries"]), sub_d
+            assert sub_d["payload"]["meta"]["session_id"] == id_d, sub_d
+        finally:
+            c.call("transcript.unsubscribe", {"session_id": sid_d})
+            c.call("terminal.close", {"session_id": sid_d, "signal": "SIGTERM"})
     finally:
         for sid in (sid_a, sid_b):
             c.call("transcript.unsubscribe", {"session_id": sid})

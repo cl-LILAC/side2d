@@ -448,6 +448,159 @@ TranscriptPath find_transcript(const TranscriptFind &req, uint64_t earliest_ms,
   return {};
 }
 
+uint64_t parse_iso8601_utc_ms(std::string_view ts) {
+  // Parse YYYY-MM-DDTHH:MM:SS(.mmm)?Z into UTC epoch milliseconds.
+  if (ts.size() < 20 || ts[4] != '-' || ts[7] != '-' ||
+      (ts[10] != 'T' && ts[10] != 't') || ts[13] != ':' || ts[16] != ':')
+    return 0;
+  auto parse_int = [](std::string_view s, int &out) {
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
+    return ec == std::errc() && ptr == s.data() + s.size();
+  };
+  int Y{}, M{}, D{}, h{}, m{}, sec{};
+  if (!parse_int(ts.substr(0, 4), Y) || !parse_int(ts.substr(5, 2), M) ||
+      !parse_int(ts.substr(8, 2), D) || !parse_int(ts.substr(11, 2), h) ||
+      !parse_int(ts.substr(14, 2), m) || !parse_int(ts.substr(17, 2), sec))
+    return 0;
+  size_t pos = 19;
+  uint64_t frac_ms = 0;
+  if (pos < ts.size() && ts[pos] == '.') {
+    ++pos;
+    uint64_t scale = 100;
+    while (pos < ts.size() &&
+           std::isdigit(static_cast<unsigned char>(ts[pos]))) {
+      if (scale > 0) {
+        frac_ms += uint64_t(ts[pos] - '0') * scale;
+        scale /= 10;
+      }
+      ++pos;
+    }
+  }
+  if (pos >= ts.size() || (ts[pos] != 'Z' && ts[pos] != 'z'))
+    return 0;
+  std::tm tm{};
+  tm.tm_year = Y - 1900;
+  tm.tm_mon = M - 1;
+  tm.tm_mday = D;
+  tm.tm_hour = h;
+  tm.tm_min = m;
+  tm.tm_sec = sec;
+  time_t epoch = timegm(&tm);
+  if (epoch < 0)
+    return 0;
+  return uint64_t(epoch) * 1000ULL + frac_ms;
+}
+
+// Disambiguate Codex sessions sharing a cwd when codex app-server owns the
+// rollout fds and hooks: match the foreground codex PID's start time against
+// unowned rollout session_meta timestamps within [-1s, +15s], requiring a
+// unique rollout and no competing unidentified codex PID in that same window.
+TranscriptPath find_codex_rollout_by_start_time(
+    const std::string &raw_cwd, uint64_t proc_start_ms,
+    const std::set<std::string> &owned_ids,
+    const std::vector<uint64_t> &competing_starts, LookupDeadline deadline) {
+  if (!proc_start_ms || deadline.expired())
+    return {};
+  auto cwd = workspace_path(raw_cwd);
+  if (cwd.empty())
+    return {};
+  auto home = daemon_home();
+  std::vector<fs::path> dirs{home / codex_root};
+  for (size_t digits : {4, 2, 2}) {
+    std::vector<fs::path> next;
+    for (const auto &dir : dirs)
+      entries(dir, deadline, [&](const auto &e) {
+        auto name = e.path().filename().string();
+        if (name.size() == digits &&
+            name.find_first_not_of("0123456789") == name.npos)
+          next.push_back(e.path());
+      });
+    dirs = std::move(next);
+  }
+  std::vector<Candidate> candidates;
+  for (const auto &day : dirs)
+    entries(day, deadline, [&](const auto &file) {
+      auto p = file.path();
+      auto stem = p.stem().string();
+      constexpr std::string_view prefix = "rollout-";
+      constexpr size_t stamp_end =
+          prefix.size() + sizeof("YYYY-MM-DDTHH-MM-SS") - 1;
+      if (p.extension() != ".jsonl" || !stem.starts_with(prefix))
+        return;
+      std::string cid;
+      if (stem.size() > stamp_end && stem[stamp_end] == '-')
+        cid = stem.substr(stamp_end + 1);
+      if (!cid.empty() && owned_ids.contains(cid))
+        return;
+      std::error_code ec;
+      auto mtime = fs::last_write_time(p, ec);
+      if (!ec)
+        candidates.push_back({p, std::move(cid), mtime});
+    });
+  if (deadline.expired())
+    return {};
+  std::sort(candidates.begin(), candidates.end(),
+            [](const auto &a, const auto &b) {
+              return std::tie(a.mtime, a.path) > std::tie(b.mtime, b.path);
+            });
+  const uint64_t win_lo = proc_start_ms > 1000 ? proc_start_ms - 1000 : 0;
+  const uint64_t win_hi = proc_start_ms + 15000;
+  const uint64_t min_mtime = proc_start_ms > 5000 ? proc_start_ms - 5000 : 0;
+  TranscriptPath match;
+  uint64_t match_ts = 0;
+  size_t match_count = 0;
+  for (auto &candidate : candidates) {
+    if (deadline.expired())
+      return {};
+    try {
+      auto file = open_transcript(home, candidate.path);
+      if (file_mtime_ms(file.info) < min_mtime)
+        break;
+      std::string cid;
+      uint64_t ts_ms = 0;
+      json_lines(file.fd, true, deadline, [&](const Json &meta) {
+        auto payload = meta.find("payload");
+        if (string_field(meta, "type") != "session_meta" ||
+            payload == meta.end() || !payload->is_object())
+          return;
+        if (workspace_path(string_field(*payload, "cwd")) != cwd)
+          return;
+        auto found_id = string_field(*payload, "id");
+        if (found_id.empty())
+          found_id = candidate.id;
+        if (found_id.empty() || owned_ids.contains(found_id))
+          return;
+        uint64_t pts = parse_iso8601_utc_ms(string_field(*payload, "timestamp"));
+        if (!pts)
+          pts = parse_iso8601_utc_ms(string_field(meta, "timestamp"));
+        if (!pts || pts < win_lo || pts > win_hi)
+          return;
+        cid = std::move(found_id);
+        ts_ms = pts;
+      });
+      if (!cid.empty()) {
+        ++match_count;
+        if (match_count > 1)
+          return {};
+        match = {file.path.string(), "codex", std::move(cid)};
+        match_ts = ts_ms;
+      }
+    } catch (const Problem &) {
+    }
+  }
+  if (match_count != 1)
+    return {};
+  for (uint64_t other_start : competing_starts) {
+    if (!other_start)
+      continue;
+    uint64_t o_lo = other_start > 1000 ? other_start - 1000 : 0;
+    uint64_t o_hi = other_start + 15000;
+    if (match_ts >= o_lo && match_ts <= o_hi)
+      return {};
+  }
+  return match;
+}
+
 struct Client {
   Fd socket;
   uint64_t cookie{};
@@ -502,6 +655,9 @@ class Server {
     TranscriptFind req;
     std::string cwd, observed_cwd, harness, external_id;
     uint64_t created{};
+    uint64_t process_start_ms{};
+    std::set<std::string> owned_ids;
+    std::vector<uint64_t> competing_starts;
     bool known{}, bind{}, alive{};
     LookupDeadline deadline;
   };
@@ -514,6 +670,7 @@ class Server {
   struct LookupMatch {
     TranscriptPath path;
     bool bind{};
+    bool start_time_matched{};
   };
   std::deque<LookupJob> lookups;
   std::future<LookupMatch> lookup_result;
@@ -1055,6 +1212,76 @@ class Server {
     }
     return false;
   }
+  std::set<std::string> owned_external_ids(SessionId exclude) {
+    std::set<std::string> ids;
+    for (const auto &tab : store.workspace().tabs)
+      for (const auto &node : tab.nodes)
+        if (!node.is_split && node.kind == PaneKind::Terminal &&
+            node.session_id != exclude && !node.keep.external_session_id.empty())
+          ids.insert(node.keep.external_session_id);
+    for (auto &[other, t] : terminals) {
+      if (other == exclude || !t->summary.alive)
+        continue;
+      const auto ag = resolved_status(*t);
+      if (!ag.external_session_id.empty())
+        ids.insert(ag.external_session_id);
+    }
+    return ids;
+  }
+  std::vector<uint64_t> competing_codex_starts(SessionId exclude,
+                                               const std::string &cwd) {
+    std::vector<uint64_t> starts;
+    auto target_cwd = workspace_path(cwd);
+    if (target_cwd.empty())
+      return starts;
+    for (auto &[other, t] : terminals) {
+      if (other == exclude || !t->summary.alive)
+        continue;
+      const auto ag = resolved_status(*t);
+      if (ag.harness != "codex" || !ag.external_session_id.empty())
+        continue;
+      const auto &other_cwd = probes[other].process.cwd.empty()
+                                  ? probes[other].launch_cwd
+                                  : probes[other].process.cwd;
+      if (workspace_path(other_cwd) == target_cwd &&
+          probes[other].process.harness == "codex" &&
+          probes[other].process.start_time_ms)
+        starts.push_back(probes[other].process.start_time_ms);
+    }
+    return starts;
+  }
+  SessionId resolve_hook_report_target(const CallerContext &caller,
+                                       const AgentReport &r) {
+    if (r.source != "hook" || r.external_session_id.empty())
+      return r.session_id;
+    auto cur = terminals.find(r.session_id);
+    bool needs_reroute = (cur == terminals.end() || !cur->second->summary.alive);
+    if (!needs_reroute) {
+      const auto cur_ag = resolved_status(*cur->second);
+      needs_reroute = !cur_ag.external_session_id.empty() &&
+                      cur_ag.external_session_id != r.external_session_id;
+    }
+    if (!needs_reroute)
+      return r.session_id;
+    for (auto &[other, t] : terminals) {
+      if (other == r.session_id || !t->summary.alive)
+        continue;
+      const auto ag = resolved_status(*t);
+      if (ag.external_session_id != r.external_session_id)
+        continue;
+      if (!r.harness.empty() && !ag.harness.empty() && ag.harness != r.harness)
+        continue;
+      AgentReport check = r;
+      check.session_id = other;
+      try {
+        authorize_message(caller, check);
+        return other;
+      } catch (const PermissionDenied &) {
+        return r.session_id;
+      }
+    }
+    return r.session_id;
+  }
   bool persist_identity(const AgentStatusUpdate &ag, const std::string &cwd) {
     if (ag.harness.empty() || ag.external_session_id.empty())
       return true;
@@ -1082,11 +1309,21 @@ class Server {
         now_ms() >= probe.next_lookup_ms) {
       probe.next_lookup_ms = now_ms() + 5000;
       try {
-        auto found = find_transcript(
-            {sid, ag.harness, cwd, {}}, probe.created_ms - 5000,
-            {LookupClock::now() + std::chrono::milliseconds(40), {}});
+        LookupDeadline dl{LookupClock::now() + std::chrono::milliseconds(40), {}};
+        TranscriptPath found;
+        bool by_start = false;
+        if (ag.harness == "codex" && probe.process.harness == "codex" &&
+            probe.process.start_time_ms) {
+          found = find_codex_rollout_by_start_time(
+              cwd, probe.process.start_time_ms, owned_external_ids(sid),
+              competing_codex_starts(sid, cwd), dl);
+          by_start = !found.external_session_id.empty();
+        }
+        if (found.external_session_id.empty())
+          found = find_transcript({sid, ag.harness, cwd, {}},
+                                  probe.created_ms - 5000, dl);
         if (!found.external_session_id.empty() &&
-            !transcript_conflicts(sid, found, cwd)) {
+            !transcript_conflicts(sid, found, by_start ? "" : cwd)) {
           ag.external_session_id = found.external_session_id;
           probe.discovered = std::move(found);
         }
@@ -1546,6 +1783,11 @@ class Server {
       return true;
     }
     if (auto *r = std::get_if<AgentReport>(&message)) {
+      if (client) {
+        SessionId target = resolve_hook_report_target(client->caller, *r);
+        if (target != r->session_id)
+          r->session_id = target;
+      }
       SessionId sid = r->session_id;
       auto wrapped = [this, sid,
                       respond = std::move(respond)](Message reply) mutable {
@@ -2202,8 +2444,10 @@ class Server {
             }
             return Ack{};
           } else if constexpr (std::is_same_v<T, AgentReport>) {
-            auto &t = term(m.session_id);
-            with_holder_rpc(t, [&] { t.apply_agent_report(m); });
+            AgentReport rep = m;
+            rep.session_id = resolve_hook_report_target(c.caller, rep);
+            auto &t = term(rep.session_id);
+            with_holder_rpc(t, [&] { t.apply_agent_report(rep); });
             drain_holder_pushes(t);
             return publish_agent(t);
           } else if constexpr (std::is_same_v<T, ConfigManifestGet>) {
@@ -3257,6 +3501,8 @@ public:
                                       std::function<void(Message)> reply) {
         try {
           authorize_message(caller, msg);
+          if (auto *rep = std::get_if<AgentReport>(&msg))
+            rep->session_id = resolve_hook_report_target(caller, *rep);
           if (auto *image = std::get_if<ImageUpload>(&msg)) {
             queue_upload(std::move(*image), 0, reply);
             return;
@@ -3507,6 +3753,29 @@ public:
       }
       p.bind = ipc_cookie && p.alive && ag.external_session_id.empty() &&
                (ag.harness.empty() || ag.harness == req.harness);
+      if (p.alive && req.harness == "codex" &&
+          req.external_session_id.empty()) {
+        if (probe.process.harness != "codex" || !probe.process.start_time_ms) {
+          probe.next_probe_ms = 0;
+          ag = resolved_status(t);
+          p.harness = ag.harness;
+          p.external_id = ag.external_session_id;
+          if (req.external_session_id.empty() && req.harness == ag.harness)
+            req.external_session_id = ag.external_session_id;
+          p.observed_cwd =
+              probe.process.cwd.empty() ? probe.launch_cwd : probe.process.cwd;
+          if (!p.observed_cwd.empty()) {
+            p.cwd = p.observed_cwd;
+            req.cwd = p.cwd;
+          }
+        }
+        if (req.external_session_id.empty() &&
+            probe.process.harness == "codex" && probe.process.start_time_ms) {
+          p.process_start_ms = probe.process.start_time_ms;
+          p.owned_ids = owned_external_ids(req.session_id);
+          p.competing_starts = competing_codex_starts(req.session_id, p.cwd);
+        }
+      }
     }
     p.req = std::move(req);
     lookups.push_back({ipc_cookie, std::move(p), cancel, std::move(reply)});
@@ -3519,6 +3788,12 @@ public:
     const bool same =
         !p.cwd.empty() && workspace_path(p.cwd) == workspace_path(p.req.cwd);
     bool bind = p.bind && (!guess || same);
+    if (guess && p.req.harness == "codex" && p.process_start_ms && !p.cwd.empty()) {
+      auto by_start = find_codex_rollout_by_start_time(
+          p.cwd, p.process_start_ms, p.owned_ids, p.competing_starts, p.deadline);
+      if (!by_start.path.empty())
+        return {std::move(by_start), true, true};
+    }
     auto found =
         find_transcript(p.req, bind && guess ? earliest : 0, p.deadline);
     if (found.path.empty() && guess && !p.cwd.empty() && !same) {
@@ -3529,7 +3804,7 @@ public:
     }
     if (p.deadline.expired())
       throw Problem(ErrorCode::Io, "transcript lookup timed out");
-    return {std::move(found), bind};
+    return {std::move(found), bind, false};
   }
 
   TranscriptPath finish_lookup(const LookupPlan &p, LookupMatch match) {
@@ -3550,9 +3825,12 @@ public:
       return {}; // Identity changed while the background read was running.
     const bool guessed = p.req.external_session_id.empty();
     if (!match.path.external_session_id.empty() && (match.bind || guessed)) {
-      if (transcript_conflicts(sid, match.path, guessed ? p.cwd : ""))
+      const std::string conflict_cwd =
+          (guessed && !match.start_time_matched) ? p.cwd : "";
+      if (transcript_conflicts(sid, match.path, conflict_cwd))
         return {};
-      if (match.bind) {
+      if (match.bind || (match.start_time_matched && p.alive &&
+                         ag.external_session_id.empty())) {
         probe.discovered = match.path;
         publish_agent(t);
       }

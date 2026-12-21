@@ -179,13 +179,37 @@ def main(daemon_path):
             subprocess.run(["sh", "-c", codex_stop], input=json.dumps({"thread_id": "codex-thread-id"}),
                            text=True, env=dict(hook_env, SIDE2_SESSION_ID=codex_hs2), check=True, timeout=3)
             assert mismatched_hook(codex_hs2) == "idle"
+            # Shared codex app-server sends hooks with the first terminal's SIDE2_SESSION_ID:
+            # a hook sent to codex_hs carrying codex_hs2's external ID must reroute to codex_hs2.
+            codex_submit = codex_hooks["UserPromptSubmit"][0]["hooks"][0]["command"]
+            subprocess.run(["sh", "-c", codex_submit], input=json.dumps({"session_id": "codex-thread-id"}),
+                           text=True, env=dict(hook_env, SIDE2_SESSION_ID=codex_hs), check=True, timeout=3)
+            assert run_ctl(ctl, sock, "wait", codex_hs, "--timeout", 0).split()[0] == "idle"
+            # wait --timeout 0 exits nonzero while working, then returns idle once Stop reroutes.
+            assert subprocess.run([ctl, "--socket", sock, "wait", codex_hs2, "--timeout", "0"],
+                                  capture_output=True, text=True).returncode != 0
+            subprocess.run(["sh", "-c", codex_stop], input=json.dumps({"session_id": "codex-thread-id"}),
+                           text=True, env=dict(hook_env, SIDE2_SESSION_ID=codex_hs), check=True, timeout=3)
+            assert run_ctl(ctl, sock, "wait", codex_hs2, "--timeout", 0).split()[0] == "idle"
 
             agy_hs = run_ctl(ctl, sock, "term-new", "/bin/cat")
             agy_cfg = tmp / "agy.json"
+            agy_cfg.write_text(json.dumps({
+                "moshi-hook": {"enabled": True, "Stop": [{"type": "command", "command": "echo moshi"}]}
+            }))
             run_ctl(ctl, sock, "hook-install", "agy", "--config-path", agy_cfg)
-            agy_stop = json.loads(agy_cfg.read_text())["hooks"]["on_turn_end"][0]["command"]
-            subprocess.run(["sh", "-c", agy_stop], input=json.dumps({"conversationId": "agy-id"}),
-                           text=True, env=dict(hook_env, SIDE2_SESSION_ID=agy_hs), check=True, timeout=3)
+            first_agy = agy_cfg.read_text()
+            run_ctl(ctl, sock, "hook-install", "agy", "--config-path", agy_cfg)
+            assert agy_cfg.read_text() == first_agy, "agy hook-install must be idempotent"
+            agy_data = json.loads(first_agy)
+            assert agy_data["moshi-hook"]["Stop"][0]["command"] == "echo moshi"
+            assert agy_data["side2"]["enabled"] is True
+            assert set(("SessionStart", "PreInvocation", "Stop")).issubset(agy_data["side2"].keys())
+            agy_stop = agy_data["side2"]["Stop"][0]["command"]
+            res = subprocess.run(["sh", "-c", agy_stop], input=json.dumps({"conversationId": "agy-id"}),
+                                 capture_output=True, text=True, env=dict(hook_env, SIDE2_SESSION_ID=agy_hs),
+                                 check=True, timeout=3)
+            assert json.loads(res.stdout) == {}, res.stdout
             assert mismatched_hook(agy_hs) == "idle"
 
             run_ctl(ctl, sock, "send", sid, "hello_side2\n")

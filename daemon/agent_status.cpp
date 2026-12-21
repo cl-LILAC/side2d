@@ -188,16 +188,30 @@ bool is_live_interrupt_status_line(std::string_view line,
   if (!above_upper_rule)
     return true;
   // Above the upper input rule, real Codex/Claude status lines end with
-  // `esc to interrupt)` or `esc to interrupt` (never inside quoted prose like
-  // `'... (13m 12s • esc to interrupt)'`) and start with a status/spinner glyph.
+  // `esc to interrupt)` / `esc to interrupt` or a structured chrome suffix
+  // like `) · 1 background terminal running · /ps to view · /stop to close`
+  // (never inside quoted prose like `'... (13m 12s • esc to interrupt)'`)
+  // and start with a status/spinner glyph.
   auto trimmed = trim(line);
   auto low = to_lower(trimmed);
-  if (!low.ends_with("esc to interrupt") &&
-      !low.ends_with("esc to interrupt)"))
+  constexpr std::string_view kEsc = "esc to interrupt";
+  auto pos = low.rfind(kEsc);
+  if (pos == std::string::npos)
     return false;
-  auto pos = low.rfind("esc to interrupt");
   if (pos > 0 &&
       (low[pos - 1] == '\'' || low[pos - 1] == '"' || low[pos - 1] == '`'))
+    return false;
+  auto tail = std::string_view(low).substr(pos + kEsc.size());
+  bool valid_tail = tail.empty() || tail == ")" ||
+                    tail.starts_with(") · ") || tail.starts_with(") • ") ||
+                    tail.starts_with(" · ") || tail.starts_with(" • ");
+  if (!valid_tail)
+    return false;
+  if (!trimmed.empty() && (trimmed.back() == '\'' || trimmed.back() == '"' ||
+                           trimmed.back() == '`'))
+    return false;
+  if (trimmed.ends_with("')") || trimmed.ends_with("\")") ||
+      trimmed.ends_with("`)"))
     return false;
   if (starts_with_braille_spinner(trimmed))
     return true;
@@ -401,6 +415,49 @@ std::string process_cwd(pid_t pid) {
   return std::filesystem::read_symlink(proc(pid) / "cwd", ec).string();
 }
 
+uint64_t boot_time_sec() {
+  static uint64_t cached = []() -> uint64_t {
+    std::ifstream in("/proc/stat");
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.starts_with("btime ")) {
+        uint64_t val = 0;
+        auto [ptr, ec] =
+            std::from_chars(line.data() + 6, line.data() + line.size(), val);
+        if (ec == std::errc())
+          return val;
+      }
+    }
+    return 0;
+  }();
+  return cached;
+}
+
+uint64_t process_start_time_ms(pid_t pid) {
+  uint64_t btime = boot_time_sec();
+  long clk = sysconf(_SC_CLK_TCK);
+  if (!btime || clk <= 0)
+    return 0;
+  std::ifstream file(proc(pid) / "stat");
+  std::string stat;
+  std::getline(file, stat, '\0');
+  auto end = stat.rfind(')');
+  if (end == std::string::npos || end + 2 >= stat.size())
+    return 0;
+  std::istringstream fields(stat.substr(end + 2));
+  std::string tok;
+  // Field 3 (state) is index 0 after ') '; field 22 (starttime) is index 19.
+  for (int idx = 0; idx < 20; ++idx) {
+    if (!(fields >> tok))
+      return 0;
+  }
+  uint64_t ticks = 0;
+  auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), ticks);
+  if (ec != std::errc())
+    return 0;
+  return btime * 1000ULL + (ticks * 1000ULL) / uint64_t(clk);
+}
+
 constexpr std::string_view kSessionIdChars =
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
 
@@ -491,7 +548,8 @@ ForegroundAgent command_identity(pid_t pid) {
     name = executable_name;
     command = 0;
   }
-  ForegroundAgent found{std::string(name), {}, process_cwd(pid), pid};
+  ForegroundAgent found{std::string(name), {}, process_cwd(pid), pid,
+                        process_start_time_ms(pid)};
   for (size_t i = command + 1; i < args.size(); ++i) {
     auto arg = args[i];
     std::string_view id;
@@ -1281,9 +1339,21 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
       }
     }
 
-    const size_t work_scan_n = std::min<size_t>(
-        recent.size(),
-        upper_rule_idx ? std::min<size_t>(*upper_rule_idx + 4, 10) : chrome_n);
+    size_t work_scan_n = std::min<size_t>(recent.size(), chrome_n);
+    if (upper_rule_idx) {
+      size_t detail_top = *upper_rule_idx + 1;
+      while (detail_top <
+                 std::min<size_t>(recent.size(), *upper_rule_idx + 8) &&
+             (recent[detail_top].starts_with("└") ||
+              recent[detail_top].starts_with("├") ||
+              recent[detail_top].starts_with("│"))) {
+        ++detail_top;
+      }
+      work_scan_n = std::min<size_t>(
+          recent.size(),
+          std::min<size_t>(std::max<size_t>(*upper_rule_idx + 4, detail_top + 2),
+                           14));
+    }
 
     // Antigravity (`agy`) keeps its framed `>` input box visible while working,
     // printing `esc to cancel` in the bottom footer (below upper_rule_idx) and

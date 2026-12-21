@@ -366,6 +366,8 @@ class HolderServer {
               auto frame = term->attach(m.last_seen_generation);
               return frame;
             } else if constexpr (std::is_same_v<T, AgentSubmit>) {
+              if (dirty_ && !term->is_render_held(holder_now_ms()))
+                publish_term(false);
               if (dirty_)
                 throw Problem(ErrorCode::Invalid, "pending terminal update");
               term->submit_agent(m);
