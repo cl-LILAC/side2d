@@ -85,6 +85,18 @@ def run(daemon_path):
             sids = [int(line.split()[0]) for line in terms.splitlines() if line.strip()]
             assert len(sids) == 2, terms
 
+            # An explicit peer and session must never select a local PTY on a bind error.
+            for flags in ([], ["--readonly"]):
+                result = subprocess.run(
+                    [daemon, "tui", "--socket", sock, "--host", "missing-tui-peer",
+                     "--session", str(sids[0]), *flags],
+                    input=b"\x1dd", capture_output=True, timeout=6, env=env,
+                )
+                assert result.returncode == 1, result
+                assert b"unknown fleet peer" in result.stderr, result
+                assert not result.stdout, result
+                assert run_ctl(ctl, sock, "term-list") == terms
+
             # 2. Launch `side2d tui` in a real PTY simulating bare Linux console (TERM=linux)
             master_fd, slave_fd = pty.openpty()
             fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))

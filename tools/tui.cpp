@@ -19,6 +19,7 @@
 #include <poll.h>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/ioctl.h>
@@ -670,15 +671,13 @@ struct TuiClient {
 
     if (resolved != "local") {
       auto br = sync_call(FleetBind{resolved});
-      if (!br || std::holds_alternative<ErrorResponse>(*br)) {
+      if (!br || !std::holds_alternative<Ack>(*br)) {
         std::string msg = "failed to bind host " + resolved;
         if (br)
           if (auto *e = std::get_if<ErrorResponse>(&*br))
             msg = e->message;
-        set_notice(msg, 4000);
-        if (active_host != resolved)
-          return connect_host("local");
-        return false;
+        // Session IDs are host-local. Never retry the requested ID on this daemon.
+        throw std::runtime_error(msg);
       }
     }
 
@@ -988,10 +987,6 @@ struct TuiClient {
   }
 
   void select_initial_session() {
-    if (opts.initial_session) {
-      attach_session({opts.initial_session});
-      return;
-    }
     const SpaceState *sp = nullptr;
     for (const auto &s : ws.spaces)
       if (s.space_id == ws.active_space_id) {
@@ -1957,7 +1952,11 @@ struct TuiClient {
     Fd sigfd(signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC));
 
     RawTtyGuard tty;
-    select_initial_session();
+    // --session belongs only to the initial host, never a later picker choice.
+    if (opts.initial_session)
+      attach_session({opts.initial_session});
+    else
+      select_initial_session();
     render();
 
     while (running && sock.fd >= 0) {
