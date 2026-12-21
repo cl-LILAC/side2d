@@ -29,6 +29,9 @@ struct Fd {
 void sys_check(bool ok, const char *what);
 void private_directory(const std::string &path);
 Fd lock_file(const std::string &path);
+std::string default_socket_for(const char *side2_socket,
+                               const char *xdg_runtime_dir,
+                               const std::string &run_user_dir, uid_t uid);
 std::string default_socket();
 std::string default_state();
 sockaddr_un address(const std::string &path);

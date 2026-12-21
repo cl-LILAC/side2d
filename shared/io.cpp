@@ -28,9 +28,25 @@ static std::string env_or(const char *k, std::string fallback) {
   auto v = getenv(k);
   return v && *v ? v : std::move(fallback);
 }
+std::string default_socket_for(const char *side2_socket,
+                               const char *xdg_runtime_dir,
+                               const std::string &run_user_dir, uid_t uid) {
+  if (side2_socket && *side2_socket)
+    return side2_socket;
+  if (xdg_runtime_dir && *xdg_runtime_dir)
+    return std::string(xdg_runtime_dir) + "/side2/side2d.sock";
+  if (!run_user_dir.empty()) {
+    struct stat st{};
+    if (lstat(run_user_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+        st.st_uid == uid && (st.st_mode & 077) == 0)
+      return run_user_dir + "/side2/side2d.sock";
+  }
+  return "/tmp/side2/side2d.sock";
+}
 std::string default_socket() {
-  return env_or("SIDE2_SOCKET",
-                env_or("XDG_RUNTIME_DIR", "/tmp") + "/side2/side2d.sock");
+  uid_t uid = geteuid();
+  return default_socket_for(getenv("SIDE2_SOCKET"), getenv("XDG_RUNTIME_DIR"),
+                            "/run/user/" + std::to_string(uid), uid);
 }
 std::string default_state() {
   return env_or("XDG_STATE_HOME", env_or("HOME", "") + "/.local/state") +

@@ -99,6 +99,7 @@ def run(daemon_path):
 
             # 2. Launch `side2d tui` in a real PTY simulating bare Linux console (TERM=linux)
             master_fd, slave_fd = pty.openpty()
+            slave_check_fd = os.dup(slave_fd)
             fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
             tui_env = dict(os.environ, TERM="linux", LANG="C")
             tui = subprocess.Popen(
@@ -136,9 +137,13 @@ def run(daemon_path):
                 os.write(master_fd, b"\x1dd")
                 rc = tui.wait(timeout=5)
                 assert rc == 0, f"TUI exited with {rc}"
-                # Drain final restore sequence
-                buf = read_until(master_fd, "\x1b[?1049l", buf, timeout=1.0)
+                # Drain final restore sequence (TERM=linux also clears screen)
+                buf = read_until(master_fd, "\x1b[?1049l\x1b[2J\x1b[H", buf, timeout=1.0)
+                # Ensure O_NONBLOCK was restored on the console TTY fd
+                flags = fcntl.fcntl(slave_check_fd, fcntl.F_GETFL)
+                assert not (flags & os.O_NONBLOCK), f"O_NONBLOCK leaked on console TTY: {flags:#x}"
             finally:
+                os.close(slave_check_fd)
                 os.close(master_fd)
                 if tui.poll() is None:
                     tui.terminate()
