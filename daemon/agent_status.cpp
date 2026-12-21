@@ -155,6 +155,44 @@ bool is_numbered_option_line(std::string_view line) {
          std::isspace(static_cast<unsigned char>(line[i]));
 }
 
+// Strip optional TUI selection cursor (`>`, `❯`, `›`, etc.) and optional
+// numbered option prefix (`1. `, `2) `) from a lowercased trimmed line.
+// Returns empty view if the line did not start with a cursor or numbered option.
+std::string_view strip_approval_option_prefix(std::string_view lower_line) {
+  size_t i = 0;
+  auto skip_ws = [&] {
+    while (i < lower_line.size() &&
+           std::isspace(static_cast<unsigned char>(lower_line[i])))
+      ++i;
+  };
+  skip_ws();
+  bool saw_marker = false;
+  static constexpr std::string_view prefixes[] = {
+      ">", "*", "❯", "›", "●", "○", "☐", "☑", "•", "▸", "▶"};
+  for (auto p : prefixes) {
+    if (lower_line.substr(i).starts_with(p)) {
+      i += p.size();
+      skip_ws();
+      saw_marker = true;
+      break;
+    }
+  }
+  size_t digit_start = i;
+  while (i < lower_line.size() &&
+         std::isdigit(static_cast<unsigned char>(lower_line[i])))
+    ++i;
+  if (i > digit_start && i < lower_line.size() &&
+      (lower_line[i] == '.' || lower_line[i] == ')')) {
+    ++i;
+    if (i == lower_line.size() ||
+        std::isspace(static_cast<unsigned char>(lower_line[i]))) {
+      skip_ws();
+      return lower_line.substr(i);
+    }
+  }
+  return saw_marker ? lower_line.substr(i) : std::string_view{};
+}
+
 bool is_question_counter_line(std::string_view line) {
   if (!starts_with_ci(line, "question "))
     return false;
@@ -1128,9 +1166,47 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
     }
   }
 
+  bool has_idle_shortcuts_footer = false;
+  for (size_t i = 0; i < std::min<size_t>(recent.size(), 3); ++i) {
+    if (contains_ci(recent[i], "? for shortcuts") ||
+        contains_ci(recent[i], "shift+tab") ||
+        contains_ci(recent[i], "ctrl+c to exit")) {
+      has_idle_shortcuts_footer = true;
+      break;
+    }
+  }
+  bool idle_prompt_visible = false;
+  if (has_idle_shortcuts_footer) {
+    for (size_t i = 0; i < std::min<size_t>(recent.size(), 5); ++i) {
+      const auto &l = recent[i];
+      if (l == ">" || (l.starts_with("> ") && !is_numbered_option_line(l)) ||
+          (l.starts_with("❯") && !is_numbered_option_line(l)) ||
+          (l.starts_with("›") && !is_numbered_option_line(l)) ||
+          l.starts_with("codex>") || l.starts_with("agy>")) {
+        idle_prompt_visible = true;
+        break;
+      }
+    }
+  }
+
   // 1. High-priority approval / confirmation prompt detection
   // Lowercase literals let us fold each line once and keep its original detail.
-  static constexpr std::string_view approval_markers[] = {
+  // Classic markers always apply (also relied on by empty_agent_prompt safety);
+  // agy-specific dialog headers/options are gated on !idle_prompt_visible so
+  // reply prose quoting them above an idle `>` + `? for shortcuts` prompt
+  // cannot false-trigger Blocked.
+  static constexpr std::string_view approval_headers[] = {
+      "run this command?",
+      "accept this file edit?",
+      "allow calling this tool?",
+      "allow access to this file?",
+      "allow access to this url?",
+      "allow creation of this file?",
+      "allow administrator elevation?",
+      "allow remote debugging?",
+      "allow sandbox bypass for command execution?",
+  };
+  static constexpr std::string_view classic_approval_markers[] = {
       "do you want to proceed",
       "allow once",
       "allow for this session",
@@ -1144,17 +1220,107 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
       "[y/n]",
       "[y/n/a]",
   };
-  for (const auto &line : recent) {
-    const auto lower = to_lower(line);
-    for (auto pat : approval_markers) {
-      if (lower.find(pat) != std::string::npos) {
-        screen_state = AgentState::Blocked;
-        screen_source = "screen:approval";
-        screen_detail = truncate_utf8(line, 96);
-        screen_is_approval = true;
-        recompute();
-        return;
+  static constexpr std::string_view agy_approval_markers[] = {
+      "allow for this conversation",
+      "allow for this task",
+      "yes, and always allow",
+      "yes, and always grant permission",
+      "yes, grant permission",
+      "yes, accept this change",
+      "no, and always deny",
+      "edit/expand command",
+      "scroll full command",
+  };
+  static constexpr std::string_view option_approval_prefixes[] = {
+      "yes, proceed",
+      "yes, approve",
+      "yes, elevate",
+      "no, reject this change",
+      "no, deny permission",
+      "no, deny access",
+      "no, deny creation",
+      "no, deny tool call",
+  };
+  {
+    std::string header_detail;
+    std::string marker_detail;
+    for (const auto &line : recent) {
+      const auto lower = to_lower(line);
+      if (!idle_prompt_visible && header_detail.empty()) {
+        for (auto hdr : approval_headers) {
+          if (lower.find(hdr) != std::string::npos) {
+            header_detail = truncate_utf8(line, 96);
+            break;
+          }
+        }
       }
+      if (marker_detail.empty()) {
+        bool matched = false;
+        for (auto pat : classic_approval_markers) {
+          if (lower.find(pat) != std::string::npos) {
+            matched = true;
+            break;
+          }
+        }
+        if (!matched && !idle_prompt_visible) {
+          for (auto pat : agy_approval_markers) {
+            if (lower.find(pat) != std::string::npos) {
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            auto opt = strip_approval_option_prefix(lower);
+            if (!opt.empty()) {
+              for (auto pref : option_approval_prefixes) {
+                if (opt.starts_with(pref)) {
+                  matched = true;
+                  break;
+                }
+              }
+              if (!matched && opt.starts_with("no, and tell ") &&
+                  opt.find("what to do differently") != std::string_view::npos) {
+                matched = true;
+              }
+            }
+          }
+        }
+        if (matched)
+          marker_detail = truncate_utf8(line, 96);
+      }
+    }
+    if (!header_detail.empty() || !marker_detail.empty()) {
+      // If a tall multi-line command pushed the approval header above the bottom
+      // 16 lines, look slightly further up (up to 28 non-empty lines) for it so
+      // the notification body still shows e.g. "Run this command?".
+      if (header_detail.empty() && !idle_prompt_visible) {
+        size_t non_empty = 0;
+        for (auto it = lines.rbegin(); it != lines.rend() && non_empty < 28;
+             ++it) {
+          auto t = trim(*it);
+          if (t.empty())
+            continue;
+          ++non_empty;
+          if (non_empty <= recent.size())
+            continue;
+          const auto lower = to_lower(t);
+          for (auto hdr : approval_headers) {
+            if (lower.find(hdr) != std::string::npos) {
+              header_detail = truncate_utf8(t, 96);
+              break;
+            }
+          }
+          if (!header_detail.empty())
+            break;
+        }
+      }
+      screen_state = AgentState::Blocked;
+      screen_source = "screen:approval";
+      screen_detail = !header_detail.empty() ? std::move(header_detail)
+                                             : std::move(marker_detail);
+      screen_is_approval = true;
+      recompute();
+      return;
     }
   }
 
@@ -1162,15 +1328,6 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
   //     Claude Code AskUserQuestion, Codex request_user_input).
   {
     const size_t footer_n = std::min<size_t>(recent.size(), 4);
-    bool has_idle_shortcuts_footer = false;
-    for (size_t i = 0; i < std::min<size_t>(recent.size(), 3); ++i) {
-      if (contains_ci(recent[i], "? for shortcuts") ||
-          contains_ci(recent[i], "shift+tab") ||
-          contains_ci(recent[i], "ctrl+c to exit")) {
-        has_idle_shortcuts_footer = true;
-        break;
-      }
-    }
 
     size_t numbered_options = 0;
     for (const auto &line : recent) {

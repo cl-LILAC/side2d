@@ -2700,6 +2700,86 @@ void agent_status(Fixture &f) {
       check(agy_prose.status().state == AgentState::Idle &&
                 agy_prose.status().source == "screen:prompt",
             "quoted question TUI prose above idle prompt must not false-trigger Blocked");
+
+      // agy command-approval TUI ("Run this command?") beats prior hook Working
+      // and must NOT be swallowed as Working by its `esc to cancel` footer.
+      AgentStatusTracker agy_cmd(SessionId{106});
+      agy_cmd.set_identity("agy", "ext-agy-cmd");
+      agy_cmd.apply_report({SessionId{106}, AgentState::Working, "hook", "",
+                            "agy", "ext-agy-cmd", 1});
+      agy_cmd.observe_screen({
+          "Run this command?",
+          "────────────────────────────────────────────────────────────────────────────",
+          "  rm -rf /tmp/example-build",
+          "",
+          "> 1. Yes, proceed",
+          "  2. Yes, and always allow for commands that start with 'rm' (Persist to workspace)",
+          "  3. No, and tell Antigravity what to do differently",
+          "esc to cancel   edit/expand command                           auto · Gemini 4 Neon",
+      });
+      check(agy_cmd.status().state == AgentState::Blocked &&
+                agy_cmd.status().source == "screen:approval" &&
+                agy_cmd.status().detail == "Run this command?",
+            "agy Run this command? approval prompt beats hook Working and esc to cancel footer");
+
+      // Tall multi-line command pushing "Run this command?" above the bottom 16
+      // lines still matches via bottom options and recovers the header detail.
+      std::vector<std::string> tall_cmd = {
+          "Run this command?",
+          "────────────────────────────────────────────────────────────────────────────",
+      };
+      for (int i = 1; i <= 16; ++i)
+        tall_cmd.push_back("  echo step " + std::to_string(i));
+      tall_cmd.push_back("> 1. Yes, proceed");
+      tall_cmd.push_back("  2. Yes, and always allow 'echo' in this conversation");
+      tall_cmd.push_back("  3. No, and tell Antigravity what to do differently");
+      tall_cmd.push_back("esc to cancel                                          auto · Gemini 4 Neon");
+      agy_cmd.observe_screen(tall_cmd);
+      check(agy_cmd.status().state == AgentState::Blocked &&
+                agy_cmd.status().source == "screen:approval" &&
+                agy_cmd.status().detail == "Run this command?",
+            "agy tall command approval still triggers Blocked and recovers header");
+
+      // Other agy confirmation dialogs (file edit, tool call, sandbox bypass)
+      for (const char *hdr : {"Accept this file edit?",
+                              "Allow calling this tool?",
+                              "Allow sandbox bypass for command execution?"}) {
+        agy_cmd.observe_screen({
+            hdr,
+            "> 1. Yes, accept this change",
+            "  2. No, reject this change",
+            "esc to cancel                                        auto · Gemini 4 Neon",
+        });
+        check(agy_cmd.status().state == AgentState::Blocked &&
+                  agy_cmd.status().source == "screen:approval" &&
+                  agy_cmd.status().detail == hdr,
+              (std::string("agy approval dialog detected: ") + hdr).c_str());
+      }
+
+      // Clearing the approval modal back to working spinner restores Working.
+      agy_cmd.observe_screen({
+          "⠋  Running command...",
+          "────────────────────────────────────────────────────────────────────────────",
+          ">",
+          "────────────────────────────────────────────────────────────────────────────",
+          "esc to cancel                                          auto · Gemini 4 Neon",
+      });
+      check(agy_cmd.status().state == AgentState::Working,
+            "clearing agy approval modal returns cleanly to Working");
+
+      // Reply prose quoting agy approval phrases above an idle prompt stays Idle.
+      AgentStatusTracker agy_approval_prose(SessionId{107});
+      agy_approval_prose.set_identity("agy", "ext-agy-prose");
+      agy_approval_prose.observe_screen({
+          "Summary: side2d now detects Run this command? / Yes, proceed / Yes, and always allow.",
+          "────────────────────────────────────────────────────────────────────────────",
+          "> ",
+          "────────────────────────────────────────────────────────────────────────────",
+          "? for shortcuts                                        auto · Gemini 4 Neon",
+      });
+      check(agy_approval_prose.status().state == AgentState::Idle &&
+                agy_approval_prose.status().source == "screen:prompt",
+            "quoted agy approval wording above idle prompt must not false-trigger Blocked");
     }
   }
 
