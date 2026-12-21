@@ -2451,6 +2451,13 @@ void agent_status(Fixture &f) {
     check(tr.status().state == AgentState::Blocked,
           "visible approval prompt beats hook working");
 
+    // Match the newest prompt case-insensitively but keep the displayed text.
+    tr.observe_screen({"Allow once", "  λ ApPrOvE ToOl BuildDocs?  ", ""});
+    check(tr.status().state == AgentState::Blocked &&
+              tr.status().source == "screen:approval" &&
+              tr.status().detail == "λ ApPrOvE ToOl BuildDocs?",
+          "approval detection preserves original case and UTF-8 detail");
+
     for (auto harness : {"claude", "agy"}) {
       AgentStatusTracker footer(SessionId{8});
       footer.set_identity(harness, "footer-test");
