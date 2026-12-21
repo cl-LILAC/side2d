@@ -1129,7 +1129,8 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
   }
 
   // 1. High-priority approval / confirmation prompt detection
-  static const char *approval_markers[] = {
+  // Lowercase literals let us fold each line once and keep its original detail.
+  static constexpr std::string_view approval_markers[] = {
       "do you want to proceed",
       "allow once",
       "allow for this session",
@@ -1144,8 +1145,9 @@ void AgentStatusTracker::observe_screen(const std::vector<std::string> &lines) {
       "[y/n/a]",
   };
   for (const auto &line : recent) {
-    for (const char *pat : approval_markers) {
-      if (contains_ci(line, pat)) {
+    const auto lower = to_lower(line);
+    for (auto pat : approval_markers) {
+      if (lower.find(pat) != std::string::npos) {
         screen_state = AgentState::Blocked;
         screen_source = "screen:approval";
         screen_detail = truncate_utf8(line, 96);
