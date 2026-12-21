@@ -1041,7 +1041,7 @@ Json json_buffer_reply(const Message &m) {
 }
 
 Json json_terminal_info(const WsV2TerminalInfo &ti) {
-  return {
+  Json j = {
       {"session_id", u64_str(ti.summary.session_id.value)},
       {"cols", ti.summary.cols},
       {"rows", ti.summary.rows},
@@ -1056,6 +1056,11 @@ Json json_terminal_info(const WsV2TerminalInfo &ti) {
       {"harness", ti.agent.harness},
       {"external_session_id", ti.agent.external_session_id},
   };
+  if (ti.created_at_ms > 0)
+    j["created_at_ms"] = ti.created_at_ms;
+  if (ti.last_activity_ms > 0)
+    j["last_activity_ms"] = ti.last_activity_ms;
+  return j;
 }
 
 Json json_terminal_summary(const TerminalSummary &s) {
@@ -1801,6 +1806,81 @@ struct WsV2Server::Impl {
   uint64_t next_transcript_sub_id{1};
   std::map<uint64_t, TranscriptSubInfo> transcript_subs;
   std::map<std::string, size_t> transcript_path_refs;
+
+  static constexpr uint64_t kActivityNotifyIntervalMs = 2000;
+  struct ActivityThrottle {
+    uint64_t last_emit_mono_ms{};
+    int64_t last_emit_wall_ms{};
+    bool pending{};
+    TerminalTimestamps pending_ts{};
+  };
+  std::map<SessionId, ActivityThrottle> activity_throttle;
+
+  void attach_terminal_timestamps(Json &payload, SessionId sid) const {
+    if (!sid.value || !host.terminal_timestamps)
+      return;
+    if (auto ts = host.terminal_timestamps(sid)) {
+      if (ts->created_at_ms > 0)
+        payload["created_at_ms"] = ts->created_at_ms;
+      if (ts->last_activity_ms > 0)
+        payload["last_activity_ms"] = ts->last_activity_ms;
+    }
+  }
+
+  void record_activity_emitted(SessionId sid, const Json &payload) {
+    if (!sid.value)
+      return;
+    auto it = payload.find("last_activity_ms");
+    if (it == payload.end() || !it->is_number_integer())
+      return;
+    int64_t wall = it->get<int64_t>();
+    if (wall <= 0)
+      return;
+    auto &st = activity_throttle[sid];
+    st.last_emit_mono_ms = host.now_ms ? host.now_ms() : 0;
+    if (wall > st.last_emit_wall_ms)
+      st.last_emit_wall_ms = wall;
+    if (st.pending && st.pending_ts.last_activity_ms <= st.last_emit_wall_ms)
+      st.pending = false;
+  }
+
+  void emit_activity_status(SessionId sid, const TerminalTimestamps &ts,
+                            uint64_t now_mono) {
+    auto &st = activity_throttle[sid];
+    st.last_emit_mono_ms = now_mono;
+    if (ts.last_activity_ms > st.last_emit_wall_ms)
+      st.last_emit_wall_ms = ts.last_activity_ms;
+    st.pending = false;
+    if (clients.empty() || ts.last_activity_ms <= 0)
+      return;
+    std::string local_host = local_host_id();
+    uint64_t cur = host.current_cursor ? host.current_cursor() : 0;
+    const WorkspaceState *cur_ws = host.workspace ? &host.workspace() : nullptr;
+    std::optional<uint64_t> owning_sp =
+        cur_ws ? find_session_space_id(*cur_ws, sid) : std::nullopt;
+    Json payload{{"session_id", u64_str(sid.value)}};
+    if (ts.created_at_ms > 0)
+      payload["created_at_ms"] = ts.created_at_ms;
+    payload["last_activity_ms"] = ts.last_activity_ms;
+    std::shared_ptr<const Bytes> frame;
+    for (auto &[fd, c] : clients) {
+      if (!c.upgraded || c.drop || c.closing)
+        continue;
+      if (!has_scopes(c.caller, Scope::TermMeta))
+        continue;
+      if (!allows_host(c.caller, local_host))
+        continue;
+      if (!allows_session(c.caller, sid.value, owning_sp))
+        continue;
+      if (!frame) {
+        Json env = make_event_envelope("terminal.status", cur, local_host,
+                                       payload);
+        frame = std::make_shared<const Bytes>(build_ws_text(env.dump()));
+      }
+      queue_raw(c, frame);
+    }
+    cleanup_dropped();
+  }
 
   uint64_t get_wall_now_ms() const {
     if (host.wall_now_ms)
@@ -3078,6 +3158,10 @@ struct WsV2Server::Impl {
               continue;
             if (!filter_event_for_caller(ev, *translated))
               continue;
+            if (const auto *lc = std::get_if<TerminalLifecycleEvent>(&ev))
+              attach_terminal_timestamps(translated->payload, lc->session_id);
+            else if (const auto *st = std::get_if<TerminalStatusUpdate>(&ev))
+              attach_terminal_timestamps(translated->payload, st->session_id);
             events.push_back(make_event_envelope(translated->name, seq,
                                                  local_host,
                                                  std::move(translated->payload)));
@@ -3274,10 +3358,14 @@ struct WsV2Server::Impl {
           else
             dispatch_msg(FleetPeerReconnect{id}, ack);
         } else if (method == "agent.list") {
-          dispatch_msg(AgentStatusList{}, [](const Message &m) -> Json {
+          dispatch_msg(AgentStatusList{}, [this, remote_host](const Message &m) -> Json {
             Json items = Json::array();
-            for (const auto &a : std::get<AgentStatusListing>(m).items)
-              items.push_back(json_agent(a));
+            for (const auto &a : std::get<AgentStatusListing>(m).items) {
+              Json item = json_agent(a);
+              if (!remote_host)
+                attach_terminal_timestamps(item, a.session_id);
+              items.push_back(std::move(item));
+            }
             return {{"agents", std::move(items)}};
           });
         } else if (method == "buffer.list") {
@@ -3600,7 +3688,7 @@ struct WsV2Server::Impl {
           send_step(
               TabAddShellIfRevision{ws.workspace_rev, tid, cols, rows, pane_name,
                   KeepSpec{argv.empty(), argv.empty() ? "shell" : "", cwd, argv, "", ""}},
-              [this, cfd, cookie, req_id, call_ctx, eff_host, method,
+              [this, cfd, cookie, req_id, call_ctx, eff_host, remote_host, method,
                scope_text, should_audit, audit_target, pane_name](Message reply) {
                 if (const auto *err = std::get_if<ErrorResponse>(&reply)) {
                   auto code = map_error_code(err->code, err->message);
@@ -3620,12 +3708,15 @@ struct WsV2Server::Impl {
                 auto sid = tab->nodes[tab->active_leaf].session_id;
                 if (should_audit)
                   audit(call_ctx, eff_host, method, scope_text, audit_target, "allow", "ok");
-                reply_by_cookie(cfd, cookie, make_ok_response(req_id,
-                                {{"tab_id", u64_str(tab->tab_id.value)},
-                                 {"session_id", u64_str(sid.value)},
-                                 {"pane_name", pane_name},
-                                 {"active_leaf", tab->active_leaf},
-                                 {"active_shell_index", tab->active_leaf}}));
+                Json payload = {{"tab_id", u64_str(tab->tab_id.value)},
+                                {"session_id", u64_str(sid.value)},
+                                {"pane_name", pane_name},
+                                {"active_leaf", tab->active_leaf},
+                                {"active_shell_index", tab->active_leaf}};
+                if (!remote_host)
+                  attach_terminal_timestamps(payload, sid);
+                reply_by_cookie(cfd, cookie,
+                                make_ok_response(req_id, std::move(payload)));
               });
         };
 
@@ -3915,9 +4006,9 @@ struct WsV2Server::Impl {
           }
         }
         audit_target = "terminal:new";
-        dispatch_msg(std::move(tc), [](const Message &reply) -> Json {
+        dispatch_msg(std::move(tc), [this, remote_host](const Message &reply) -> Json {
           if (const auto *cr = std::get_if<TerminalCreated>(&reply)) {
-            return {
+            Json payload = {
                 {"session_id", u64_str(cr->session_id.value)},
                 {"cols", cr->frame.cols},
                 {"rows", cr->frame.rows},
@@ -3925,6 +4016,9 @@ struct WsV2Server::Impl {
                 {"alive", true},
                 {"exit_status", -1},
             };
+            if (!remote_host)
+              attach_terminal_timestamps(payload, cr->session_id);
+            return payload;
           }
           throw Problem(ErrorCode::Io, "unexpected reply for terminal.create");
         });
@@ -4010,17 +4104,17 @@ struct WsV2Server::Impl {
         c.pending_frames.erase(sid);
         audit(call_ctx, eff_host, method, scope_text, audit_target, "allow",
               "ok");
-        send_json(c, make_ok_response(
-                         req_id,
-                         {{"session_id", u64_str(sid.value)},
-                          {"host", eff_host},
-                          {"attached", true},
-                          {"cols", frame.cols},
-                          {"rows", frame.rows},
-                          {"generation", u64_str(frame.generation.value)},
-                          {"binary_frames", binary_frames},
-                          {"alive", summary->alive},
-                          {"exit_status", summary->exit_status}}));
+        Json attach_payload = {{"session_id", u64_str(sid.value)},
+                               {"host", eff_host},
+                               {"attached", true},
+                               {"cols", frame.cols},
+                               {"rows", frame.rows},
+                               {"generation", u64_str(frame.generation.value)},
+                               {"binary_frames", binary_frames},
+                               {"alive", summary->alive},
+                               {"exit_status", summary->exit_status}};
+        attach_terminal_timestamps(attach_payload, sid);
+        send_json(c, make_ok_response(req_id, std::move(attach_payload)));
         send_terminal_frame_to_client(c, sid, frame);
         return;
       }
@@ -6111,6 +6205,12 @@ struct WsV2Server::Impl {
     if (auto *b = std::get_if<BufferDiagnostics>(&msg)) changed = b->buffer_id;
     auto *agent = std::get_if<AgentStatusUpdate>(&msg);
     if (changed.value || agent) {
+      Json agent_payload;
+      if (agent) {
+        agent_payload = json_agent(*agent);
+        attach_terminal_timestamps(agent_payload, agent->session_id);
+        record_activity_emitted(agent->session_id, agent_payload);
+      }
       for (auto &[fd, c] : clients) {
         if (!c.upgraded || c.drop || c.closing ||
             (!agent && (c.is_network || c.caller.auth_kind != "uds_peercred" ||
@@ -6122,14 +6222,23 @@ struct WsV2Server::Impl {
             !has_scopes(c.caller, agent ? Scope::TermMeta : Scope::BufferRead))
           continue;
         send_json(c, make_event_envelope(agent ? "terminal.status" : "buffer.changed",
-                                         seq, local_host_id(), agent ? json_agent(*agent)
-                                         : Json{{"buffer_id", u64_str(changed.value)}}));
+                                         seq, local_host_id(),
+                                         agent ? agent_payload
+                                               : Json{{"buffer_id", u64_str(changed.value)}}));
       }
       return;
     }
     auto translated = translate_message_to_event(msg);
     if (!translated)
       return;
+    if (const auto *lc = std::get_if<TerminalLifecycleEvent>(&msg)) {
+      attach_terminal_timestamps(translated->payload, lc->session_id);
+      if (lc->kind != TerminalLifecycleKind::Removed)
+        record_activity_emitted(lc->session_id, translated->payload);
+    } else if (const auto *st = std::get_if<TerminalStatusUpdate>(&msg)) {
+      attach_terminal_timestamps(translated->payload, st->session_id);
+      record_activity_emitted(st->session_id, translated->payload);
+    }
     std::string local_host = local_host_id();
     uint64_t cur = seq ? seq : (host.current_cursor ? host.current_cursor() : 0);
     const WorkspaceState *cur_ws = host.workspace ? &host.workspace() : nullptr;
@@ -6227,7 +6336,25 @@ struct WsV2Server::Impl {
     cleanup_dropped();
   }
 
+  void on_terminal_activity(SessionId sid, TerminalTimestamps ts) {
+    if (!sid.value || ts.last_activity_ms <= 0 || clients.empty())
+      return;
+    auto &st = activity_throttle[sid];
+    if (ts.last_activity_ms <= st.last_emit_wall_ms)
+      return;
+    uint64_t now_mono = host.now_ms ? host.now_ms() : 0;
+    if (st.last_emit_mono_ms == 0 ||
+        (now_mono >= st.last_emit_mono_ms &&
+         now_mono - st.last_emit_mono_ms >= kActivityNotifyIntervalMs)) {
+      emit_activity_status(sid, ts, now_mono);
+    } else {
+      st.pending = true;
+      st.pending_ts = ts;
+    }
+  }
+
   void on_terminal_removed(SessionId sid) {
+    activity_throttle.erase(sid);
     for (auto &[fd, c] : clients) {
       c.attached.erase(sid);
       c.pending_frames.erase(sid);
@@ -6273,6 +6400,20 @@ struct WsV2Server::Impl {
       if (!c.pending_frames.empty() && !c.drop && !c.closing)
         flush_client_frames(c);
     }
+    for (auto &[sid, st] : activity_throttle) {
+      if (!st.pending)
+        continue;
+      if (st.last_emit_mono_ms == 0 ||
+          (now_ms >= st.last_emit_mono_ms &&
+           now_ms - st.last_emit_mono_ms >= kActivityNotifyIntervalMs)) {
+        if (st.pending_ts.last_activity_ms > st.last_emit_wall_ms &&
+            !clients.empty()) {
+          emit_activity_status(sid, st.pending_ts, now_ms);
+        } else {
+          st.pending = false;
+        }
+      }
+    }
     poll_mesh(now_ms);
     cleanup_dropped();
   }
@@ -6312,6 +6453,12 @@ struct WsV2Server::Impl {
                            : 1;
         int d = int(std::clamp<uint64_t>(rem, 1, 50));
         best = best < 0 ? d : std::min(best, d);
+      }
+    }
+    if (!clients.empty()) {
+      for (const auto &[sid, st] : activity_throttle) {
+        if (st.pending)
+          schedule(st.last_emit_mono_ms + kActivityNotifyIntervalMs, now_ms);
       }
     }
     return best;
@@ -6361,6 +6508,10 @@ void WsV2Server::on_fleet_update(const FleetPeerInfo &peer) {
 
 void WsV2Server::on_terminal_frame(SessionId sid) {
   impl->on_terminal_frame(sid);
+}
+
+void WsV2Server::on_terminal_activity(SessionId sid, TerminalTimestamps ts) {
+  impl->on_terminal_activity(sid, ts);
 }
 
 void WsV2Server::on_terminal_removed(SessionId sid) {

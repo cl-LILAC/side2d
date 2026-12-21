@@ -6,6 +6,7 @@
 #include "daemon/ops.hpp"
 #include "daemon/reboot_recovery.hpp"
 #include "daemon/release.hpp"
+#include "daemon/terminal_timestamps.hpp"
 #include "shared/io.hpp"
 #include "shared/protocol.hpp"
 #include <cstdint>
@@ -23,6 +24,8 @@ class AgentApi;
 
 struct WsV2TerminalInfo {
   TerminalSummary summary;
+  int64_t created_at_ms{0};
+  int64_t last_activity_ms{0};
   bool attention{};
   bool unread{};
   AgentStatusUpdate agent;
@@ -72,6 +75,8 @@ struct WsV2Host {
   std::function<void(uint64_t peer_cookie, Packet &&pkt)> forward_peer_packet;
   std::function<TerminalFrame(SessionId, Generation)> snapshot_terminal;
   std::function<std::optional<TerminalSummary>(SessionId)> terminal_summary;
+  std::function<std::optional<TerminalTimestamps>(SessionId)>
+      terminal_timestamps;
   std::function<bool(SessionId)> ensure_session_recovered;
   std::function<RebootRecoveryStatus(std::optional<SessionId>, bool dry_run)>
       recover_sessions;
@@ -133,6 +138,7 @@ public:
   void on_event(uint64_t seq, const Message &msg);
   void on_fleet_update(const FleetPeerInfo &peer);
   void on_terminal_frame(SessionId sid);
+  void on_terminal_activity(SessionId sid, TerminalTimestamps ts);
   void on_terminal_removed(SessionId sid);
   void on_transcript_update(const TranscriptUpdate &upd);
 };

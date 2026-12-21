@@ -737,6 +737,8 @@ int side2_hold_main(int argc, char **argv) {
 HeldTerminal::HeldTerminal(std::unique_ptr<Terminal> local)
     : local_(std::move(local)) {
   summary = local_->summary;
+  created_at_ms = local_->created_at_ms;
+  last_activity_ms = local_->last_activity_ms;
   agent_status_ = local_->current_agent_status();
   fd = Fd(local_->master.fd);
 }
@@ -788,6 +790,8 @@ HeldTerminal::HeldTerminal(SessionId id, Fd conn, std::string sock_path,
                            uint64_t handshake_timeout_ms)
     : sock_path_(std::move(sock_path)) {
   summary.session_id = id;
+  created_at_ms = wall_clock_epoch_ms();
+  last_activity_ms = created_at_ms;
   agent_status_.session_id = id;
   agent_status_.state = AgentState::Unknown;
   agent_status_.source = "unknown";
@@ -798,6 +802,12 @@ void HeldTerminal::resume_from(HeldTerminal &old) {
   // The new channel already has a matching list and a fresh snapshot. Only
   // carry over UI metadata and independently retryable RPCs, never bytes
   // from the old send queue or a partially received packet.
+  if (old.created_at_ms > 0)
+    created_at_ms = old.created_at_ms;
+  if (old.last_activity_ms > 0)
+    last_activity_ms = old.last_activity_ms;
+  if (created_at_ms > 0 && last_activity_ms < created_at_ms)
+    last_activity_ms = created_at_ms;
   attention = old.attention;
   unread = old.unread;
   pending_rpcs_ = std::move(old.pending_rpcs_);
@@ -1204,6 +1214,8 @@ void HeldTerminal::queue(std::string_view bytes) {
   if (local_) {
     local_->queue(bytes);
     local_->flush();
+    if (!bytes.empty())
+      touch_activity(local_->last_activity_ms);
     return;
   }
   if (!summary.alive)
@@ -1211,12 +1223,15 @@ void HeldTerminal::queue(std::string_view bytes) {
   if (bytes.size() > 1024 * 1024)
     throw Problem(ErrorCode::Limit, "terminal input queue full");
   enqueue_async(TerminalInputBytes{summary.session_id, std::string(bytes)});
+  if (!bytes.empty())
+    touch_activity();
 }
 
 void HeldTerminal::paste(std::string utf8) {
   if (local_) {
     local_->paste(std::move(utf8));
     local_->flush();
+    touch_activity(local_->last_activity_ms);
     return;
   }
   if (!summary.alive)
@@ -1226,12 +1241,14 @@ void HeldTerminal::paste(std::string utf8) {
   if (utf8.size() > 1024 * 1024 || !valid_utf8(utf8))
     throw Problem(ErrorCode::Invalid, "invalid paste text");
   enqueue_async(TerminalPaste{summary.session_id, std::move(utf8)});
+  touch_activity();
 }
 
 void HeldTerminal::key(const TerminalKeyEvent &ev) {
   if (local_) {
     local_->key(ev);
     local_->flush();
+    touch_activity(local_->last_activity_ms);
     return;
   }
   if (!summary.alive)
@@ -1240,6 +1257,7 @@ void HeldTerminal::key(const TerminalKeyEvent &ev) {
       ev.utf8.size() > 4096)
     throw Problem(ErrorCode::Invalid, "invalid key event");
   enqueue_async(ev);
+  touch_activity();
 }
 
 void HeldTerminal::send_signal(int sig) {
@@ -1277,9 +1295,11 @@ void HeldTerminal::apply_agent_report(const AgentReport &r) {
   if (local_) {
     local_->apply_agent_report(r);
     agent_status_ = local_->current_agent_status();
+    touch_activity(local_->last_activity_ms);
     return;
   }
   agent_status_ = std::get<AgentStatusUpdate>(sync_rpc(r));
+  touch_activity();
 }
 
 void HeldTerminal::set_agent_identity(std::string harness, std::string ext_id) {
@@ -1351,6 +1371,9 @@ HeldTerminal::PumpResult HeldTerminal::drain_pushes() {
   }
   if (offset)
     incoming_.erase(incoming_.begin(), incoming_.begin() + offset);
+  if (res.frame_updated || res.agent_updated || !res.signals.empty() ||
+      res.exited.has_value())
+    touch_activity();
   return res;
 }
 
@@ -1375,6 +1398,8 @@ HeldTerminal::PumpResult HeldTerminal::pump_read() {
       break;
     }
     if (total_read > 0 || hit_eof) {
+      if (total_read > 0)
+        touch_activity(local_->last_activity_ms);
       if (auto frame = local_->capture(hit_eof)) {
         summary = local_->summary;
         res.frame_updated = true;
@@ -1386,6 +1411,8 @@ HeldTerminal::PumpResult HeldTerminal::pump_read() {
         agent_status_ = local_->current_agent_status();
         res.agent_updated = true;
       }
+      if (res.frame_updated || res.agent_updated || !res.signals.empty())
+        touch_activity();
     }
     if (hit_eof) {
       local_->master = Fd{};
@@ -1433,6 +1460,8 @@ HeldTerminal::flush_local_hold_if_expired(uint64_t now_ms) {
     agent_status_ = local_->current_agent_status();
     res.agent_updated = true;
   }
+  if (res.frame_updated || res.agent_updated || !res.signals.empty())
+    touch_activity();
   return res;
 }
 
@@ -1475,6 +1504,7 @@ void HeldTerminal::mark_local_exited(int32_t exit_status) {
     local_->mark_exited();
     agent_status_ = local_->current_agent_status();
   }
+  touch_activity();
 }
 
 } // namespace side2

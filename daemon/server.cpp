@@ -22,6 +22,7 @@
 #include "daemon/search.hpp"
 #include "daemon/store.hpp"
 #include "daemon/terminal.hpp"
+#include "daemon/terminal_timestamps.hpp"
 #include "daemon/transcript_watch.hpp"
 #include "daemon/watcher.hpp"
 #include "daemon/ws_v2.hpp"
@@ -754,6 +755,45 @@ class Server {
   std::map<int, SessionId> masters;
   std::map<SessionId, TerminalExited> pending_exit;
   std::map<SessionId, uint64_t> dead_since_ms;
+  std::map<SessionId, TerminalTimestamps> session_timestamps;
+  bool timestamps_dirty{};
+  uint64_t last_timestamps_flush_ms{};
+  static constexpr uint64_t kTimestampsFlushIntervalMs = 10000;
+  TerminalTimestamps note_terminal_activity(HeldTerminal &t, bool notify_ws) {
+    int64_t now = int64_t(wall_now_ms());
+    t.touch_activity(now);
+    auto sid = t.summary.session_id;
+    auto &ts = session_timestamps[sid];
+    if (t.created_at_ms > 0 &&
+        (ts.created_at_ms <= 0 || t.created_at_ms < ts.created_at_ms))
+      ts.created_at_ms = t.created_at_ms;
+    else if (ts.created_at_ms > 0 && t.created_at_ms != ts.created_at_ms)
+      t.created_at_ms = ts.created_at_ms;
+    touch_terminal_timestamps(ts, t.last_activity_ms);
+    t.last_activity_ms = ts.last_activity_ms;
+    timestamps_dirty = true;
+    if (notify_ws && ws_v2)
+      ws_v2->on_terminal_activity(sid, ts);
+    return ts;
+  }
+  void note_terminal_activity(SessionId sid, bool notify_ws) {
+    if (!sid.value)
+      return;
+    if (auto it = terminals.find(sid); it != terminals.end())
+      (void)note_terminal_activity(*it->second, notify_ws);
+  }
+  void flush_terminal_timestamps(bool force = false) {
+    if (!timestamps_dirty)
+      return;
+    uint64_t now = now_ms();
+    if (!force && last_timestamps_flush_ms > 0 &&
+        now >= last_timestamps_flush_ms &&
+        now - last_timestamps_flush_ms < kTimestampsFlushIntervalMs)
+      return;
+    save_terminal_timestamps(state_dir, session_timestamps);
+    timestamps_dirty = false;
+    last_timestamps_flush_ms = now;
+  }
   struct QueuedSubmit {
     std::string text;
     bool append_cr{};
@@ -781,19 +821,24 @@ class Server {
     auto &q = submit_queues[sid];
     if (q.empty()) {
       if (!append_cr) {
-        if (!text.empty())
+        if (!text.empty()) {
           with_holder_write(t, [&] { t.queue(text); });
+          note_terminal_activity(t, true);
+        }
         submit_queues.erase(sid);
       } else if (text.empty()) {
         with_holder_write(t, [&] { t.queue("\r"); });
+        note_terminal_activity(t, true);
         submit_queues.erase(sid);
       } else {
         with_holder_write(t, [&] { t.queue(text); });
+        note_terminal_activity(t, true);
         q.push_back(QueuedSubmit{"", true, true, now_ms() + delay_ms, delay_ms});
       }
       return;
     }
     queue_after_submit(q, QueuedSubmit{std::move(text), append_cr, false, 0, delay_ms});
+    note_terminal_activity(t, true);
   }
   void drain_submit_queues() {
     if (submit_queues.empty())
@@ -814,6 +859,7 @@ class Server {
             break;
           try {
             with_holder_write(t, [&] { t.queue("\r"); });
+            note_terminal_activity(t, true);
           } catch (...) {
             q.clear();
             break;
@@ -831,6 +877,7 @@ class Server {
                   else
                     t.queue(front.text);
                 });
+                note_terminal_activity(t, true);
               } catch (...) {
                 q.clear();
                 break;
@@ -840,6 +887,7 @@ class Server {
           } else if (front.text.empty()) {
             try {
               with_holder_write(t, [&] { t.queue("\r"); });
+              note_terminal_activity(t, true);
             } catch (...) {
               q.clear();
               break;
@@ -848,6 +896,7 @@ class Server {
           } else {
             try {
               with_holder_write(t, [&] { t.queue(front.text); });
+              note_terminal_activity(t, true);
             } catch (...) {
               q.clear();
               break;
@@ -944,6 +993,14 @@ class Server {
       mcp->event(m);
     if (agents)
       agents->directory.event(m);
+    if (const auto *po2 = std::get_if<PromptV2Opened>(&m))
+      note_terminal_activity(po2->session_id, true);
+    else if (const auto *po = std::get_if<PromptOpened>(&m))
+      note_terminal_activity(po->session_id, true);
+    else if (const auto *pr2 = std::get_if<PromptV2Result>(&m); pr2 && mcp)
+      note_terminal_activity(mcp->prompt_session(pr2->prompt_id, pr2->prompt_epoch), true);
+    else if (const auto *pr = std::get_if<PromptResult>(&m); pr && mcp)
+      note_terminal_activity(mcp->prompt_session(pr->prompt_id, pr->prompt_epoch), true);
     uint64_t seq = 0;
     if (is_replayable_event(m)) {
       seq = ++next_event_seq;
@@ -1076,6 +1133,7 @@ class Server {
       return false;
     auto &t = *it->second;
     int32_t exit_status = t.summary.exit_status;
+    note_terminal_activity(t, false);
     if (t.fd.fd >= 0) {
       epoll_ctl(loop.fd, EPOLL_CTL_DEL, t.fd.fd, nullptr);
       masters.erase(t.fd.fd);
@@ -1105,6 +1163,10 @@ class Server {
     emit(TerminalLifecycleEvent{sid, TerminalLifecycleKind::Removed,
                                 exit_status, store.workspace().workspace_rev,
                                 std::string(cause)});
+    if (session_timestamps.erase(sid) > 0) {
+      timestamps_dirty = true;
+      flush_terminal_timestamps(true);
+    }
     return true;
   }
   void reap_dead_terminals() {
@@ -1353,6 +1415,14 @@ class Server {
                          !t.attention;
     probe.previous_state = ag.state;
     t.attention |= newly_blocked;
+    bool status_changed = !probe.has_published_status ||
+                          ag.state != probe.published_state ||
+                          ag.source != probe.published_source ||
+                          ag.detail != probe.published_detail;
+    if (unread != t.unread || newly_blocked || !only_if_changed ||
+        (probe.has_published_status &&
+         (identity != published || status_changed)))
+      note_terminal_activity(t, false);
     if (unread != t.unread || newly_blocked)
       emit(TerminalStatusUpdate{sid, t.attention, t.unread, t.summary.alive,
                                 t.summary.exit_status});
@@ -1367,10 +1437,6 @@ class Server {
       else
         agents->directory.status(ag, ready);
     }
-    bool status_changed = !probe.has_published_status ||
-                          ag.state != probe.published_state ||
-                          ag.source != probe.published_source ||
-                          ag.detail != probe.published_detail;
     if (!only_if_changed || identity != published || status_changed) {
       published = std::move(identity);
       probe.has_published_status = true;
@@ -1471,6 +1537,10 @@ class Server {
   void apply_pump_result(HeldTerminal &t, HeldTerminal::PumpResult &res) {
     bool status_changed = false;
     auto sid = t.summary.session_id;
+    bool had_activity = res.frame_updated || res.agent_updated ||
+                        !res.signals.empty() || res.exited.has_value();
+    if (had_activity)
+      note_terminal_activity(t, false);
     if (res.frame_updated)
       notify_frame(t);
     for (auto &s : res.signals) {
@@ -1501,6 +1571,8 @@ class Server {
     if (status_changed)
       emit(TerminalStatusUpdate{sid, t.attention, t.unread, t.summary.alive,
                                 t.summary.exit_status});
+    if ((res.frame_updated || !res.signals.empty()) && ws_v2)
+      ws_v2->on_terminal_activity(sid, t.timestamps());
     for (auto &[reply, msg] : res.rpc_replies)
       if (reply)
         reply(std::move(msg));
@@ -1517,6 +1589,7 @@ class Server {
       return;
     t.summary.alive = false;
     t.summary.exit_status = -1;
+    note_terminal_activity(t, false);
     record_terminal_dead(sid);
     emit(TerminalExited{sid, -1, 0}, sid);
     emit(TerminalLifecycleEvent{sid, TerminalLifecycleKind::Exited, -1,
@@ -1638,10 +1711,20 @@ class Server {
                                    std::unique_ptr<HeldTerminal> obj,
                                    Client *client) {
     auto &t = *obj;
+    int64_t created = t.created_at_ms > 0 ? t.created_at_ms
+                                          : int64_t(wall_now_ms());
+    t.created_at_ms = created;
+    if (t.last_activity_ms < created)
+      t.last_activity_ms = created;
     watch(t.fd.fd, EPOLLIN, EPOLL_CTL_ADD);
     masters.emplace(t.fd.fd, sid);
     terminals.emplace(sid, std::move(obj));
-    probes[sid].launch_cwd = cwd;
+    auto &probe = probes[sid];
+    probe.launch_cwd = cwd;
+    probe.created_ms = uint64_t(created);
+    session_timestamps[sid] = t.timestamps();
+    timestamps_dirty = true;
+    flush_terminal_timestamps(true);
     auto initial = t.attach({});
     if (client) {
       client->attached.insert(sid);
@@ -1886,9 +1969,11 @@ class Server {
         !empty_agent_prompt(t.current_screen(), s.harness, t.supports_prompt_v2()))
       return done(Result::Refused);
     Message send = AgentSubmit{sid, t.summary.generation, s.harness, s.external, text};
-    auto receive = [done](Message m) {
-      if (std::holds_alternative<Ack>(m))
+    auto receive = [this, sid, done](Message m) {
+      if (std::holds_alternative<Ack>(m)) {
+        note_terminal_activity(sid, true);
         return done(Result::Submitted);
+      }
       auto *e = std::get_if<ErrorResponse>(&m);
       done(e && e->code == ErrorCode::Invalid ? Result::Refused : Result::Uncertain);
     };
@@ -2122,6 +2207,11 @@ class Server {
                                std::is_same_v<T, TerminalKeyEvent> ||
                                std::is_same_v<T, TerminalPaste>) {
             auto &t = term(m.session_id);
+            bool has_input = true;
+            if constexpr (std::is_same_v<T, TerminalInputBytes>)
+              has_input = !m.bytes.empty();
+            else if constexpr (std::is_same_v<T, TerminalPaste>)
+              has_input = !m.utf8.empty();
             // A delayed Enter belongs to its original submitter. Keep CLI,
             // interactive and bridge input behind it on this session only.
             if (auto it = submit_queues.find(m.session_id);
@@ -2135,6 +2225,8 @@ class Server {
               } else
                 input.text = m.bytes;
               queue_after_submit(it->second, std::move(input));
+              if (has_input)
+                note_terminal_activity(t, true);
               return Ack{};
             }
             with_holder_write(t, [&] {
@@ -2145,6 +2237,8 @@ class Server {
               else
                 t.queue(m.bytes);
             });
+            if (has_input)
+              note_terminal_activity(t, true);
             return Ack{};
           } else if constexpr (std::is_same_v<T, TerminalScrollbackRead>) {
             auto &t = term(m.session_id);
@@ -2857,6 +2951,7 @@ class Server {
     int32_t exit_status = it->second.term_signal ? 128 + it->second.term_signal
                                                  : it->second.exit_code;
     t.mark_local_exited(exit_status);
+    note_terminal_activity(t, false);
     record_terminal_dead(sid);
     emit(it->second, sid);
     emit(TerminalLifecycleEvent{sid, TerminalLifecycleKind::Exited, exit_status,
@@ -2941,9 +3036,25 @@ class Server {
   void adopt_holder(SessionId sid, const std::string &socket_path,
                     std::unique_ptr<HeldTerminal> ht) {
     auto &probe = probes[sid];
-    struct stat st {};
-    if (lstat(socket_path.c_str(), &st) == 0)
-      probe.created_ms = file_mtime_ms(st);
+    int64_t created_ms = 0;
+    int64_t last_act_ms = 0;
+    if (auto it = session_timestamps.find(sid);
+        it != session_timestamps.end() && it->second.created_at_ms > 0) {
+      created_ms = it->second.created_at_ms;
+      last_act_ms = std::max(it->second.last_activity_ms, created_ms);
+    } else {
+      struct stat st {};
+      if (lstat(socket_path.c_str(), &st) == 0 && file_mtime_ms(st) > 0)
+        created_ms = int64_t(file_mtime_ms(st));
+      else
+        created_ms = int64_t(wall_now_ms());
+      last_act_ms = created_ms;
+    }
+    ht->created_at_ms = created_ms;
+    ht->last_activity_ms = last_act_ms;
+    probe.created_ms = uint64_t(created_ms);
+    session_timestamps[sid] = ht->timestamps();
+    timestamps_dirty = true;
     probe.process = inspect_pty_foreground(holder_pty_child(ht->fd.fd));
     // Restore the association before attempting cwd-based discovery.
     auto r = holder_record(sid);
@@ -3125,7 +3236,15 @@ class Server {
       if (dead_since_ms.erase(rec.session_id) > 0)
         save_dead_timestamps(state_dir, dead_since_ms);
 
+      if (auto ts_it = session_timestamps.find(rec.session_id);
+          ts_it != session_timestamps.end() && ts_it->second.created_at_ms > 0) {
+        t.created_at_ms = ts_it->second.created_at_ms;
+      }
+      auto ts = note_terminal_activity(t, false);
+      flush_terminal_timestamps(true);
+
       auto &probe = probes[rec.session_id];
+      probe.created_ms = uint64_t(ts.created_at_ms);
       probe.process = inspect_pty_foreground(
           t.is_held() ? holder_pty_child(t.fd.fd) : t.local_pid());
       probe.next_probe_ms = now_ms() + 1000;
@@ -3481,6 +3600,8 @@ public:
         for (auto &[sid, t] : terminals) {
           WsV2TerminalInfo ti;
           ti.summary = t->summary;
+          ti.created_at_ms = t->created_at_ms;
+          ti.last_activity_ms = t->last_activity_ms;
           ti.attention = t->attention;
           ti.unread = t->unread;
           ti.agent = resolved_status(*t);
@@ -3569,6 +3690,15 @@ public:
         if (it == terminals.end())
           return std::nullopt;
         return it->second->summary;
+      };
+      ws_host.terminal_timestamps = [this](SessionId sid)
+          -> std::optional<TerminalTimestamps> {
+        if (auto it = terminals.find(sid); it != terminals.end())
+          return it->second->timestamps();
+        if (auto it = session_timestamps.find(sid);
+            it != session_timestamps.end())
+          return it->second;
+        return std::nullopt;
       };
       ws_host.ensure_session_recovered = [this](SessionId sid) -> bool {
         if (terminals.contains(sid))
@@ -3664,6 +3794,7 @@ public:
                                            std::move(ws_host));
     }
     dead_since_ms = load_dead_timestamps(state_dir);
+    session_timestamps = load_terminal_timestamps(state_dir);
     recover_holders();
     for (auto &[sid, t] : terminals) {
       agents->directory.status(resolved_status(*t), false);
@@ -3675,6 +3806,18 @@ public:
                                   wall_now_ms()))
       save_dead_timestamps(state_dir, dead_since_ms);
     init_reboot_recovery();
+    {
+      std::set<SessionId> keep_ts;
+      for (const auto &[sid, _] : terminals)
+        keep_ts.insert(sid);
+      for (const auto &[sid, _] : late_holders)
+        keep_ts.insert(sid);
+      for (const auto &r : pending_recoveries)
+        keep_ts.insert(r.session_id);
+      if (reconcile_terminal_timestamps(session_timestamps, keep_ts))
+        timestamps_dirty = true;
+      flush_terminal_timestamps(true);
+    }
     for (auto &s : store.list())
       if (!s.path.empty()) {
         try {
@@ -3709,6 +3852,7 @@ public:
       }
   }
   ~Server() {
+    flush_terminal_timestamps(true);
     if (!lookups.empty())
       lookups.front().cancel.request_stop();
     file_stop.request_stop();
@@ -4104,6 +4248,7 @@ public:
             }
           }
           isolate("reaper", [&] { reap_dead_terminals(); });
+          isolate("timestamps flush", [&] { flush_terminal_timestamps(); });
         }
         int wait = identity_tick_ms <= now ? 1 : int(identity_tick_ms - now);
         timeout = timeout < 0 ? wait : std::min(timeout, wait);

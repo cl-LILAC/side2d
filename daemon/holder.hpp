@@ -60,8 +60,24 @@ private:
 
 public:
   TerminalSummary summary;
+  int64_t created_at_ms{0};
+  int64_t last_activity_ms{0};
   bool attention{}, unread{};
   Fd fd; // master PTY fd (local) or holder UNIX socket fd (held)
+
+  void touch_activity(int64_t now_ms = wall_clock_epoch_ms()) {
+    if (now_ms <= 0)
+      return;
+    if (created_at_ms <= 0)
+      created_at_ms = now_ms;
+    if (now_ms > last_activity_ms)
+      last_activity_ms = now_ms;
+    if (local_)
+      local_->touch_activity(now_ms);
+  }
+  TerminalTimestamps timestamps() const {
+    return {created_at_ms, last_activity_ms};
+  }
 
   explicit HeldTerminal(std::unique_ptr<Terminal> local);
   HeldTerminal(SessionId id, Fd conn, std::string sock_path,

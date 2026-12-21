@@ -2212,6 +2212,144 @@ def test_prompt_v2(exe: str, root: Path):
         stop_daemon(proc)
 
 
+def test_activity_timestamps(exe: str, root: Path):
+    proc, sock, ws_sock = start_daemon(exe, root, extra_args=["--holders"])
+    c = None
+    c2 = None
+    try:
+        c = UnixWsClient(ws_sock, protocol="side2.v2")
+        assert c.status == 101
+        _ = c.recv_json()  # welcome
+
+        before_ms = int(time.time() * 1000) - 2000
+        tc = c.call(
+            "terminal.create",
+            {
+                "cols": 80,
+                "rows": 24,
+                "cwd": str(root),
+                "argv": [
+                    "/bin/sh",
+                    "-c",
+                    "stty -echo; printf 'TS_READY\\n'; "
+                    "while IFS= read -r line; do "
+                    "  if [ \"$line\" = BURST ]; then "
+                    "    i=0; while [ $i -lt 150 ]; do printf 'LINE_%d\\n' \"$i\"; i=$((i+1)); done; "
+                    "    printf 'BURST_DONE\\n'; "
+                    "  else printf 'GOT:%s\\n' \"$line\"; fi; "
+                    "done",
+                ],
+            },
+        )
+        assert tc["ok"] is True, tc
+        sid = tc["payload"]["session_id"]
+        created_at = tc["payload"].get("created_at_ms")
+        last_act = tc["payload"].get("last_activity_ms")
+        assert isinstance(created_at, int) and created_at >= before_ms, tc
+        assert isinstance(last_act, int) and last_act >= created_at, tc
+
+        ev_created = c.wait_event(
+            lambda e: e["event"] == "terminal.created"
+            and e["payload"].get("session_id") == sid
+        )
+        assert ev_created["payload"].get("created_at_ms") == created_at, ev_created
+        assert ev_created["payload"].get("last_activity_ms", 0) >= created_at, ev_created
+
+        # Snapshot via terminal.list and fresh welcome must carry both timestamps
+        tlist = c.call("terminal.list")["payload"]["terminals"]
+        row = next(t for t in tlist if t["session_id"] == sid)
+        assert row.get("created_at_ms") == created_at, row
+        assert row.get("last_activity_ms", 0) >= created_at, row
+
+        c2 = UnixWsClient(ws_sock, protocol="side2.v2")
+        w2 = c2.recv_json()
+        wrow = next(t for t in w2["terminals"] if t["session_id"] == sid)
+        assert wrow.get("created_at_ms") == created_at, wrow
+        assert wrow.get("last_activity_ms", 0) >= created_at, wrow
+        c2.close()
+        c2 = None
+
+        # User input + PTY output advances last_activity_ms while keeping created_at_ms fixed
+        prev_act = row["last_activity_ms"]
+        time.sleep(0.03)
+        assert c.call("terminal.input", {"session_id": sid, "data": "hello\n"})["ok"]
+        time.sleep(0.05)
+        row2 = next(
+            t for t in c.call("terminal.list")["payload"]["terminals"]
+            if t["session_id"] == sid
+        )
+        assert row2["created_at_ms"] == created_at, row2
+        assert row2["last_activity_ms"] > prev_act, (prev_act, row2)
+        prev_act = row2["last_activity_ms"]
+
+        # Agent state transition emits terminal.status with updated last_activity_ms
+        c.events.clear()
+        time.sleep(0.03)
+        subprocess.run(
+            [
+                exe, "ctl", "--socket", sock, "report-agent", sid,
+                "--harness", "codex", "--state", "working", "--source", "hook",
+            ],
+            check=True,
+            capture_output=True,
+            timeout=5,
+        )
+        ev_ag = c.wait_event(
+            lambda e: e["event"] == "terminal.status"
+            and e["payload"].get("session_id") == sid
+            and e["payload"].get("agent_state") == "working"
+        )
+        assert ev_ag["payload"].get("created_at_ms") == created_at, ev_ag
+        assert ev_ag["payload"].get("last_activity_ms", 0) > prev_act, (prev_act, ev_ag)
+        prev_act = ev_ag["payload"]["last_activity_ms"]
+
+        # Burst PTY output must advance in-memory last_activity_ms without per-line WS spam
+        c.events.clear()
+        time.sleep(0.03)
+        assert c.call("terminal.input", {"session_id": sid, "data": "BURST\n"})["ok"]
+        time.sleep(0.15)
+        assert c.call("ping", {"nonce": 99})["ok"]
+        status_burst = [
+            e for e in c.events
+            if e["event"] == "terminal.status" and e["payload"].get("session_id") == sid
+        ]
+        assert len(status_burst) <= 3, f"expected throttled activity updates, got {len(status_burst)}"
+        row3 = next(
+            t for t in c.call("terminal.list")["payload"]["terminals"]
+            if t["session_id"] == sid
+        )
+        assert row3["created_at_ms"] == created_at, row3
+        assert row3["last_activity_ms"] > prev_act, (prev_act, row3)
+        persisted_act = row3["last_activity_ms"]
+
+        # Restart daemon and confirm persisted timestamps survive holder re-adoption
+        c.close()
+        c = None
+        stop_daemon(proc)
+        proc = None
+        proc, sock, ws_sock = start_daemon(exe, root, extra_args=["--holders"])
+        c = UnixWsClient(ws_sock, protocol="side2.v2")
+        w3 = c.recv_json()
+        wrow3 = next(t for t in w3["terminals"] if t["session_id"] == sid)
+        assert wrow3.get("created_at_ms") == created_at, (created_at, wrow3)
+        assert wrow3.get("last_activity_ms", 0) >= persisted_act, (persisted_act, wrow3)
+
+        # Clean up holder
+        assert c.call("terminal.close", {"session_id": sid, "signal": "SIGKILL"})["ok"]
+        c.wait_event(
+            lambda e: e["event"] == "terminal.exited"
+            and e["payload"].get("session_id") == sid
+        )
+        assert c.call("terminal.close", {"session_id": sid})["ok"]
+    finally:
+        if c2 is not None:
+            c2.close()
+        if c is not None:
+            c.close()
+        if proc is not None:
+            stop_daemon(proc)
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: ws_v2_test.py <path/to/side2d>", file=sys.stderr)
@@ -2241,6 +2379,7 @@ def main():
         test_fleet_metadata_before_attach(exe, root / "meta")
         test_fleet_remote_attach_and_streaming(exe, root / "fleet_remote")
         test_prompt_v2(exe, root / "prompt_v2")
+        test_activity_timestamps(exe, root / "activity_ts")
         print("ws_v2_test: ALL CHECKS PASSED")
     finally:
         shutil.rmtree(root, ignore_errors=True)

@@ -1,5 +1,6 @@
 #pragma once
 #include "daemon/agent_status.hpp"
+#include "daemon/terminal_timestamps.hpp"
 #include "shared/io.hpp"
 #include <deque>
 #include <ghostty/vt.h>
@@ -43,9 +44,22 @@ class Terminal {
 public:
   static constexpr uint64_t kSyncHoldTimeoutMs = 350;
   TerminalSummary summary;
+  int64_t created_at_ms{0};
+  int64_t last_activity_ms{0};
   bool attention{}, unread{};
   Fd master;
   pid_t pid{-1};
+  void touch_activity(int64_t now_ms = wall_clock_epoch_ms()) {
+    if (now_ms <= 0)
+      return;
+    if (created_at_ms <= 0)
+      created_at_ms = now_ms;
+    if (now_ms > last_activity_ms)
+      last_activity_ms = now_ms;
+  }
+  TerminalTimestamps timestamps() const {
+    return {created_at_ms, last_activity_ms};
+  }
   Terminal(SessionId id, const TerminalCreate &, DaemonId,
            const std::string &socket);
   ~Terminal();
@@ -75,11 +89,15 @@ public:
     agent_status.apply_report(r);
     if (agent_status.status().state == AgentState::Working)
       submitted_agent_message = false;
+    touch_activity();
   }
   void set_agent_identity(std::string harness, std::string ext_id) {
     agent_status.set_identity(std::move(harness), std::move(ext_id));
   }
-  void mark_exited() { agent_status.set_alive(false); }
+  void mark_exited() {
+    agent_status.set_alive(false);
+    touch_activity();
+  }
   const AgentStatusUpdate &current_agent_status() const {
     return agent_status.status();
   }

@@ -61,6 +61,8 @@ Terminal::Terminal(SessionId id, const TerminalCreate &args, DaemonId daemon,
   }
   command.push_back(nullptr);
   summary = {id, args.cols, args.rows, true, -1, {0}};
+  created_at_ms = wall_clock_epoch_ms();
+  last_activity_ms = created_at_ms;
   {
     std::string exe = argv.front();
     auto slash = exe.rfind('/');
@@ -365,6 +367,8 @@ Row Terminal::read_render_row(uint32_t y) {
   return row;
 }
 void Terminal::feed(std::span<const uint8_t> bytes) {
+  if (!bytes.empty())
+    touch_activity();
   for (const auto &rep : osc7501.feed(summary.session_id, bytes)) {
     apply_agent_report(rep);
     if (agent_status.take_changed())
@@ -512,8 +516,10 @@ void Terminal::queue(std::string_view s) {
     throw Problem(ErrorCode::Invalid, "terminal closed");
   if (s.size() > 1024 * 1024 - input.size())
     throw Problem(ErrorCode::Limit, "terminal input queue full");
-  if (!s.empty())
+  if (!s.empty()) {
     last_input = summary.generation;
+    touch_activity();
+  }
   input.append(s);
 }
 
@@ -555,6 +561,7 @@ void Terminal::submit_agent(const AgentSubmit &req) {
   // The round latch guards this write. Keep last_input exclusively for
   // unobserved ordinary input: an entire OSC round may produce no new frame.
   submitted_agent_message = true;
+  touch_activity();
   if (size_t(size) != payload.size())
     throw Problem(ErrorCode::Io, "partial agent submission");
 }
@@ -644,5 +651,6 @@ void Terminal::paste(std::string text) {
   gp.allow_unsafe = true;
   bool written = false;
   ok(ghostty_terminal_paste(vt, &gp, &written));
+  touch_activity();
 }
 } // namespace side2
