@@ -1,0 +1,15 @@
+[package]
+name = "side2d"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "side2d"
+path = "src/main.rs"
+
+[dependencies]
+mimalloc.workspace = true
+serde_json.workspace = true
+side2-crypto.workspace = true
+side2-proto.workspace = true
+side2-vt.workspace = true

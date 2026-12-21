@@ -1,0 +1,21 @@
+[package]
+name = "side2-crypto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+hex.workspace = true
+pem.workspace = true
+pkcs8.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+ring.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+side2-proto.workspace = true
+subtle = "2.6"
+time.workspace = true
+x509-parser.workspace = true

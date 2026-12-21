@@ -1,0 +1,8 @@
+[package]
+name = "side2-net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+side2-proto.workspace = true
+rustix.workspace = true
