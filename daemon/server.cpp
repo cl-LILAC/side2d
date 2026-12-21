@@ -1317,14 +1317,11 @@ class Server {
     if (r.source != "hook" || r.external_session_id.empty())
       return r.session_id;
     auto cur = terminals.find(r.session_id);
-    bool needs_reroute = (cur == terminals.end() || !cur->second->summary.alive);
-    if (!needs_reroute) {
+    if (cur != terminals.end() && cur->second->summary.alive) {
       const auto cur_ag = resolved_status(*cur->second);
-      needs_reroute = !cur_ag.external_session_id.empty() &&
-                      cur_ag.external_session_id != r.external_session_id;
+      if (cur_ag.external_session_id == r.external_session_id)
+        return r.session_id;
     }
-    if (!needs_reroute)
-      return r.session_id;
     for (auto &[other, t] : terminals) {
       if (other == r.session_id || !t->summary.alive)
         continue;
@@ -1844,6 +1841,11 @@ class Server {
     if (auto *r = std::get_if<TerminalBlocksRead>(&message))
       return start_on(r->session_id, *r, std::move(respond));
     if (auto *r = std::get_if<AgentTurnReport>(&message)) {
+      if (client) {
+        SessionId target = resolve_hook_report_target(client->caller, r->report);
+        if (target != r->report.session_id)
+          r->report.session_id = target;
+      }
       const auto &a = r->report;
       if (!agents || r->round_id.empty() || r->round_id.size() > 128 ||
           !valid_utf8(r->round_id) ||
@@ -2679,6 +2681,8 @@ class Server {
           using T = std::decay_t<decltype(v)>;
           if constexpr (requires { v.session_id; }) {
             return "session:" + std::to_string(v.session_id.value);
+          } else if constexpr (std::is_same_v<T, AgentTurnReport>) {
+            return "session:" + std::to_string(v.report.session_id.value);
           } else if constexpr (requires { v.space_id; }) {
             return "space:" + std::to_string(v.space_id.value);
           } else if constexpr (requires { v.tab_id; }) {
@@ -3624,6 +3628,9 @@ public:
           authorize_message(caller, msg);
           if (auto *rep = std::get_if<AgentReport>(&msg))
             rep->session_id = resolve_hook_report_target(caller, *rep);
+          else if (auto *turn = std::get_if<AgentTurnReport>(&msg))
+            turn->report.session_id =
+                resolve_hook_report_target(caller, turn->report);
           if (auto *image = std::get_if<ImageUpload>(&msg)) {
             queue_upload(std::move(*image), 0, reply);
             return;

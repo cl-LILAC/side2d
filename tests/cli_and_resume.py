@@ -191,6 +191,23 @@ def main(daemon_path):
             subprocess.run(["sh", "-c", codex_stop], input=json.dumps({"session_id": "codex-thread-id"}),
                            text=True, env=dict(hook_env, SIDE2_SESSION_ID=codex_hs), check=True, timeout=3)
             assert run_ctl(ctl, sock, "wait", codex_hs2, "--timeout", 0).split()[0] == "idle"
+            # Real Codex UserPromptSubmit/Stop hooks also include turn_id, which upgrades the
+            # request to AgentTurnReport; it must reroute to codex_hs2 too (even when the
+            # apparent SIDE2_SESSION_ID terminal has no external ID yet).
+            codex_unregistered = run_ctl(ctl, sock, "term-new", "/bin/cat")
+            for apparent_sid, turn_id in ((codex_hs, "codex-turn-1"), (codex_unregistered, "codex-turn-2")):
+                subprocess.run(["sh", "-c", codex_submit],
+                               input=json.dumps({"session_id": "codex-thread-id", "turn_id": turn_id}),
+                               text=True, env=dict(hook_env, SIDE2_SESSION_ID=apparent_sid),
+                               check=True, timeout=3)
+                assert subprocess.run([ctl, "--socket", sock, "wait", codex_hs2, "--timeout", "0"],
+                                      capture_output=True, text=True).returncode != 0
+                subprocess.run(["sh", "-c", codex_stop],
+                               input=json.dumps({"session_id": "codex-thread-id", "turn_id": turn_id}),
+                               text=True, env=dict(hook_env, SIDE2_SESSION_ID=apparent_sid),
+                               check=True, timeout=3)
+                assert run_ctl(ctl, sock, "wait", codex_hs2, "--timeout", 0).split()[0] == "idle"
+            assert run_ctl(ctl, sock, "wait", codex_hs, "--timeout", 0).split()[0] == "idle"
 
             agy_hs = run_ctl(ctl, sock, "term-new", "/bin/cat")
             agy_cfg = tmp / "agy.json"
