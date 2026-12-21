@@ -1045,10 +1045,12 @@ class Server {
         return true;
       // Two unidentified agents in the same directory cannot be distinguished
       // by mtime. Wait for a hook or an explicit ID to disambiguate them.
+      const auto &other_cwd = probes[other].process.cwd.empty()
+                                  ? probes[other].launch_cwd
+                                  : probes[other].process.cwd;
       if (!matched_cwd.empty() && ag.harness == found.harness &&
           ag.external_session_id.empty() &&
-          workspace_path(probes[other].process.cwd) ==
-              workspace_path(matched_cwd))
+          workspace_path(other_cwd) == workspace_path(matched_cwd))
         return true;
     }
     return false;
@@ -3546,12 +3548,14 @@ public:
         p.harness != ag.harness || p.external_id != ag.external_session_id ||
         (p.req.external_session_id.empty() && p.observed_cwd != cwd))
       return {}; // Identity changed while the background read was running.
-    if (match.bind && !match.path.external_session_id.empty()) {
-      if (transcript_conflicts(sid, match.path,
-                               p.req.external_session_id.empty() ? p.cwd : ""))
+    const bool guessed = p.req.external_session_id.empty();
+    if (!match.path.external_session_id.empty() && (match.bind || guessed)) {
+      if (transcript_conflicts(sid, match.path, guessed ? p.cwd : ""))
         return {};
-      probe.discovered = match.path;
-      publish_agent(t);
+      if (match.bind) {
+        probe.discovered = match.path;
+        publish_agent(t);
+      }
     }
     return std::move(match.path);
   }

@@ -821,6 +821,7 @@ int install_harness_hooks(const std::string &harness, bool dry_run,
            " >/dev/null 2>&1 || true)";
   };
 
+  const bool nested_hooks = (harness == "claude" || harness == "codex");
   nlohmann::json preview = nlohmann::json::object();
   auto ensure_hook = [&](const char *event_name, const char *state) {
     auto cmd_str = make_cmd(state);
@@ -830,7 +831,7 @@ int install_harness_hooks(const std::string &harness, bool dry_run,
     if (!arr.is_array())
       arr = nlohmann::json::array();
     for (auto &entry : arr) {
-      if (harness == "claude" && entry.is_object() && entry.contains("hooks") &&
+      if (nested_hooks && entry.is_object() && entry.contains("hooks") &&
           entry["hooks"].is_array()) {
         for (auto &hook : entry["hooks"]) {
           if (!hook.is_object())
@@ -839,7 +840,8 @@ int install_harness_hooks(const std::string &harness, bool dry_run,
           if (command == cmd_str)
             return;
           if (command == make_cmd(state, false) ||
-              (std::string_view(event_name) == "Notification" &&
+              (harness == "claude" &&
+               std::string_view(event_name) == "Notification" &&
                (command == make_cmd("blocked") ||
                 command == make_cmd("blocked", false)))) {
             hook["command"] = cmd_str;
@@ -860,6 +862,11 @@ int install_harness_hooks(const std::string &harness, bool dry_run,
           {"hooks",
            nlohmann::json::array({nlohmann::json{
                {"type", "command"}, {"command", cmd_str}, {"timeout", 3}}})}});
+    } else if (harness == "codex") {
+      arr.push_back(nlohmann::json{
+          {"hooks",
+           nlohmann::json::array({nlohmann::json{
+               {"type", "command"}, {"command", cmd_str}, {"timeout", 3}}})}});
     } else {
       arr.push_back(nlohmann::json{
           {"type", "command"}, {"command", cmd_str}, {"timeout", 3}});
@@ -870,6 +877,11 @@ int install_harness_hooks(const std::string &harness, bool dry_run,
     ensure_hook("UserPromptSubmit", "working");
     ensure_hook("PreToolUse", "working");
     ensure_hook("Notification", "claude-notification");
+    ensure_hook("Stop", "idle");
+  } else if (harness == "codex") {
+    ensure_hook("SessionStart", "idle");
+    ensure_hook("UserPromptSubmit", "working");
+    ensure_hook("PermissionRequest", "blocked");
     ensure_hook("Stop", "idle");
   } else {
     ensure_hook("on_turn_start", "working");

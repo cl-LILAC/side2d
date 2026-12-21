@@ -156,14 +156,37 @@ def main(daemon_path):
                                "--state", "working", "--external-id", "unrelated").split()[0]
 
             assert mismatched_hook(sid) == "blocked"
-            for harness, id_key in [("codex", "thread_id"), ("agy", "conversationId")]:
-                hs = run_ctl(ctl, sock, "term-new", "/bin/cat")
-                cfg = tmp / (harness + ".json")
-                run_ctl(ctl, sock, "hook-install", harness, "--config-path", cfg)
-                stop = json.loads(cfg.read_text())["hooks"]["on_turn_end"][0]["command"]
-                subprocess.run(["sh", "-c", stop], input=json.dumps({id_key: harness + "-id"}),
-                               text=True, env=dict(hook_env, SIDE2_SESSION_ID=hs), check=True, timeout=3)
-                assert mismatched_hook(hs) == "idle"
+            # Codex uses nested hooks under SessionStart/UserPromptSubmit/PermissionRequest/Stop.
+            codex_hs = run_ctl(ctl, sock, "term-new", "/bin/cat")
+            codex_cfg = tmp / "codex.json"
+            codex_cfg.write_text(json.dumps({
+                "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo existing"}]}]}
+            }))
+            run_ctl(ctl, sock, "hook-install", "codex", "--config-path", codex_cfg)
+            first_codex = codex_cfg.read_text()
+            run_ctl(ctl, sock, "hook-install", "codex", "--config-path", codex_cfg)
+            assert codex_cfg.read_text() == first_codex, "codex hook-install must be idempotent"
+            codex_hooks = json.loads(first_codex)["hooks"]
+            assert codex_hooks["SessionStart"][0]["hooks"][0]["command"] == "echo existing"
+            assert set(("SessionStart", "UserPromptSubmit", "PermissionRequest", "Stop")).issubset(codex_hooks.keys())
+            codex_start = codex_hooks["SessionStart"][1]["hooks"][0]["command"]
+            subprocess.run(["sh", "-c", codex_start], input=json.dumps({"session_id": "codex-id"}),
+                           text=True, env=dict(hook_env, SIDE2_SESSION_ID=codex_hs), check=True, timeout=3)
+            assert mismatched_hook(codex_hs) == "idle"
+            # Also confirm Stop hook accepts thread_id fallback.
+            codex_hs2 = run_ctl(ctl, sock, "term-new", "/bin/cat")
+            codex_stop = codex_hooks["Stop"][0]["hooks"][0]["command"]
+            subprocess.run(["sh", "-c", codex_stop], input=json.dumps({"thread_id": "codex-thread-id"}),
+                           text=True, env=dict(hook_env, SIDE2_SESSION_ID=codex_hs2), check=True, timeout=3)
+            assert mismatched_hook(codex_hs2) == "idle"
+
+            agy_hs = run_ctl(ctl, sock, "term-new", "/bin/cat")
+            agy_cfg = tmp / "agy.json"
+            run_ctl(ctl, sock, "hook-install", "agy", "--config-path", agy_cfg)
+            agy_stop = json.loads(agy_cfg.read_text())["hooks"]["on_turn_end"][0]["command"]
+            subprocess.run(["sh", "-c", agy_stop], input=json.dumps({"conversationId": "agy-id"}),
+                           text=True, env=dict(hook_env, SIDE2_SESSION_ID=agy_hs), check=True, timeout=3)
+            assert mismatched_hook(agy_hs) == "idle"
 
             run_ctl(ctl, sock, "send", sid, "hello_side2\n")
             found_got = False

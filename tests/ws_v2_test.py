@@ -922,6 +922,77 @@ def test_local_transcript_pending(proc, c: UnixWsClient, root: Path):
     assert c.call("terminal.close", {"session_id": sid, "signal": "SIGTERM"})["ok"]
 
 
+def test_ambiguous_codex_transcript_guard(exe: str, sock: str, c: UnixWsClient, root: Path):
+    """WS v2 transcript.subscribe must not silently attach another agent's rollout when cwd is shared."""
+    shared_cwd = root / "shared-codex-cwd"
+    shared_cwd.mkdir(parents=True, exist_ok=True)
+    day_dir = root / "home" / ".codex" / "sessions" / "2026" / "12" / "20"
+    day_dir.mkdir(parents=True, exist_ok=True)
+
+    def write_rollout(stamp: str, cid: str, text: str, mtime: float):
+        p = day_dir / f"rollout-2026-12-20T{stamp}-{cid}.jsonl"
+        lines = [
+            json.dumps({"timestamp": "2026-12-20T19:00:00Z", "type": "session_meta",
+                        "payload": {"id": cid, "cwd": str(shared_cwd)}}),
+            json.dumps({"timestamp": "2026-12-20T19:00:01Z", "type": "response_item",
+                        "payload": {"type": "message", "id": "u1", "role": "user",
+                                    "content": [{"type": "input_text", "text": text}]}}),
+        ]
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.utime(p, (mtime, mtime))
+
+    id_a = "01a295ff-0000-7000-8000-00000000000a"
+    id_b = "01a29600-0000-7000-8000-00000000000b"
+    now = time.time()
+    write_rollout("19-28-03", id_a, "esp32 tracker prompt", now - 60)
+    write_rollout("19-28-50", id_b, "nightly review prompt", now - 5)
+
+    sid_a = c.call("terminal.create", {"cwd": str(shared_cwd), "cols": 60, "rows": 8,
+                   "argv": ["/bin/cat"]})["payload"]["session_id"]
+    sid_b = c.call("terminal.create", {"cwd": str(shared_cwd), "cols": 60, "rows": 8,
+                   "argv": ["/bin/cat"]})["payload"]["session_id"]
+    try:
+        for sid in (sid_a, sid_b):
+            subprocess.run([exe, "ctl", "--socket", sock, "report-agent", sid,
+                            "--state", "idle", "--source", "hook", "--harness", "codex"],
+                           check=True, timeout=5)
+        # Both are unidentified in the same cwd: neither may silently receive rollout B.
+        for sid in (sid_a, sid_b):
+            res = c.call("transcript.subscribe", {"session_id": sid, "harness": "codex"})
+            assert res["ok"] is False and res["error"]["code"] == "not_found", (sid, res)
+
+        # Registering explicit IDs disambiguates each session cleanly.
+        subprocess.run([exe, "ctl", "--socket", sock, "register-session", sid_a,
+                        "--harness", "codex", "--external-id", id_a, "--cwd", str(shared_cwd)],
+                       check=True, timeout=5)
+        subprocess.run([exe, "ctl", "--socket", sock, "register-session", sid_b,
+                        "--harness", "codex", "--external-id", id_b, "--cwd", str(shared_cwd)],
+                       check=True, timeout=5)
+
+        sub_a = c.call("transcript.subscribe", {"session_id": sid_a, "harness": "codex"})
+        sub_b = c.call("transcript.subscribe", {"session_id": sid_b, "harness": "codex"})
+        assert sub_a["ok"] and any("esp32 tracker prompt" in e.get("markdown", "")
+                                   for e in sub_a["payload"]["entries"]), sub_a
+        assert sub_b["ok"] and any("nightly review prompt" in e.get("markdown", "")
+                                   for e in sub_b["payload"]["entries"]), sub_b
+
+        # A third unidentified session in the same cwd must still not steal sid_b's newest rollout.
+        sid_c = c.call("terminal.create", {"cwd": str(shared_cwd), "cols": 60, "rows": 8,
+                       "argv": ["/bin/cat"]})["payload"]["session_id"]
+        try:
+            subprocess.run([exe, "ctl", "--socket", sock, "report-agent", sid_c,
+                            "--state", "idle", "--source", "hook", "--harness", "codex"],
+                           check=True, timeout=5)
+            sub_c = c.call("transcript.subscribe", {"session_id": sid_c, "harness": "codex"})
+            assert sub_c["ok"] is False and sub_c["error"]["code"] == "not_found", sub_c
+        finally:
+            c.call("terminal.close", {"session_id": sid_c, "signal": "SIGTERM"})
+    finally:
+        for sid in (sid_a, sid_b):
+            c.call("transcript.unsubscribe", {"session_id": sid})
+            c.call("terminal.close", {"session_id": sid, "signal": "SIGTERM"})
+
+
 def test_transcript_stream_live(c: UnixWsClient, home_dir: Path):
     tdir = home_dir / ".claude" / "projects" / "demo"
     tdir.mkdir(parents=True, exist_ok=True)
@@ -2086,12 +2157,13 @@ def main():
     exe = sys.argv[1]
     root = Path(tempfile.mkdtemp(prefix="side2-wsv2-"))
     try:
-        proc, _, ws_sock = start_daemon(exe, root / "main")
+        proc, sock, ws_sock = start_daemon(exe, root / "main")
         try:
             c, _ = test_handshake_and_framing(ws_sock)
             test_full_lifecycle_and_s2f2(c, str(root))
             test_transcript_stream_live(c, root / "main" / "home")
             test_local_transcript_pending(proc, c, root / "main")
+            test_ambiguous_codex_transcript_guard(exe, sock, c, root / "main")
             test_resume_contract(ws_sock, c, str(root))
             c.close()
         finally:
