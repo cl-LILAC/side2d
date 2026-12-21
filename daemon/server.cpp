@@ -3568,7 +3568,7 @@ public:
     watch(signals.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(watcher.fd.fd, EPOLLIN, EPOLL_CTL_ADD);
     watch(transcript_watcher.fd(), EPOLLIN, EPOLL_CTL_ADD);
-    fleet = std::make_unique<FleetMesh>(loop.fd);
+    fleet = std::make_unique<FleetMesh>(loop.fd, "", id);
     fleet->load_default_config();
     agents = std::make_unique<AgentApi>(fleet->local_label(), host_identity.fingerprint_hex,
                                          id.value, daemon_epoch, state_dir, agent_backend());

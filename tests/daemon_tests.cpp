@@ -615,6 +615,36 @@ void wire_v5(Fixture &f, const std::string &daemon_exe) {
         saw_remote_space = true;
     check(saw_remote_space, "FleetBind exposes remote daemon spaces");
 
+    // Self-loop guard: a peer pointing back at this daemon's own daemon_id
+    // must be rejected during handshake and disabled (never mounted as a peer).
+    {
+      FleetPeerSpec self_spec;
+      self_spec.id = "self-loop";
+      self_spec.label = "Self Loop";
+      self_spec.cmd = {daemon_exe, "ctl", "--socket", f.socket, "connect"};
+      self_spec.auto_connect = true;
+      fc.call<Ack>(FleetPeerUpsert{self_spec});
+      bool rejected_self = false;
+      for (int i = 0; i < 80; ++i) {
+        auto listing = fc.call<FleetPeersListing>(FleetPeersList{});
+        for (const auto &p : listing.peers) {
+          if (p.id == "self-loop" &&
+              p.state == FleetPeerState::Disconnected &&
+              p.daemon_id.value == 0 &&
+              p.error.find("self-loop") != std::string::npos) {
+            rejected_self = true;
+            break;
+          }
+        }
+        if (rejected_self)
+          break;
+        std::this_thread::sleep_for(50ms);
+      }
+      check(rejected_self,
+            "FleetMesh rejects self-loop peer matching local daemon_id");
+      fc.call<Ack>(FleetPeerRemove{"self-loop"});
+    }
+
 #ifdef SIDE2_TEST_DESKTOP
     {
       auto peer_term =

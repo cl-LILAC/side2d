@@ -18,7 +18,8 @@ public:
   using LocalCloseFn = std::function<void(std::string reason)>;
   using RpcReplyFn = std::function<void(Message)>;
 
-  explicit FleetMesh(int epoll_fd, std::string local_host_label = {});
+  explicit FleetMesh(int epoll_fd, std::string local_host_label = {},
+                     DaemonId local_daemon_id = {});
   ~FleetMesh();
 
   FleetMesh(const FleetMesh &) = delete;

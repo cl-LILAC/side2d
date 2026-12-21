@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <ifaddrs.h>
 #include <limits.h>
 #include <map>
 #include <optional>
@@ -124,6 +125,26 @@ bool is_self_entry(const FleetConfigEntry &entry,
         return true;
   }
   return false;
+}
+
+void add_local_ipv4_addrs(std::vector<std::string> &self_names) {
+  ifaddrs *ifas = nullptr;
+  if (getifaddrs(&ifas) != 0 || !ifas)
+    return;
+  for (ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
+    if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
+      continue;
+    const auto *sin = reinterpret_cast<const sockaddr_in *>(ifa->ifa_addr);
+    char buf[INET_ADDRSTRLEN]{};
+    if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf)))
+      continue;
+    std::string ip(buf);
+    if (ip.empty() || ip.rfind("127.", 0) == 0)
+      continue;
+    if (std::find(self_names.begin(), self_names.end(), ip) == self_names.end())
+      self_names.push_back(std::move(ip));
+  }
+  freeifaddrs(ifas);
 }
 
 std::vector<FleetPeerSpec>
@@ -380,6 +401,7 @@ struct FleetMesh::Impl {
 
   int ep{-1};
   std::string local_host_label;
+  DaemonId local_daemon_id{};
   std::map<std::string, Peer> peers;
   std::vector<std::string> peer_order;
   std::map<int, FdRef> fd_map;
@@ -387,8 +409,9 @@ struct FleetMesh::Impl {
   std::map<pid_t, uint64_t> dying_pids;
   std::map<uint64_t, BoundClient> bound_clients;
 
-  Impl(int epoll_fd, std::string label)
-      : ep(epoll_fd), local_host_label(std::move(label)) {}
+  Impl(int epoll_fd, std::string label, DaemonId daemon_id = {})
+      : ep(epoll_fd), local_host_label(std::move(label)),
+        local_daemon_id(daemon_id) {}
 
   ~Impl() { shutdown_all(); }
 
@@ -901,6 +924,25 @@ struct FleetMesh::Impl {
     case Phase::WaitHelloV4:
     case Phase::WaitHelloV1: {
       if (auto *w = std::get_if<Welcome>(&msg)) {
+        if (local_daemon_id.value != 0 && w->daemon_id == local_daemon_id) {
+          SIDE2_LOG_WARN("fleet", "peer " << p.spec.id
+                                          << " resolved to local daemon_id="
+                                          << local_daemon_id.value
+                                          << " (self-loop); disabling peer");
+          detach_process(p, now);
+          p.phase = Phase::Idle;
+          p.want_connect = false;
+          p.spec.auto_connect = false;
+          p.info.daemon_id = DaemonId{};
+          p.info.state = FleetPeerState::Disconnected;
+          p.info.error = "self-loop: peer resolved to local daemon";
+          p.info.active_target.clear();
+          p.info.transport.clear();
+          p.info.rtt_ms = 0;
+          p.next_retry_ms = 0;
+          p.dirty = true;
+          return;
+        }
         p.cached_welcome = std::move(*w);
         p.info.daemon_id = p.cached_welcome.daemon_id;
         p.info.protocol_version = p.cached_welcome.version;
@@ -1638,6 +1680,7 @@ struct FleetMesh::Impl {
     add_self(system_hostname());
     if (!local_host_label.empty())
       add_self(local_host_label);
+    add_local_ipv4_addrs(self_names);
 
     for (const auto &spec : parse_fleet_lua(raw, self_names))
       upsert_peer(spec);
@@ -2257,8 +2300,10 @@ struct FleetMesh::Impl {
   }
 };
 
-FleetMesh::FleetMesh(int epoll_fd, std::string local_host_label)
-    : impl(std::make_unique<Impl>(epoll_fd, std::move(local_host_label))) {}
+FleetMesh::FleetMesh(int epoll_fd, std::string local_host_label,
+                     DaemonId local_daemon_id)
+    : impl(std::make_unique<Impl>(epoll_fd, std::move(local_host_label),
+                                  local_daemon_id)) {}
 
 FleetMesh::~FleetMesh() = default;
 
