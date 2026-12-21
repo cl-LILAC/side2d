@@ -4,5 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-side2-proto.workspace = true
+libc.workspace = true
+rand.workspace = true
 rustix.workspace = true
+side2-core.workspace = true
+side2-proto.workspace = true
+side2-vt.workspace = true

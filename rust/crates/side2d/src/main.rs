@@ -1,4 +1,4 @@
-//! SIDE2 Rust multicall binary — Phase 0 static musl & interop spike.
+//! SIDE2 Rust multicall binary — Phase 1 daemon + detached holders + Phase 0 checks.
 
 use std::env;
 use std::io::Write;
@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use mimalloc::MiMalloc;
 use side2_crypto::{mesh_ping_client, serve_one_mesh_ping, HostIdentity};
+use side2_net::{run_daemon_main, run_holder_main};
 use side2_proto::{
     decode, encode, encode_s2f2_frame, pack_frame, unpack_frame, Hello, Message, Packet,
     RequestId, SessionId,
@@ -30,7 +31,6 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 }
 
 fn run_phase0_check() -> Result<(), String> {
-    // 1. Wire protocol check
     let pkt = Packet {
         request_id: RequestId(1),
         message: Message::Hello(Hello {
@@ -44,7 +44,6 @@ fn run_phase0_check() -> Result<(), String> {
         return Err("wire roundtrip mismatch".into());
     }
 
-    // 2. Ghostty VT FFI + S2F2 + compact frame check
     let mut vt = VtTerminal::new(SessionId(42), 80, 24).map_err(|e| e.to_string())?;
     vt.write(b"\x1b[1;32mSIDE2-RUST-PHASE0\r\nReady");
     let frame = vt.capture(true).map_err(|e| e.to_string())?;
@@ -60,7 +59,6 @@ fn run_phase0_check() -> Result<(), String> {
         return Err("compact frame roundtrip mismatch".into());
     }
 
-    // 3. Ed25519 identity + domain-separated sign/verify
     let tmp = env::temp_dir().join(format!("side2-p0-{}", side2_crypto::random_hex(6)));
     let id = HostIdentity::load_or_create(&tmp, "phase0-check").map_err(|e| e.to_string())?;
     let sig = id
@@ -74,7 +72,7 @@ fn run_phase0_check() -> Result<(), String> {
 
     let report = serde_json::json!({
         "ok": true,
-        "phase": 0,
+        "phase": 1,
         "arch": env::consts::ARCH,
         "wire_variants": Message::VARIANT_COUNT,
         "vt_row0": row0,
@@ -86,20 +84,29 @@ fn run_phase0_check() -> Result<(), String> {
     Ok(())
 }
 
+fn print_help() {
+    println!(
+        "SIDE2 (Rust) — unified headless daemon and terminal holder\n\n\
+         Usage:\n\
+           side2d [daemon] [opts...]        Run headless daemon (default)\n\
+           side2d hold [opts...] -- <cmd>   Run detached terminal holder\n\
+           side2d --phase0-check            Run built-in wire/VT/crypto self-check"
+    );
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 || args[1] == "--help" || args[1] == "-h" {
-        println!(
-            "side2d (Rust Phase 0 spike)\n\
-             Usage:\n\
-               side2d --phase0-check\n\
-               side2d --phase0-mesh-ping --state-dir DIR --addr HOST:PORT --peer-fp HEX\n\
-               side2d --phase0-mesh-server --state-dir DIR --listen HOST:PORT --peer-fp HEX [--label NAME]"
-        );
-        return ExitCode::SUCCESS;
+    if args.len() < 2 {
+        return ExitCode::from(run_daemon_main(&[]) as u8);
     }
 
     match args[1].as_str() {
+        "--help" | "-h" | "help" => {
+            print_help();
+            ExitCode::SUCCESS
+        }
+        "daemon" => ExitCode::from(run_daemon_main(&args[2..]) as u8),
+        "hold" => ExitCode::from(run_holder_main(&args[2..]) as u8),
         "--phase0-check" => match run_phase0_check() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -172,9 +179,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        other => {
-            eprintln!("unknown Phase 0 command: {other}");
-            ExitCode::from(2)
-        }
+        // Default: daemon flags like --socket, --state-dir, --no-holders, etc.
+        _ => ExitCode::from(run_daemon_main(&args[1..]) as u8),
     }
 }

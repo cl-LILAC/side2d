@@ -5,6 +5,8 @@ edition.workspace = true
 build = "build.rs"
 
 [dependencies]
+libc.workspace = true
+serde_json.workspace = true
 side2-proto.workspace = true
 
 [build-dependencies]

@@ -18,6 +18,7 @@ edition = "2021"
 cc = "1.2"
 ed25519-dalek = { version = "2.1", features = ["pkcs8", "pem", "rand_core"] }
 hex = "0.4"
+libc = "0.2"
 mimalloc = { version = "0.1", default-features = false }
 pem = "3.0"
 pkcs8 = { version = "0.10", features = ["pem", "std"] }
@@ -27,6 +28,7 @@ ring = "0.17"
 rustix = { version = "0.38", features = ["event", "fs", "net", "process", "termios", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1.10", features = ["std"] }
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
@@ -36,6 +38,8 @@ x509-parser = "0.16"
 side2-proto = { path = "crates/side2-proto" }
 side2-crypto = { path = "crates/side2-crypto" }
 side2-vt = { path = "crates/side2-vt" }
+side2-core = { path = "crates/side2-core" }
+side2-net = { path = "crates/side2-net" }
 
 [profile.release]
 lto = "thin"
