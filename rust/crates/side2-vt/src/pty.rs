@@ -164,6 +164,7 @@ pub struct Terminal {
     commands: VecDeque<CommandBlock>,
     input: Vec<u8>,
     last_input: Generation,
+    submitted_agent_message: bool,
     osc_updates: Vec<AgentStatusUpdate>,
     pub summary: TerminalSummary,
     pub created_at_ms: u64,
@@ -348,6 +349,7 @@ impl Terminal {
             commands: VecDeque::new(),
             input: Vec::new(),
             last_input: Generation(0),
+            submitted_agent_message: false,
             osc_updates: Vec::new(),
             summary: TerminalSummary {
                 session_id: id,
@@ -527,6 +529,9 @@ impl Terminal {
         }
 
         self.agent_status.observe_frame(&self.screen);
+        if self.agent_status.status().state != AgentState::Idle {
+            self.submitted_agent_message = false;
+        }
         self.ring.push_back(delta.clone());
         if self.ring.len() > 32 {
             self.ring.pop_front();
@@ -588,7 +593,12 @@ impl Terminal {
     }
 
     pub fn apply_agent_report(&mut self, r: AgentReport) {
+        let prev = self.agent_status.status().state;
         self.agent_status.apply_report(r);
+        let cur = self.agent_status.status().state;
+        if cur != AgentState::Idle || prev != AgentState::Idle {
+            self.submitted_agent_message = false;
+        }
     }
 
     pub fn set_agent_identity(&mut self, harness: &str, ext_id: &str) {
@@ -774,6 +784,68 @@ impl Terminal {
 
     pub fn is_idle(&self) -> bool {
         self.agent_status.status().state == AgentState::Idle
+    }
+
+    pub fn submit_agent(
+        &mut self,
+        req: &side2_proto::AgentSubmit,
+        direct_ok: bool,
+        fg_pid: libc::pid_t,
+        fg_harness: &str,
+        fg_ext_id: &str,
+    ) -> Result<(), Problem> {
+        let refuse = || Problem::invalid("agent is not ready");
+        let status = self.current_agent_status();
+        let Some(fd) = self.master_raw_fd() else {
+            return Err(refuse());
+        };
+        if req.session_id != self.summary.session_id
+            || !self.summary.alive
+            || !crate::valid_agent_text(&req.text)
+            || req.generation != self.summary.generation
+            || self.last_input == self.summary.generation
+            || self.submitted_agent_message
+            || !self.input.is_empty()
+            || self.sink.render_held
+            || status.state != AgentState::Idle
+            || status.harness != req.harness
+            || crate::question_pending(status)
+            || (!status.external_session_id.is_empty()
+                && status.external_session_id != req.external_session_id)
+            || !self.vt.bracketed_paste_enabled()
+            || !crate::empty_agent_prompt(&self.screen, &req.harness, true)
+        {
+            return Err(refuse());
+        }
+        if fg_pid != self.pid
+            || fg_harness != req.harness
+            || (!fg_ext_id.is_empty() && fg_ext_id != req.external_session_id)
+        {
+            return Err(refuse());
+        }
+        let mut pending: libc::c_int = 0;
+        let fg_pgrp = unsafe { libc::tcgetpgrp(fd) };
+        let fion_rc = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut pending) };
+        if !direct_ok || fg_pgrp != self.pid || fion_rc != 0 || pending != 0 {
+            return Err(refuse());
+        }
+        let payload = format!("\x1b[200~{}\x1b[201~\r", req.text);
+        let n = unsafe {
+            libc::write(
+                fd,
+                payload.as_ptr().cast::<c_void>(),
+                payload.len(),
+            )
+        };
+        if n <= 0 {
+            return Err(refuse());
+        }
+        self.submitted_agent_message = true;
+        self.last_activity_ms = wall_now_ms();
+        if (n as usize) != payload.len() {
+            return Err(Problem::io("partial agent submission"));
+        }
+        Ok(())
     }
 }
 

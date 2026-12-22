@@ -11,15 +11,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rustix::event::epoll;
-use side2_core::{lock_file, private_directory, self_exe_path};
+use side2_core::{direct_agent, lock_file, private_directory, probe_foreground_agent, self_exe_path};
 use side2_proto::{
-    decode, encode, payload_size, Ack, AgentReport, AgentState, AgentStatusUpdate, DaemonId,
-    ErrorCode, ErrorResponse, Generation, Message, Packet, Problem, RequestId, ScrollbackRows,
-    ServerCapabilities, SessionId, TerminalAttach, TerminalBlocks, TerminalBlocksRead,
-    TerminalClose, TerminalCreate, TerminalExited, TerminalFrame, TerminalInputBytes,
-    TerminalKeyEvent, TerminalList, TerminalListing, TerminalPaste, TerminalResize,
-    TerminalScrollbackRead, TerminalSessionRegister, TerminalSignal, TerminalSummary, WireBytes,
-    WIRE_CAP_AGENT_PROMPT_V2, WIRE_CAP_AGENT_SUBMIT,
+    decode, encode, payload_size, Ack, AgentReport, AgentState, AgentStatusUpdate, AgentSubmit,
+    DaemonId, ErrorCode, ErrorResponse, Generation, Message, Packet, Problem, RequestId,
+    ScrollbackRows, ServerCapabilities, SessionId, TerminalAttach, TerminalBlocks,
+    TerminalBlocksRead, TerminalClose, TerminalCreate, TerminalExited, TerminalFrame,
+    TerminalInputBytes, TerminalKeyEvent, TerminalList, TerminalListing, TerminalPaste,
+    TerminalResize, TerminalScrollbackRead, TerminalSessionRegister, TerminalSignal,
+    TerminalSummary, WireBytes, WIRE_CAP_AGENT_PROMPT_V2, WIRE_CAP_AGENT_SUBMIT,
 };
 use side2_vt::{steady_now_ms, wall_now_ms, Terminal};
 
@@ -421,6 +421,20 @@ impl HolderServer {
                 Ok(Message::TerminalFrame(
                     self.term.attach(m.last_seen_generation),
                 ))
+            }
+            Message::AgentSubmit(m) => {
+                if self.dirty && !self.term.is_render_held(steady_now_ms()) {
+                    self.publish_term(false);
+                }
+                if self.dirty {
+                    Err(Problem::invalid("pending terminal update"))
+                } else {
+                    let fg = probe_foreground_agent(self.term.master_raw_fd(), self.term.pid);
+                    let direct = direct_agent(self.term.pid, &m.harness);
+                    self.term
+                        .submit_agent(&m, direct, fg.pid, &fg.harness, &fg.external_session_id)
+                        .map(|_| Message::Ack(Ack {}))
+                }
             }
             Message::TerminalInputBytes(m) => self
                 .term
@@ -896,10 +910,11 @@ pub fn run_holder_main(args: &[String]) -> i32 {
 pub struct PumpResult {
     pub frame_updated: bool,
     pub agent_updated: bool,
+    pub agent_updates: Vec<AgentStatusUpdate>,
     pub eof: bool,
     pub signals: Vec<TerminalSignal>,
     pub exited: Option<TerminalExited>,
-    pub rpc_replies: Vec<(RawFd, RequestId, Message)>,
+    pub rpc_replies: Vec<(RawFd, RequestId, Option<u64>, Message)>,
 }
 
 #[derive(Debug, Clone)]
@@ -909,6 +924,7 @@ pub struct PendingRpc {
     pub req: Message,
     pub client_fd: RawFd,
     pub client_req_id: RequestId,
+    pub mcp_read_key: Option<u64>,
 }
 
 pub struct HeldTerminal {
@@ -1479,6 +1495,7 @@ impl HeldTerminal {
         retry_on_io: bool,
         client_fd: RawFd,
         client_req_id: RequestId,
+        mcp_read_key: Option<u64>,
     ) -> Result<(), Problem> {
         if self.conn.is_none() {
             return Err(Problem::io("holder disconnected"));
@@ -1513,6 +1530,7 @@ impl HeldTerminal {
                 req,
                 client_fd,
                 client_req_id,
+                mcp_read_key,
             },
         );
         match self.enqueue_frame(encoded) {
@@ -1533,7 +1551,7 @@ impl HeldTerminal {
         &mut self,
         code: ErrorCode,
         msg: &str,
-    ) -> Vec<(RawFd, RequestId, Message)> {
+    ) -> Vec<(RawFd, RequestId, Option<u64>, Message)> {
         let doomed = std::mem::take(&mut self.pending_rpcs);
         doomed
             .into_values()
@@ -1541,6 +1559,7 @@ impl HeldTerminal {
                 (
                     p.client_fd,
                     p.client_req_id,
+                    p.mcp_read_key,
                     Message::ErrorResponse(ErrorResponse {
                         code,
                         message: msg.to_string(),
@@ -1550,7 +1569,7 @@ impl HeldTerminal {
             .collect()
     }
 
-    pub fn expire_rpcs(&mut self, now_ms: u64) -> Vec<(RawFd, RequestId, Message)> {
+    pub fn expire_rpcs(&mut self, now_ms: u64) -> Vec<(RawFd, RequestId, Option<u64>, Message)> {
         let expired_ids: Vec<u64> = self
             .pending_rpcs
             .iter()
@@ -1563,6 +1582,7 @@ impl HeldTerminal {
                 out.push((
                     p.client_fd,
                     p.client_req_id,
+                    p.mcp_read_key,
                     Message::ErrorResponse(ErrorResponse {
                         code: ErrorCode::Io,
                         message: "holder rpc timeout".into(),
@@ -1573,7 +1593,10 @@ impl HeldTerminal {
         out
     }
 
-    pub fn replay_pending_rpcs(&mut self, now_ms: u64) -> Vec<(RawFd, RequestId, Message)> {
+    pub fn replay_pending_rpcs(
+        &mut self,
+        now_ms: u64,
+    ) -> Vec<(RawFd, RequestId, Option<u64>, Message)> {
         if self.pending_rpcs.is_empty() {
             return Vec::new();
         }
@@ -1584,6 +1607,7 @@ impl HeldTerminal {
                 immediate.push((
                     p.client_fd,
                     p.client_req_id,
+                    p.mcp_read_key,
                     Message::ErrorResponse(ErrorResponse {
                         code: ErrorCode::Io,
                         message: "holder rpc timeout".into(),
@@ -1595,6 +1619,7 @@ impl HeldTerminal {
                 immediate.push((
                     p.client_fd,
                     p.client_req_id,
+                    p.mcp_read_key,
                     Message::ErrorResponse(ErrorResponse {
                         code: ErrorCode::Io,
                         message: "holder disconnected".into(),
@@ -1613,6 +1638,7 @@ impl HeldTerminal {
                     immediate.push((
                         p.client_fd,
                         p.client_req_id,
+                        p.mcp_read_key,
                         Message::ErrorResponse(ErrorResponse {
                             code: e.code,
                             message: e.message,
@@ -1628,6 +1654,7 @@ impl HeldTerminal {
                     immediate.push((
                         failed.client_fd,
                         failed.client_req_id,
+                        failed.mcp_read_key,
                         Message::ErrorResponse(ErrorResponse {
                             code: e.code,
                             message: e.message,
@@ -1752,6 +1779,36 @@ impl HeldTerminal {
         }))
     }
 
+    pub fn supports_submit(&self) -> bool {
+        self.local.is_some() || (self.holder_capabilities & WIRE_CAP_AGENT_SUBMIT) != 0
+    }
+
+    pub fn supports_prompt_v2(&self) -> bool {
+        self.local.is_some() || (self.holder_capabilities & WIRE_CAP_AGENT_PROMPT_V2) != 0
+    }
+
+    pub fn submit_local_agent(&mut self, req: &AgentSubmit) -> Result<(), Problem> {
+        let Some(local) = &mut self.local else {
+            return Err(Problem::invalid("not a local terminal"));
+        };
+        let fg = probe_foreground_agent(local.master_raw_fd(), local.pid);
+        let direct = direct_agent(local.pid, &req.harness);
+        local.submit_agent(req, direct, fg.pid, &fg.harness, &fg.external_session_id)?;
+        self.last_activity_ms = local.last_activity_ms;
+        Ok(())
+    }
+
+    pub fn submit_held_agent(&mut self, req: &AgentSubmit) -> Result<(), Problem> {
+        if self.local.is_some() {
+            return self.submit_local_agent(req);
+        }
+        match self.sync_rpc(Message::AgentSubmit(req.clone()), steady_now_ms() + 2500)? {
+            Message::Ack(_) => Ok(()),
+            Message::ErrorResponse(e) => Err(Problem::new(e.code, e.message)),
+            _ => Err(Problem::io("unexpected agent submit reply")),
+        }
+    }
+
     pub fn close_holder(&mut self) {
         if self.local.is_some() {
             return;
@@ -1819,7 +1876,8 @@ impl HeldTerminal {
                     self.summary.rows = r.rows;
                 }
             }
-            res.rpc_replies.push((p.client_fd, p.client_req_id, pkt.message));
+            res.rpc_replies
+                .push((p.client_fd, p.client_req_id, p.mcp_read_key, pkt.message));
         }
     }
 
@@ -1856,8 +1914,9 @@ impl HeldTerminal {
             }
             Message::AgentStatusUpdate(st) => {
                 if st != self.agent_status {
-                    self.agent_status = st;
+                    self.agent_status = st.clone();
                     res.agent_updated = true;
+                    res.agent_updates.push(st);
                 }
             }
             Message::TerminalExited(ex) => {
@@ -1923,9 +1982,16 @@ impl HeldTerminal {
                 }
                 res.signals = local.take_signals();
                 let osc = local.take_osc_updates();
-                if !osc.is_empty() || local.take_agent_status_changed() {
+                let changed = local.take_agent_status_changed();
+                if !osc.is_empty() || changed {
                     self.agent_status = local.current_agent_status().clone();
                     res.agent_updated = true;
+                    for u in osc {
+                        res.agent_updates.push(u);
+                    }
+                    if changed && res.agent_updates.last() != Some(&self.agent_status) {
+                        res.agent_updates.push(self.agent_status.clone());
+                    }
                 }
             }
             if eof {

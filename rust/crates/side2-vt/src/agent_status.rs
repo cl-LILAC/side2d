@@ -978,3 +978,114 @@ impl AgentStatusTracker {
         std::mem::replace(&mut self.dirty, false)
     }
 }
+
+/// One literal line. No terminal controls, command prefixes, keyboard escapes,
+/// directional overrides, or secondary lines inside a submit operation.
+pub fn valid_agent_text(text: &str) -> bool {
+    if text.is_empty() || text.len() > 2048 {
+        return false;
+    }
+    let first = text.as_bytes()[0];
+    if first < 128 && !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if cp < 32
+            || (0x7f..=0xa0).contains(&cp)
+            || cp == 0x1680
+            || (0x2000..=0x200f).contains(&cp)
+            || (0x2028..=0x202f).contains(&cp)
+            || (0x205f..=0x206f).contains(&cp)
+            || cp == 0x3000
+            || cp == 0xfeff
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn empty_agent_prompt(frame: &TerminalFrame, harness: &str, prompt_v2: bool) -> bool {
+    if !frame.is_full_snapshot
+        || !frame.cursor.visible
+        || frame.changed.len() != frame.rows as usize
+        || frame.cursor.y >= frame.rows
+        || frame.cursor.x > 2
+        || frame.cursor.x >= frame.cols
+    {
+        return false;
+    }
+    for (i, row) in frame.changed.iter().enumerate() {
+        if row.y as usize != i || row.cells.len() != frame.cols as usize {
+            return false;
+        }
+    }
+    let lines = frame_plain_lines(frame);
+    let y = frame.cursor.y as usize;
+    let padded = lines.len().saturating_sub(y) > 6;
+    let nbsp = harness == "claude" && lines[y] == "❯\u{00a0}";
+    if padded || nbsp {
+        if !prompt_v2
+            || frame.cursor.x != 2
+            || y == 0
+            || y + 1 >= lines.len()
+            || !is_horizontal_rule(&lines[y - 1])
+            || !is_horizontal_rule(&lines[y + 1])
+        {
+            return false;
+        }
+        if padded {
+            let footer = &lines[y + 2];
+            if harness != "agy"
+                || lines[y] != ">"
+                || !(footer == "? for shortcuts" || footer.starts_with("? for shortcuts  "))
+                || lines[y + 3..].iter().any(|r| !r.is_empty())
+            {
+                return false;
+            }
+        }
+        let mut visible = AgentStatusTracker::new(frame.session_id);
+        visible.set_identity(harness, "");
+        visible.observe_screen(&lines);
+        if visible.status().state != AgentState::Idle {
+            return false;
+        }
+    }
+    let prompt = lines[y].trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+    let empty = (harness == "codex"
+        && (prompt == "›" || prompt == "› Ask Codex to do anything"))
+        || (harness == "claude" && (prompt == "❯" || nbsp))
+        || (harness == "agy" && prompt == ">");
+    if !empty {
+        return false;
+    }
+    let mut upper_rule = false;
+    for i in y.saturating_sub(6)..lines.len() {
+        let line = lines[i].trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        if i < y && is_horizontal_rule(line) {
+            upper_rule = true;
+        }
+        if contains_ci(line, "esc to interrupt")
+            || contains_ci(line, "esc to cancel")
+            || contains_ci(line, "tab to queue")
+            || contains_ci(line, "pasted content")
+            || contains_ci(line, "queued follow-up")
+        {
+            return false;
+        }
+    }
+    if !upper_rule
+        || y == 0
+        || !is_horizontal_rule(lines[y - 1].trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n')))
+    {
+        return false;
+    }
+    for i in (y + 1)..lines.len() {
+        let line = lines[i].trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        if !line.is_empty() {
+            return is_horizontal_rule(line);
+        }
+    }
+    false
+}

@@ -15,38 +15,58 @@ use std::sync::mpsc;
 
 use rand::RngCore;
 use rustix::event::epoll;
+use serde_json::{json, Value};
 use side2_core::{
-    default_socket, default_state, fetch_image, flatten_split_nodes, init_log_from_env,
-    load_dead_timestamps, log_info, parse_auto_close_mode, parse_log_format, parse_log_level,
-    parse_ttl_seconds, plan_reap_sweep, read_config_file, read_config_manifest,
-    reconcile_dead_timestamps, save_dead_timestamps, set_log_format, set_log_level,
-    write_config_file, ReapCandidate, ReapConfig, ReapPaneAction, WorkspaceStore,
+    authorize_message, default_socket, default_state, direct_agent, fetch_image, find_transcript,
+    flatten_split_nodes, has_scopes, holder_pty_child, init_log_from_env, load_agent_profiles,
+    load_dead_timestamps, load_terminal_timestamps, log_info, parse_auto_close_mode,
+    parse_log_format, parse_log_level, parse_reboot_recovery_mode, parse_reboot_recovery_uint,
+    parse_ttl_seconds, plan_reap_sweep, probe_foreground_agent, read_config_file,
+    read_config_manifest, reconcile_dead_timestamps, reconcile_terminal_timestamps,
+    save_dead_timestamps, save_terminal_timestamps, set_log_format, set_log_level,
+    store_image_upload, tail_transcript, workspace_path, write_config_file, AgentDirectory,
+    AgentLedger, AgentProfile, AuditEntry, AuditLog, AuthStore, CallerContext, ForegroundAgent,
+    OpKind, PendingSessionRecovery, ReapCandidate, ReapConfig, ReapPaneAction,
+    RebootRecoveryConfig, Scope, SessionRecoveryRecord, TerminalTimestamps, TranscriptWatcher,
+    WorkspaceStore,
 };
 use side2_proto::{
-    decode, encode, pack_frame, payload_size, valid_utf8, Ack, AgentState, AgentStatusListing,
-    AgentStatusUpdate, BufferListing, ConfigChanged, DaemonId, ErrorCode, ErrorResponse,
-    EventSeqMarker, Generation, LayoutUpdated, Message, Packet, PaneKind, Pong, Problem,
-    PromptListing, PromptV2Listing, RequestId, ServerCapabilities, SessionId, SignalKind,
-    SplitNode, TabUpdate, TabUpdateIfRevision, TerminalCreate, TerminalCreated, TerminalExited,
-    TerminalLifecycleEvent, TerminalLifecycleKind, TerminalListing, TerminalSessionRegister,
+    decode, downgrade_prompt_v1, downgrade_result_v1, encode, pack_frame, payload_size, valid_utf8,
+    Ack, AgentState, AgentStatusListing, AgentStatusUpdate, AgentTurnReport, BufferListing,
+    ConfigChanged, DaemonId, ErrorCode, ErrorResponse, EventSeqMarker, Generation, KeepSpec,
+    LayoutUpdated, McpNotification, Message, Packet, PaneKind, Pong, Problem, PromptV2Result,
+    RequestId, ServerCapabilities, SessionId, SignalKind, SpaceCreate, SpaceId, SplitNode,
+    TabCreate, TabId, TabUpdate, TabUpdateIfRevision, TerminalBlocksRead, TerminalCreate,
+    TerminalCreated, TerminalExited, TerminalLifecycleEvent, TerminalLifecycleKind,
+    TerminalListing, TerminalRename, TerminalScrollbackRead, TerminalSessionRegister,
     TerminalStatusUpdate, TerminalSummary, TranscriptPath, Welcome, WorkspaceStateUpdated,
-    CONFIG_SERVER_REVISION, LIFECYCLE_SERVER_REVISION, PROTOCOL_VERSION, WIRE_CAP_COMPACT_FRAMES,
-    WIRE_CAP_EVENT_REPLAY, WIRE_CAP_HEARTBEAT, WIRE_CAP_IMAGE_FETCH, WIRE_CAP_LIFECYCLE_EVENTS,
-    WIRE_CAP_PROMPT_V2, WIRE_CAP_TAB_UPDATE_IF_REVISION, WIRE_CAP_TERMINAL_RENAME,
-    WIRE_CAP_TERMINAL_SEND_SIGNAL, WIRE_CAP_WORKSPACE_EDITS,
+    CONFIG_SERVER_REVISION, LIFECYCLE_SERVER_REVISION, PROTOCOL_VERSION, WIRE_CAP_AGENT_V1,
+    WIRE_CAP_COMPACT_FRAMES, WIRE_CAP_EVENT_REPLAY, WIRE_CAP_HEARTBEAT, WIRE_CAP_IMAGE_FETCH,
+    WIRE_CAP_IMAGE_UPLOAD, WIRE_CAP_LIFECYCLE_EVENTS, WIRE_CAP_PROMPT_V2,
+    WIRE_CAP_TAB_UPDATE_IF_REVISION, WIRE_CAP_TERMINAL_RENAME, WIRE_CAP_TERMINAL_SEND_SIGNAL,
+    WIRE_CAP_TRANSCRIPT_PUSH, WIRE_CAP_WORKSPACE_EDITS,
 };
-use side2_vt::{steady_now_ms, wall_now_ms, Terminal};
+use side2_vt::{
+    empty_agent_prompt, frame_plain_lines, question_pending, steady_now_ms, visible_agent_harness,
+    wall_now_ms, Terminal,
+};
 
 use crate::holder::{HeldTerminal, PumpResult};
+use crate::mcp::{
+    mcp_error, mcp_resources_list, mcp_response, mcp_tool_error, mcp_tool_result, mcp_tools_list,
+    parse_prompt_v2_opened, row_text, McpReadStep, McpState, PendingPrompt, PendingTerminalRead,
+};
 use crate::unix_io::{
     accept_unix_nonblock, bind_unix_listener, create_eventfd, create_signalfd, drain_eventfd,
     read_signalfd, signal_eventfd, Epoll,
 };
+use crate::ws_v2::{WsV2Config, WsV2State, WS_V2_TRANSCRIPT_COOKIE};
 
 const QUEUE_LIMIT: usize = 24 * 1024 * 1024;
 const MAX_EVENT_RING: usize = 512;
 const SUPPORTED_WIRE_CAPS: u64 = WIRE_CAP_COMPACT_FRAMES
     | WIRE_CAP_EVENT_REPLAY
+    | WIRE_CAP_TRANSCRIPT_PUSH
     | WIRE_CAP_HEARTBEAT
     | WIRE_CAP_IMAGE_FETCH
     | WIRE_CAP_TERMINAL_RENAME
@@ -54,7 +74,9 @@ const SUPPORTED_WIRE_CAPS: u64 = WIRE_CAP_COMPACT_FRAMES
     | WIRE_CAP_TAB_UPDATE_IF_REVISION
     | WIRE_CAP_TERMINAL_SEND_SIGNAL
     | WIRE_CAP_WORKSPACE_EDITS
-    | WIRE_CAP_PROMPT_V2;
+    | WIRE_CAP_IMAGE_UPLOAD
+    | WIRE_CAP_PROMPT_V2
+    | WIRE_CAP_AGENT_V1;
 
 pub struct DaemonConfig {
     pub socket_path: PathBuf,
@@ -62,6 +84,9 @@ pub struct DaemonConfig {
     pub use_holders: bool,
     pub allow_mcp_terminal_read: bool,
     pub reap: ReapConfig,
+    pub ws_v2: WsV2Config,
+    pub disable_ws_unix: bool,
+    pub reboot: RebootRecoveryConfig,
 }
 
 impl Default for DaemonConfig {
@@ -88,18 +113,40 @@ impl Default for DaemonConfig {
                 reap.auto_close_grace_s = s;
             }
         }
+        let mut reboot = RebootRecoveryConfig::default();
+        if let Ok(v) = std::env::var("SIDE2_REBOOT_RECOVERY") {
+            if let Ok(m) = parse_reboot_recovery_mode(&v, "SIDE2_REBOOT_RECOVERY") {
+                reboot.mode = m;
+            }
+        }
+        if let Ok(v) = std::env::var("SIDE2_REBOOT_RECOVERY_STAGGER_MS") {
+            if let Ok(n) = parse_reboot_recovery_uint(&v, "SIDE2_REBOOT_RECOVERY_STAGGER_MS") {
+                reboot.stagger_ms = n;
+            }
+        }
+        if let Ok(v) = std::env::var("SIDE2_REBOOT_RECOVERY_MAX") {
+            if let Ok(n) = parse_reboot_recovery_uint(&v, "SIDE2_REBOOT_RECOVERY_MAX") {
+                reboot.max_auto = n as usize;
+            }
+        }
         Self {
             socket_path: default_socket(),
             state_dir: default_state(),
             use_holders,
             allow_mcp_terminal_read: false,
             reap,
+            ws_v2: WsV2Config::default(),
+            disable_ws_unix: false,
+            reboot,
         }
     }
 }
 
 struct Client {
     _socket: OwnedFd,
+    cookie: u64,
+    caller: CallerContext,
+    bound_session_id: SessionId,
     ready: bool,
     bridge: bool,
     config_capable: bool,
@@ -118,9 +165,12 @@ struct Client {
 }
 
 impl Client {
-    fn new(socket: OwnedFd) -> Self {
+    fn new(socket: OwnedFd, cookie: u64) -> Self {
         Self {
             _socket: socket,
+            cookie,
+            caller: CallerContext::default(),
+            bound_session_id: SessionId(0),
             ready: false,
             bridge: false,
             config_capable: false,
@@ -140,52 +190,136 @@ impl Client {
     }
 }
 
-struct PendingHolder {
+pub(crate) struct PendingHolder {
+    pub(crate) sock_path: PathBuf,
+    pub(crate) error: String,
+    pub(crate) next_retry_ms: u64,
+    pub(crate) in_flight: bool,
+}
+
+pub(crate) struct PendingWsTranscriptLookup {
+    pub(crate) client_fd: RawFd,
+    pub(crate) client_id: u64,
+    pub(crate) req_id: Value,
+    pub(crate) sid: SessionId,
+    pub(crate) harness: String,
+    pub(crate) from_epoch: u64,
+    pub(crate) from_cursor: u64,
+    pub(crate) limit: usize,
+}
+
+struct LaunchResult {
+    sid: SessionId,
+    cwd: String,
     sock_path: PathBuf,
-    next_retry_ms: u64,
+    client_fd: RawFd,
+    client_cookie: u64,
+    req_id: RequestId,
+    terminal: Result<HeldTerminal, Problem>,
 }
 
 struct ReconnectResult {
     sid: SessionId,
     terminal: Option<HeldTerminal>,
+    reason: String,
     gone: bool,
+    from_late: bool,
 }
 
 #[derive(Default)]
-struct AgentProbeState {
-    previous_state: AgentState,
-    has_published: bool,
-    published_state: AgentState,
-    published_source: String,
-    published_detail: String,
+pub(crate) struct AgentProbeState {
+    pub(crate) previous_state: AgentState,
+    pub(crate) has_published: bool,
+    pub(crate) published_state: AgentState,
+    pub(crate) published_source: String,
+    pub(crate) published_detail: String,
+    pub(crate) published_harness: String,
+    pub(crate) published_external_id: String,
+    pub(crate) launch_cwd: String,
+    pub(crate) created_ms: u64,
+    pub(crate) process: ForegroundAgent,
+    pub(crate) direct: bool,
+    pub(crate) screen_harness: String,
+    pub(crate) discovered_harness: String,
+    pub(crate) discovered_external_id: String,
+    pub(crate) next_probe_ms: u64,
+    pub(crate) next_lookup_ms: u64,
+}
+
+fn random_hex_16() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn local_hostname() -> String {
+    let mut buf = [0u8; 256];
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len() - 1) } == 0 {
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    "local".to_string()
 }
 
 pub struct DaemonServer {
-    id: DaemonId,
-    socket_path: PathBuf,
-    state_dir: PathBuf,
-    use_holders: bool,
+    pub(crate) id: DaemonId,
+    pub(crate) boot_id: String,
+    pub(crate) local_host: String,
+    pub(crate) agent_issuer: String,
+    pub(crate) socket_path: PathBuf,
+    pub(crate) state_dir: PathBuf,
+    pub(crate) use_holders: bool,
     reap: ReapConfig,
-    store: WorkspaceStore,
-    ep: Epoll,
+    pub(crate) store: WorkspaceStore,
+    pub(crate) auth: AuthStore,
+    pub(crate) audit: AuditLog,
+    pub(crate) mcp: McpState,
+    pub(crate) transcript_watcher: TranscriptWatcher,
+    pub(crate) session_timestamps: BTreeMap<SessionId, TerminalTimestamps>,
+    pub(crate) ws_v2: WsV2State,
+    pub(crate) agent_dir: AgentDirectory,
+    pub(crate) agent_profiles: BTreeMap<String, AgentProfile>,
+    pub(crate) agent_ledger: Option<AgentLedger>,
+    pub(crate) reboot_cfg: RebootRecoveryConfig,
+    pub(crate) pending_recoveries: Vec<PendingSessionRecovery>,
+    pub(crate) recovered_sessions: Vec<SessionRecoveryRecord>,
+    pub(crate) failed_recoveries: Vec<SessionRecoveryRecord>,
+    pub(crate) next_recovery_ms: u64,
+    pub(crate) auto_recovered_count: usize,
+    pub(crate) pending_ws_transcript_lookups: Vec<PendingWsTranscriptLookup>,
+    pub(crate) ep: Epoll,
     signals: OwnedFd,
     listener: OwnedFd,
     wakeup_efd: OwnedFd,
     reconnect_tx: mpsc::Sender<ReconnectResult>,
     reconnect_rx: mpsc::Receiver<ReconnectResult>,
+    launch_tx: mpsc::Sender<LaunchResult>,
+    launch_rx: mpsc::Receiver<LaunchResult>,
     reconnecting: BTreeSet<SessionId>,
     reconnect_queue: VecDeque<SessionId>,
     running: bool,
+    next_client_cookie: u64,
     clients: BTreeMap<RawFd, Client>,
-    terminals: BTreeMap<SessionId, HeldTerminal>,
+    pub(crate) terminals: BTreeMap<SessionId, HeldTerminal>,
     masters: BTreeMap<RawFd, SessionId>,
-    late_holders: BTreeMap<SessionId, PendingHolder>,
-    probes: BTreeMap<SessionId, AgentProbeState>,
+    pub(crate) late_holders: BTreeMap<SessionId, PendingHolder>,
+    pub(crate) probes: BTreeMap<SessionId, AgentProbeState>,
     dead_since_ms: BTreeMap<SessionId, u64>,
     exited_local: BTreeMap<SessionId, TerminalExited>,
     next_event_seq: u64,
     event_ring: VecDeque<(u64, Message)>,
     last_reap_ms: u64,
+    last_probe_ms: u64,
 }
 
 impl DaemonServer {
@@ -209,10 +343,17 @@ impl DaemonServer {
         let wakeup_efd = create_eventfd()?;
         let ep = Epoll::new()?;
         let store = WorkspaceStore::open(&abs_state)?;
+        let auth = AuthStore::open(&abs_state)?;
+        let audit = AuditLog::new(&abs_state, 0);
+        let transcript_watcher = TranscriptWatcher::new();
+        let session_timestamps = load_terminal_timestamps(&abs_state);
         let listener = bind_unix_listener(&abs_socket, 64)?;
         ep.add(listener.as_raw_fd(), epoll::EventFlags::IN)?;
         ep.add(signals.as_raw_fd(), epoll::EventFlags::IN)?;
         ep.add(wakeup_efd.as_raw_fd(), epoll::EventFlags::IN)?;
+        if let Some(tfd) = transcript_watcher.raw_fd() {
+            ep.add(tfd, epoll::EventFlags::IN)?;
+        }
 
         let mut id_bytes = [0u8; 8];
         rand::rngs::OsRng.fill_bytes(&mut id_bytes);
@@ -221,24 +362,83 @@ impl DaemonServer {
             did = 1;
         }
 
+        let mut ws_cfg = cfg.ws_v2;
+        if cfg.disable_ws_unix {
+            ws_cfg.ws_unix_path = None;
+        } else if ws_cfg.ws_unix_path.is_none() {
+            if let Some(parent) = abs_socket.parent() {
+                ws_cfg.ws_unix_path = Some(parent.join("ws.sock"));
+            }
+        }
+        // Env opt-in SIDE2_WS_V2_TLS_* activates ONLY when --ws-v2-listen is set.
+        if !ws_cfg.tcp_listen_addr.is_empty() && ws_cfg.tls_listen_addr.is_empty() {
+            if let Ok(addr) = std::env::var("SIDE2_WS_V2_TLS_LISTEN") {
+                if !addr.is_empty() {
+                    ws_cfg.tls_listen_addr = addr;
+                    if ws_cfg.tls_cert_path.as_os_str().is_empty() {
+                        if let Ok(c) = std::env::var("SIDE2_WS_V2_TLS_CERT") {
+                            ws_cfg.tls_cert_path = PathBuf::from(c);
+                        }
+                    }
+                    if ws_cfg.tls_key_path.as_os_str().is_empty() {
+                        if let Ok(k) = std::env::var("SIDE2_WS_V2_TLS_KEY") {
+                            ws_cfg.tls_key_path = PathBuf::from(k);
+                        }
+                    }
+                }
+            }
+        }
+
+        let ws_v2 = WsV2State::new(&ep, &ws_cfg)?;
+        let boot_id = random_hex_16();
+        let agent_issuer = random_hex_16();
+        let local_host = local_hostname();
+        let mut agent_dir = AgentDirectory::new(ws_v2.epoch);
+        agent_dir.workspace(store.workspace());
+        let agent_profiles = load_agent_profiles(&abs_state).unwrap_or_default();
+        let agent_ledger = AgentLedger::open(&abs_state).ok();
+
         let (reconnect_tx, reconnect_rx) = mpsc::channel();
+        let (launch_tx, launch_rx) = mpsc::channel();
         let dead_since_ms = load_dead_timestamps(&abs_state);
         let mut srv = Self {
             id: DaemonId(did),
+            boot_id,
+            local_host,
+            agent_issuer,
             socket_path: abs_socket,
             state_dir: abs_state,
             use_holders: cfg.use_holders,
             reap: cfg.reap,
             store,
+            auth,
+            audit,
+            mcp: McpState::new(cfg.allow_mcp_terminal_read),
+            transcript_watcher,
+            session_timestamps,
+            ws_v2,
+            agent_dir,
+            agent_profiles,
+            agent_ledger,
+            reboot_cfg: cfg.reboot,
+            pending_recoveries: Vec::new(),
+            recovered_sessions: Vec::new(),
+            failed_recoveries: Vec::new(),
+            next_recovery_ms: 0,
+            auto_recovered_count: 0,
+            pending_ws_transcript_lookups: Vec::new(),
             ep,
             signals,
             listener,
             wakeup_efd,
             reconnect_tx,
             reconnect_rx,
+            launch_tx,
+            launch_rx,
             reconnecting: BTreeSet::new(),
             reconnect_queue: VecDeque::new(),
             running: true,
+            next_client_cookie: 1,
             clients: BTreeMap::new(),
             terminals: BTreeMap::new(),
             masters: BTreeMap::new(),
@@ -249,9 +449,15 @@ impl DaemonServer {
             next_event_seq: 0,
             event_ring: VecDeque::new(),
             last_reap_ms: 0,
+            last_probe_ms: 0,
         };
         srv.recover_holders();
         srv.reconcile_dead();
+        srv.init_reboot_recovery();
+        let keep_ids: BTreeSet<SessionId> = srv.terminals.keys().copied().collect();
+        if reconcile_terminal_timestamps(&mut srv.session_timestamps, &keep_ids) {
+            save_terminal_timestamps(&srv.state_dir, &srv.session_timestamps);
+        }
         log_info(
             "server",
             &format!(
@@ -264,7 +470,7 @@ impl DaemonServer {
         Ok(srv)
     }
 
-    fn holders_dir(&self) -> PathBuf {
+    pub(crate) fn holders_dir(&self) -> PathBuf {
         self.state_dir.join("holders")
     }
 
@@ -296,7 +502,7 @@ impl DaemonServer {
         }
     }
 
-    fn enqueue_to(&mut self, fd: RawFd, blob: Rc<Vec<u8>>) {
+    pub(crate) fn enqueue_to(&mut self, fd: RawFd, blob: Rc<Vec<u8>>) {
         let Some(c) = self.clients.get_mut(&fd) else {
             return;
         };
@@ -322,7 +528,7 @@ impl DaemonServer {
         )
     }
 
-    fn emit(&mut self, msg: Message, attached_filter: Option<SessionId>) {
+    pub(crate) fn emit(&mut self, msg: Message, attached_filter: Option<SessionId>) {
         let mut seq = 0u64;
         if Self::should_replay_event(&msg) {
             self.next_event_seq += 1;
@@ -331,6 +537,10 @@ impl DaemonServer {
             while self.event_ring.len() > MAX_EVENT_RING {
                 self.event_ring.pop_front();
             }
+            let ws_seq = self.ws_v2.record_event(msg.clone());
+            self.ws_v2
+                .broadcast_event(&self.ep, ws_seq, &msg, &self.local_host);
+            self.agent_dir.event(&msg);
         }
         let Ok(raw) = encode(&Packet {
             request_id: RequestId(0),
@@ -351,6 +561,8 @@ impl DaemonServer {
         };
         let is_lifecycle = matches!(msg, Message::TerminalLifecycleEvent(_));
         let is_config = matches!(msg, Message::ConfigChanged(_));
+        let is_prompt_v2 = matches!(msg, Message::PromptV2Opened(_) | Message::PromptV2Result(_));
+        let is_prompt_v1 = matches!(msg, Message::PromptOpened(_) | Message::PromptResult(_));
 
         let fds: Vec<RawFd> = self.clients.keys().copied().collect();
         for fd in fds {
@@ -363,6 +575,10 @@ impl DaemonServer {
                 } else if is_lifecycle && (c.capabilities & WIRE_CAP_LIFECYCLE_EVENTS) == 0 {
                     false
                 } else if is_config && !c.config_capable {
+                    false
+                } else if is_prompt_v2 && (c.capabilities & WIRE_CAP_PROMPT_V2) == 0 {
+                    false
+                } else if is_prompt_v1 && (c.capabilities & WIRE_CAP_PROMPT_V2) != 0 {
                     false
                 } else if let Some(sid) = attached_filter {
                     c.attached.contains(&sid)
@@ -525,7 +741,11 @@ impl DaemonServer {
         }
     }
 
-    fn notify_frame(&mut self, sid: SessionId) {
+    pub(crate) fn notify_frame(&mut self, sid: SessionId) {
+        if let Some(frame) = self.terminals.get(&sid).map(|t| t.attach(Generation(0))) {
+            self.ws_v2
+                .broadcast_terminal_frame(&self.ep, sid, &frame, &self.local_host);
+        }
         let targets: Vec<(RawFd, bool)> = self
             .clients
             .iter()
@@ -542,17 +762,157 @@ impl DaemonServer {
         }
     }
 
-    fn publish_agent(&mut self, sid: SessionId, only_if_changed: bool) -> Option<AgentStatusUpdate> {
-        let (ag, alive, exit_status, old_unread, old_attention) = {
+    pub(crate) fn resolved_status(&mut self, sid: SessionId) -> Option<AgentStatusUpdate> {
+        let base = self.terminals.get(&sid)?.current_agent_status().clone();
+        self.resolved_status_with_override(sid, base)
+    }
+
+    fn resolved_status_with_override(
+        &mut self,
+        sid: SessionId,
+        mut ag: AgentStatusUpdate,
+    ) -> Option<AgentStatusUpdate> {
+        let (is_held, alive, master_fd, local_pid, screen_lines) = {
             let t = self.terminals.get(&sid)?;
             (
-                t.current_agent_status().clone(),
+                t.is_held(),
+                t.summary.alive,
+                t.raw_fd(),
+                t.local_pid(),
+                frame_plain_lines(t.current_screen()),
+            )
+        };
+        let now = steady_now_ms();
+        let probe = self.probes.entry(sid).or_default();
+        if alive && now >= probe.next_probe_ms {
+            probe.next_probe_ms = now + 200;
+            let root = if is_held {
+                master_fd.map(holder_pty_child).unwrap_or(-1)
+            } else {
+                local_pid
+            };
+            let proc_info = probe_foreground_agent(if is_held { None } else { master_fd }, root);
+            if proc_info.pid != probe.process.pid || proc_info.harness != probe.process.harness {
+                probe.discovered_harness.clear();
+                probe.discovered_external_id.clear();
+            }
+            probe.direct = proc_info.pid == root && direct_agent(root, &proc_info.harness);
+            probe.process = proc_info;
+        }
+        probe.screen_harness = visible_agent_harness(&screen_lines);
+        if ag.harness.is_empty() {
+            if !probe.process.harness.is_empty() {
+                ag.harness = probe.process.harness.clone();
+            } else if !probe.screen_harness.is_empty() {
+                ag.harness = probe.screen_harness.clone();
+            }
+        }
+        if ag.external_session_id.is_empty()
+            && !probe.process.external_session_id.is_empty()
+            && ag.harness == probe.process.harness
+        {
+            ag.external_session_id = probe.process.external_session_id.clone();
+        }
+        if ag.harness.is_empty() && !probe.discovered_harness.is_empty() {
+            ag.harness = probe.discovered_harness.clone();
+        }
+        if ag.external_session_id.is_empty()
+            && !probe.discovered_external_id.is_empty()
+            && ag.harness == probe.discovered_harness
+        {
+            ag.external_session_id = probe.discovered_external_id.clone();
+        }
+        Some(ag)
+    }
+
+    fn probe_local_agents(&mut self) {
+        let now = steady_now_ms();
+        if self.last_probe_ms > 0 && now.saturating_sub(self.last_probe_ms) < 200 {
+            return;
+        }
+        self.last_probe_ms = now;
+        let sids: Vec<SessionId> = self
+            .terminals
+            .iter()
+            .filter(|(_, t)| t.summary.alive)
+            .map(|(&sid, _)| sid)
+            .collect();
+        for sid in sids {
+            self.publish_agent(sid, true);
+        }
+    }
+
+    pub(crate) fn publish_agent(
+        &mut self,
+        sid: SessionId,
+        only_if_changed: bool,
+    ) -> Option<AgentStatusUpdate> {
+        self.publish_agent_with_turn(sid, only_if_changed, None, None)
+    }
+
+    fn publish_agent_with_turn(
+        &mut self,
+        sid: SessionId,
+        only_if_changed: bool,
+        turn: Option<&AgentTurnReport>,
+        status_override: Option<AgentStatusUpdate>,
+    ) -> Option<AgentStatusUpdate> {
+        let mut ag = match status_override {
+            Some(ov) => self.resolved_status_with_override(sid, ov)?,
+            None => self.resolved_status(sid)?,
+        };
+        let (alive, exit_status, old_unread, old_attention, supports_sub, supports_v2, has_fd, screen) = {
+            let t = self.terminals.get(&sid)?;
+            (
                 t.summary.alive,
                 t.summary.exit_status,
                 t.unread,
                 t.attention,
+                t.supports_submit(),
+                t.supports_prompt_v2(),
+                t.raw_fd().is_some(),
+                t.current_screen().clone(),
             )
         };
+
+        // Background unambiguous transcript discovery for live agents without an ID yet.
+        let now = steady_now_ms();
+        let (cwd, created_ms, should_lookup) = {
+            let p = self.probes.entry(sid).or_default();
+            let c = if !p.process.cwd.is_empty() {
+                p.process.cwd.clone()
+            } else {
+                p.launch_cwd.clone()
+            };
+            let ok = alive
+                && !ag.harness.is_empty()
+                && ag.external_session_id.is_empty()
+                && !c.is_empty()
+                && now >= p.next_lookup_ms;
+            if ok {
+                p.next_lookup_ms = now + 2000;
+            }
+            (c, p.created_ms, ok)
+        };
+        if should_lookup {
+            let found = find_transcript(
+                &side2_proto::TranscriptFind {
+                    session_id: sid,
+                    harness: ag.harness.clone(),
+                    cwd: cwd.clone(),
+                    external_session_id: String::new(),
+                },
+                created_ms.saturating_sub(5000),
+            );
+            if !found.external_session_id.is_empty()
+                && !self.transcript_conflicts(sid, &found.harness, &found.external_session_id, &cwd)
+            {
+                ag.external_session_id = found.external_session_id.clone();
+                let probe = self.probes.entry(sid).or_default();
+                probe.discovered_harness = found.harness;
+                probe.discovered_external_id = found.external_session_id;
+            }
+        }
 
         let probe = self.probes.entry(sid).or_default();
         let mut new_unread = old_unread;
@@ -570,11 +930,15 @@ impl DaemonServer {
             && !old_attention;
         probe.previous_state = ag.state;
         let new_attention = old_attention || newly_blocked;
+        let direct = probe.direct;
+        let proc_harness = probe.process.harness.clone();
 
         let status_changed = !probe.has_published
             || ag.state != probe.published_state
             || ag.source != probe.published_source
-            || ag.detail != probe.published_detail;
+            || ag.detail != probe.published_detail
+            || ag.harness != probe.published_harness
+            || ag.external_session_id != probe.published_external_id;
 
         if let Some(t) = self.terminals.get_mut(&sid) {
             t.unread = new_unread;
@@ -599,7 +963,7 @@ impl DaemonServer {
                 session_id: sid,
                 harness: ag.harness.clone(),
                 external_session_id: ag.external_session_id.clone(),
-                cwd: String::new(),
+                cwd,
             };
             if let Ok(true) = self.store.register_terminal_session(&reg) {
                 let ws = self.store.workspace().clone();
@@ -610,12 +974,28 @@ impl DaemonServer {
             }
         }
 
+        let ready = ag.state == AgentState::Idle
+            && direct
+            && proc_harness == ag.harness
+            && supports_sub
+            && has_fd
+            && !question_pending(&ag)
+            && empty_agent_prompt(&screen, &ag.harness, supports_v2);
+        if let Some(tr) = turn {
+            self.agent_dir
+                .status(&ag, ready, &tr.round_id, &tr.outcome);
+        } else {
+            self.agent_dir.status(&ag, ready, "", "");
+        }
+
         if !only_if_changed || status_changed {
             let probe = self.probes.entry(sid).or_default();
             probe.has_published = true;
             probe.published_state = ag.state;
             probe.published_source = ag.source.clone();
             probe.published_detail = ag.detail.clone();
+            probe.published_harness = ag.harness.clone();
+            probe.published_external_id = ag.external_session_id.clone();
             self.emit(Message::AgentStatusUpdate(ag.clone()), None);
         }
         Some(ag)
@@ -661,7 +1041,11 @@ impl DaemonServer {
                 }
             }
         }
-        if res.agent_updated {
+        if !res.agent_updates.is_empty() {
+            for upd in res.agent_updates {
+                self.publish_agent_with_turn(sid, false, None, Some(upd));
+            }
+        } else if res.agent_updated {
             self.publish_agent(sid, false);
         } else if res.frame_updated
             && self.terminals.get(&sid).is_some_and(|t| t.is_held())
@@ -706,8 +1090,16 @@ impl DaemonServer {
         self.send_rpc_replies(sid, res.rpc_replies);
     }
 
-    fn send_rpc_replies(&mut self, sid: SessionId, replies: Vec<(RawFd, RequestId, Message)>) {
-        for (cfd, rid, mut msg) in replies {
+    fn send_rpc_replies(
+        &mut self,
+        sid: SessionId,
+        replies: Vec<(RawFd, RequestId, Option<u64>, Message)>,
+    ) {
+        for (cfd, rid, mcp_read_key, mut msg) in replies {
+            if let Some(key) = mcp_read_key {
+                self.advance_mcp_terminal_read(key, msg);
+                continue;
+            }
             if matches!(msg, Message::AgentStatusUpdate(_)) {
                 if let Some(st) = self.publish_agent(sid, false) {
                     msg = Message::AgentStatusUpdate(st);
@@ -722,7 +1114,1124 @@ impl DaemonServer {
         }
     }
 
-    fn adopt_holder(&mut self, sid: SessionId, ht: HeldTerminal) {
+    pub(crate) fn emit_prompt_result(&mut self, res: PromptV2Result) {
+        let v1 = downgrade_result_v1(&res);
+        self.emit(Message::PromptV2Result(res), None);
+        self.emit(Message::PromptResult(v1), None);
+    }
+
+    fn advance_mcp_terminal_read(&mut self, key: u64, mut prev: Message) {
+        loop {
+            let Some(r) = self.mcp.pending_reads.get(&key).cloned() else {
+                return;
+            };
+            if steady_now_ms() >= r.deadline_ms {
+                self.mcp.pending_reads.remove(&key);
+                let resp = mcp_tool_error(&r.rpc_id, &Problem::io("holder rpc timeout"));
+                if let Ok(raw) = encode(&Packet {
+                    request_id: r.client_req_id,
+                    message: Message::McpResponse(resp),
+                }) {
+                    self.enqueue_to(r.client_fd, Rc::new(raw));
+                }
+                return;
+            }
+            if let Message::ErrorResponse(err) = prev {
+                self.mcp.pending_reads.remove(&key);
+                let resp = mcp_tool_error(&r.rpc_id, &Problem::new(err.code, err.message));
+                if let Ok(raw) = encode(&Packet {
+                    request_id: r.client_req_id,
+                    message: Message::McpResponse(resp),
+                }) {
+                    self.enqueue_to(r.client_fd, Rc::new(raw));
+                }
+                return;
+            }
+            if let Message::TerminalBlocks(blocks) = prev {
+                self.mcp.pending_reads.remove(&key);
+                let frame = self
+                    .terminals
+                    .get(&r.sid)
+                    .map(|t| t.attach(Generation(0)));
+                let resp = match frame {
+                    Some(screen) => {
+                        let visible: Vec<String> =
+                            screen.changed.iter().map(row_text).collect();
+                        let scroll: Vec<String> =
+                            r.scrollback.iter().map(row_text).collect();
+                        let cmds: Vec<Value> = blocks
+                            .blocks
+                            .iter()
+                            .map(|b| {
+                                json!({
+                                    "complete": b.complete,
+                                    "exit_code": if b.has_exit_code { json!(b.exit_code) } else { Value::Null },
+                                    "row": b.command_row_hint,
+                                })
+                            })
+                            .collect();
+                        mcp_response(
+                            &r.rpc_id,
+                            mcp_tool_result(
+                                json!({
+                                    "session_id": r.sid.0,
+                                    "visible_lines": visible,
+                                    "scrollback": scroll,
+                                    "blocks": cmds,
+                                }),
+                                false,
+                            ),
+                        )
+                    }
+                    None => mcp_tool_error(&r.rpc_id, &Problem::missing("unknown terminal")),
+                };
+                if let Ok(raw) = encode(&Packet {
+                    request_id: r.client_req_id,
+                    message: Message::McpResponse(resp),
+                }) {
+                    self.enqueue_to(r.client_fd, Rc::new(raw));
+                }
+                return;
+            }
+
+            let next_req = match (&prev, r.step) {
+                (Message::Ack(_), McpReadStep::Start) => {
+                    if let Some(entry) = self.mcp.pending_reads.get_mut(&key) {
+                        entry.step = McpReadStep::Count;
+                    }
+                    Message::TerminalScrollbackRead(TerminalScrollbackRead {
+                        session_id: r.sid,
+                        start_row: 0,
+                        max_rows: 1,
+                    })
+                }
+                (Message::ScrollbackRows(rows), McpReadStep::Count) => {
+                    let start = rows.total.saturating_sub(r.max_rows as u64) as u32;
+                    if let Some(entry) = self.mcp.pending_reads.get_mut(&key) {
+                        entry.step = McpReadStep::History;
+                    }
+                    Message::TerminalScrollbackRead(TerminalScrollbackRead {
+                        session_id: r.sid,
+                        start_row: start,
+                        max_rows: r.max_rows,
+                    })
+                }
+                (Message::ScrollbackRows(rows), McpReadStep::History) => {
+                    if let Some(entry) = self.mcp.pending_reads.get_mut(&key) {
+                        entry.scrollback = rows.rows.clone();
+                        entry.step = McpReadStep::Blocks;
+                    }
+                    Message::TerminalBlocksRead(TerminalBlocksRead {
+                        session_id: r.sid,
+                        max_blocks: 64,
+                    })
+                }
+                _ => {
+                    self.mcp.pending_reads.remove(&key);
+                    let resp =
+                        mcp_tool_error(&r.rpc_id, &Problem::io("unexpected terminal response"));
+                    if let Ok(raw) = encode(&Packet {
+                        request_id: r.client_req_id,
+                        message: Message::McpResponse(resp),
+                    }) {
+                        self.enqueue_to(r.client_fd, Rc::new(raw));
+                    }
+                    return;
+                }
+            };
+
+            let is_held = self.terminals.get(&r.sid).is_some_and(|t| t.is_held());
+            if is_held {
+                let res = (|| -> Result<(), Problem> {
+                    self.require_connection(r.sid)?;
+                    let before_fd = self.terminals.get(&r.sid).and_then(|t| t.raw_fd());
+                    let t = self
+                        .terminals
+                        .get_mut(&r.sid)
+                        .ok_or_else(|| Problem::missing("unknown terminal"))?;
+                    t.start_rpc(
+                        next_req,
+                        r.deadline_ms,
+                        true,
+                        r.client_fd,
+                        r.client_req_id,
+                        Some(key),
+                    )?;
+                    if t.raw_fd().is_none() {
+                        if let Some(fd) = before_fd {
+                            self.ep.delete(fd);
+                            self.masters.remove(&fd);
+                        }
+                        self.schedule_reconnect_holder(r.sid);
+                    } else {
+                        self.arm_terminal_fd(r.sid);
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    self.mcp.pending_reads.remove(&key);
+                    let resp = mcp_tool_error(&r.rpc_id, &e);
+                    if let Ok(raw) = encode(&Packet {
+                        request_id: r.client_req_id,
+                        message: Message::McpResponse(resp),
+                    }) {
+                        self.enqueue_to(r.client_fd, Rc::new(raw));
+                    }
+                }
+                return;
+            }
+
+            // Local in-process terminal: execute synchronously and continue loop.
+            prev = match next_req {
+                Message::TerminalScrollbackRead(req) => match self
+                    .terminals
+                    .get_mut(&r.sid)
+                    .ok_or_else(|| Problem::missing("unknown terminal"))
+                    .and_then(|t| t.history(&req))
+                {
+                    Ok(rows) => Message::ScrollbackRows(rows),
+                    Err(e) => Message::ErrorResponse(ErrorResponse {
+                        code: e.code,
+                        message: e.message,
+                    }),
+                },
+                Message::TerminalBlocksRead(req) => match self
+                    .terminals
+                    .get_mut(&r.sid)
+                    .ok_or_else(|| Problem::missing("unknown terminal"))
+                    .and_then(|t| t.blocks(req.max_blocks))
+                {
+                    Ok(b) => Message::TerminalBlocks(b),
+                    Err(e) => Message::ErrorResponse(ErrorResponse {
+                        code: e.code,
+                        message: e.message,
+                    }),
+                },
+                _ => Message::ErrorResponse(ErrorResponse {
+                    code: ErrorCode::Io,
+                    message: "unexpected local mcp read".into(),
+                }),
+            };
+        }
+    }
+
+    fn handle_mcp_request(&mut self, cfd: RawFd, rid: RequestId, wire: String) {
+        let (owner, caller_sid, caller) = match self.clients.get(&cfd) {
+            Some(c) => (c.cookie, c.bound_session_id, c.caller.clone()),
+            None => return,
+        };
+        let reply_msg = |srv: &mut Self, msg: Message| {
+            if let Ok(raw) = encode(&Packet {
+                request_id: rid,
+                message: msg,
+            }) {
+                srv.enqueue_to(cfd, Rc::new(raw));
+            }
+        };
+
+        let j: Value = match serde_json::from_str(&wire) {
+            Ok(v) => v,
+            Err(_) => {
+                reply_msg(
+                    self,
+                    Message::McpResponse(mcp_error(&Value::Null, -32700, "Parse error")),
+                );
+                return;
+            }
+        };
+        let Some(obj) = j.as_object() else {
+            reply_msg(
+                self,
+                Message::McpResponse(mcp_error(&Value::Null, -32600, "Invalid Request")),
+            );
+            return;
+        };
+        if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") || !obj.contains_key("method")
+        {
+            reply_msg(
+                self,
+                Message::McpResponse(mcp_error(&Value::Null, -32600, "Invalid Request")),
+            );
+            return;
+        }
+        let method = obj.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        // JSON-RPC notifications (no "id")
+        if !obj.contains_key("id") {
+            if method == "notifications/cancelled" {
+                if let Some(req_id) = params.get("requestId") {
+                    let (cancelled_read, cancelled_prompt) = self.mcp.cancel_request(owner, req_id);
+                    if let Some((rfd, rrid, resp)) = cancelled_read {
+                        if let Ok(raw) = encode(&Packet {
+                            request_id: rrid,
+                            message: Message::McpResponse(resp),
+                        }) {
+                            self.enqueue_to(rfd, Rc::new(raw));
+                        }
+                    }
+                    if let Some((pres, pfd, prid, resp)) = cancelled_prompt {
+                        self.emit_prompt_result(pres);
+                        if let Ok(raw) = encode(&Packet {
+                            request_id: prid,
+                            message: Message::McpResponse(resp),
+                        }) {
+                            self.enqueue_to(pfd, Rc::new(raw));
+                        }
+                    }
+                }
+            }
+            reply_msg(self, Message::Ack(Ack {}));
+            return;
+        }
+
+        let rpc_id = obj.get("id").cloned().unwrap_or(Value::Null);
+        match method {
+            "initialize" => {
+                let ver = params
+                    .get("protocolVersion")
+                    .and_then(|v| v.as_str())
+                    .filter(|v| matches!(*v, "2024-11-05" | "2025-03-26" | "2025-06-18"))
+                    .unwrap_or("2025-06-18");
+                reply_msg(
+                    self,
+                    Message::McpResponse(mcp_response(
+                        &rpc_id,
+                        json!({
+                            "protocolVersion": ver,
+                            "serverInfo": {"name": "side2d", "version": "1"},
+                            "capabilities": {
+                                "tools": {"listChanged": true},
+                                "resources": {}
+                            }
+                        }),
+                    )),
+                );
+            }
+            "ping" => {
+                reply_msg(self, Message::McpResponse(mcp_response(&rpc_id, json!({}))));
+            }
+            "tools/list" => {
+                reply_msg(
+                    self,
+                    Message::McpResponse(mcp_response(&rpc_id, json!({"tools": mcp_tools_list()}))),
+                );
+            }
+            "resources/list" => {
+                reply_msg(
+                    self,
+                    Message::McpResponse(mcp_response(
+                        &rpc_id,
+                        json!({"resources": mcp_resources_list()}),
+                    )),
+                );
+            }
+            "resources/read" => {
+                let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+                let body = if uri == "side2://workspace/buffers" {
+                    json!({"buffers": []})
+                } else if uri == "side2://fleet/mcp-directory" {
+                    json!({"local_host": "local", "peers": []})
+                } else {
+                    reply_msg(
+                        self,
+                        Message::McpResponse(mcp_error(&rpc_id, -32602, "unknown resource uri")),
+                    );
+                    return;
+                };
+                reply_msg(
+                    self,
+                    Message::McpResponse(mcp_response(
+                        &rpc_id,
+                        json!({
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "application/json",
+                                "text": body.to_string(),
+                            }]
+                        }),
+                    )),
+                );
+            }
+            "tools/call" => {
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                self.handle_mcp_tool_call(cfd, rid, owner, caller_sid, caller, rpc_id, name, args);
+            }
+            _ => {
+                reply_msg(
+                    self,
+                    Message::McpResponse(mcp_error(&rpc_id, -32601, "Method not found")),
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_mcp_tool_call(
+        &mut self,
+        cfd: RawFd,
+        rid: RequestId,
+        owner: u64,
+        caller_sid: SessionId,
+        caller: CallerContext,
+        rpc_id: Value,
+        name: &str,
+        args: Value,
+    ) {
+        let send_resp = |srv: &mut Self, resp: side2_proto::McpResponse| {
+            if let Ok(raw) = encode(&Packet {
+                request_id: rid,
+                message: Message::McpResponse(resp),
+            }) {
+                srv.enqueue_to(cfd, Rc::new(raw));
+            }
+        };
+
+        if let Some(host) = args.get("host").and_then(|v| v.as_str()) {
+            if !host.is_empty() && host != "local" {
+                send_resp(
+                    self,
+                    mcp_tool_error(&rpc_id, &Problem::missing(format!("unknown fleet host: {host}"))),
+                );
+                return;
+            }
+        }
+
+        if name == "side2_ask_user" {
+            let sid = SessionId(
+                args.get("session_id")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(caller_sid.0),
+            );
+            if sid.0 != 0 && !self.terminals.contains_key(&sid) {
+                send_resp(self, mcp_tool_error(&rpc_id, &Problem::missing("unknown session")));
+                return;
+            }
+            if self.mcp.pending_prompts.len() >= 64 {
+                send_resp(
+                    self,
+                    mcp_tool_error(&rpc_id, &Problem::invalid("too many pending prompts")),
+                );
+                return;
+            }
+            let pid = self.mcp.next_prompt + 1;
+            let epoch = self.mcp.epoch + 1;
+            match parse_prompt_v2_opened(self.id, sid, pid, epoch, &args, &caller) {
+                Ok(opened) => {
+                    self.mcp.next_prompt = pid;
+                    self.mcp.epoch = epoch;
+                    let v1 = downgrade_prompt_v1(&opened);
+                    self.mcp.pending_prompts.insert(
+                        pid,
+                        PendingPrompt {
+                            prompt: opened.clone(),
+                            owner,
+                            client_fd: cfd,
+                            client_req_id: rid,
+                            rpc_id,
+                        },
+                    );
+                    self.emit(Message::PromptV2Opened(opened), None);
+                    self.emit(Message::PromptOpened(v1), None);
+                }
+                Err(e) => send_resp(self, mcp_tool_error(&rpc_id, &e)),
+            }
+            return;
+        }
+
+        if name == "side2_terminal_read" {
+            if !has_scopes(&caller, Scope::TERM_READ) {
+                send_resp(
+                    self,
+                    mcp_tool_error(&rpc_id, &Problem::invalid("permission_denied: missing term:read")),
+                );
+                return;
+            }
+            if !self.mcp.allow_terminal_read {
+                send_resp(
+                    self,
+                    mcp_tool_error(
+                        &rpc_id,
+                        &Problem::invalid("permission_denied: terminal read disabled by daemon"),
+                    ),
+                );
+                return;
+            }
+            let Some(sid_raw) = args.get("session_id").and_then(|v| v.as_u64()) else {
+                send_resp(self, mcp_tool_error(&rpc_id, &Problem::invalid("missing session_id")));
+                return;
+            };
+            let sid = SessionId(sid_raw);
+            if !self.terminals.contains_key(&sid) {
+                send_resp(self, mcp_tool_error(&rpc_id, &Problem::missing("unknown terminal")));
+                return;
+            }
+            let max_rows = args
+                .get("max_rows")
+                .and_then(|v| v.as_u64())
+                .map(|v| (v as u32).clamp(1, 128))
+                .unwrap_or(32);
+            if self.mcp.pending_reads.len() >= 128 {
+                send_resp(
+                    self,
+                    mcp_tool_error(&rpc_id, &Problem::limit("too many pending terminal reads")),
+                );
+                return;
+            }
+            self.mcp.next_read += 1;
+            let key = self.mcp.next_read;
+            self.mcp.pending_reads.insert(
+                key,
+                PendingTerminalRead {
+                    owner,
+                    client_fd: cfd,
+                    client_req_id: rid,
+                    rpc_id,
+                    deadline_ms: steady_now_ms() + 2500,
+                    sid,
+                    max_rows,
+                    step: McpReadStep::Start,
+                    scrollback: Vec::new(),
+                },
+            );
+            self.advance_mcp_terminal_read(key, Message::Ack(Ack {}));
+            return;
+        }
+
+        let res: Result<Value, Problem> = (|| match name {
+            "side2_fleet_status" => Ok(json!({
+                "local_host": "local",
+                "fleet_hosts": [],
+                "peers": [],
+            })),
+            "list_buffers" => Ok(json!({"buffers": []})),
+            "side2_workspace_context" => Ok(json!({
+                "path": "",
+                "git_status": "",
+            })),
+            "side2_read_buffer" | "side2_propose_edit" | "side2_navigate" | "side2_annotate" => {
+                Err(Problem::invalid("editor subsystem removed in Rust side2d"))
+            }
+            "side2_list_terminals" => {
+                let sids: Vec<SessionId> = self.terminals.keys().copied().collect();
+                let mut list = Vec::new();
+                for sid in sids {
+                    let ag = self.resolved_status(sid).unwrap_or_default();
+                    if let Some(t) = self.terminals.get(&sid) {
+                        let st_name = match ag.state {
+                            AgentState::Unknown => "unknown",
+                            AgentState::Working => "working",
+                            AgentState::Idle => "idle",
+                            AgentState::Blocked => "blocked",
+                            AgentState::Exited => "exited",
+                        };
+                        list.push(json!({
+                            "session_id": sid.0,
+                            "cols": t.summary.cols,
+                            "rows": t.summary.rows,
+                            "alive": t.summary.alive,
+                            "exit_status": t.summary.exit_status,
+                            "attention": t.attention,
+                            "unread": t.unread,
+                            "agent_status": {
+                                "state": st_name,
+                                "source": ag.source,
+                                "detail": ag.detail,
+                                "harness": ag.harness,
+                                "external_session_id": ag.external_session_id,
+                                "seq": ag.seq,
+                            }
+                        }));
+                    }
+                }
+                Ok(json!({"terminals": list}))
+            }
+            "side2_terminal_send" => {
+                let sid = SessionId(
+                    args.get("session_id")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| Problem::invalid("missing session_id"))?,
+                );
+                let text = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| Problem::invalid("missing text"))?;
+                let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+                let safe = args.get("safe").and_then(|v| v.as_bool()).unwrap_or(false);
+                if safe {
+                    let ag = self
+                        .resolved_status(sid)
+                        .ok_or_else(|| Problem::missing("unknown terminal"))?;
+                    if ag.state != AgentState::Idle {
+                        return Err(Problem::invalid(format!(
+                            "refusing safe send while session {} is not idle",
+                            sid.0
+                        )));
+                    }
+                }
+                let mut bytes = text.as_bytes().to_vec();
+                if submit {
+                    bytes.push(b'\r');
+                }
+                let sent = bytes.len();
+                self.with_holder_write(sid, |t| t.queue(&bytes))?;
+                Ok(json!({
+                    "session_id": sid.0,
+                    "bytes_sent": sent,
+                    "submitted": submit,
+                }))
+            }
+            "side2_register_session" => {
+                let sid = SessionId(
+                    args.get("session_id")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| Problem::invalid("missing session_id"))?,
+                );
+                let harness = args
+                    .get("harness")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let ext = args
+                    .get("external_session_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let cwd = args
+                    .get("cwd")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let reg = TerminalSessionRegister {
+                    session_id: sid,
+                    harness: harness.clone(),
+                    external_session_id: ext.clone(),
+                    cwd: cwd.clone(),
+                };
+                if self.store.register_terminal_session(&reg)? {
+                    let ws = self.store.workspace().clone();
+                    self.emit(
+                        Message::WorkspaceStateUpdated(WorkspaceStateUpdated { state: ws }),
+                        None,
+                    );
+                }
+                if self.terminals.get(&sid).is_some_and(|t| t.summary.alive) {
+                    let _ = self.with_holder_write(sid, |t| t.set_agent_identity(&harness, &ext));
+                    if self.terminals.get(&sid).is_some_and(|t| !t.is_held()) {
+                        self.publish_agent(sid, false);
+                    }
+                }
+                Ok(json!({
+                    "session_id": sid.0,
+                    "harness": harness,
+                    "external_session_id": ext,
+                    "cwd": cwd,
+                }))
+            }
+            "side2_list_spaces" => {
+                let ws = self.store.workspace();
+                let spaces_json: Vec<Value> = ws
+                    .spaces
+                    .iter()
+                    .map(|sp| {
+                        let tabs: Vec<Value> = sp
+                            .tab_order
+                            .iter()
+                            .filter_map(|tid| ws.tabs.iter().find(|t| t.tab_id == *tid))
+                            .map(|t| {
+                                let panes: Vec<Value> = t
+                                    .nodes
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(li, n)| {
+                                        json!({
+                                            "leaf_index": li,
+                                            "kind": if n.kind == PaneKind::Terminal { "terminal" } else { "editor" },
+                                            "session_id": n.session_id.0,
+                                            "pane_name": n.pane_name,
+                                        })
+                                    })
+                                    .collect();
+                                json!({
+                                    "tab_id": t.tab_id.0,
+                                    "space_id": t.space_id.0,
+                                    "title": t.title,
+                                    "pinned": t.pinned,
+                                    "active_leaf": t.active_leaf,
+                                    "panes": panes,
+                                    "shells": panes,
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "space_id": sp.space_id.0,
+                            "name": sp.name,
+                            "cwd": sp.cwd,
+                            "active_tab_id": sp.active_tab_id.0,
+                            "tabs": tabs,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "active_space_id": ws.active_space_id.0,
+                    "workspace_rev": ws.workspace_rev,
+                    "spaces": spaces_json,
+                    "fleet_hosts": [],
+                }))
+            }
+            "side2_create_space" => {
+                let sp_name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| Problem::invalid("missing space name"))?
+                    .to_string();
+                let cwd = args
+                    .get("cwd")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let template = args
+                    .get("template")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("shell");
+                let focus = args.get("focus").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !cwd.is_empty() && !std::path::Path::new(&cwd).is_dir() {
+                    return Err(Problem::invalid("cwd does not exist"));
+                }
+                let sp = self.store.space_create(
+                    &SpaceCreate {
+                        name: sp_name.clone(),
+                        cwd: cwd.clone(),
+                        labels: Vec::new(),
+                        meta_json: String::new(),
+                    },
+                    focus,
+                )?;
+                let mut out = json!({
+                    "space_id": sp.space_id.0,
+                    "name": sp.name,
+                    "cwd": sp.cwd,
+                    "focused": focus,
+                });
+                if template != "none" {
+                    let created = self.create_terminal(
+                        &TerminalCreate {
+                            cols: 120,
+                            rows: 32,
+                            cwd: cwd.clone(),
+                            argv: Vec::new(),
+                        },
+                        None,
+                    )?;
+                    let leaf = SplitNode {
+                        is_split: false,
+                        vertical: false,
+                        ratio_milli: 500,
+                        first: 0,
+                        second: 0,
+                        kind: PaneKind::Terminal,
+                        session_id: created.session_id,
+                        buffer_id: Default::default(),
+                        pane_name: String::new(),
+                        keep: KeepSpec {
+                            enabled: false,
+                            template_name: template.to_string(),
+                            cwd: cwd.clone(),
+                            argv: Vec::new(),
+                            harness: String::new(),
+                            external_session_id: String::new(),
+                        },
+                    };
+                    let tab = self.store.tab_create(
+                        &TabCreate {
+                            space_id: sp.space_id,
+                            title: "Shell".into(),
+                            pinned: false,
+                            nodes: vec![leaf],
+                            labels: Vec::new(),
+                            meta_json: String::new(),
+                        },
+                        focus,
+                    )?;
+                    out["tab_id"] = json!(tab.tab_id.0);
+                    out["session_id"] = json!(created.session_id.0);
+                }
+                let ws = self.store.workspace().clone();
+                self.emit(
+                    Message::WorkspaceStateUpdated(WorkspaceStateUpdated { state: ws }),
+                    None,
+                );
+                Ok(out)
+            }
+            "side2_create_tab" => {
+                if args.get("argv").is_some() && args.get("command").is_some() {
+                    return Err(Problem::invalid("cannot specify both argv and command"));
+                }
+                if let Some(tpl) = args.get("template").and_then(|v| v.as_str()) {
+                    if !matches!(tpl, "" | "shell" | "claude" | "codex" | "agy") {
+                        return Err(Problem::invalid(format!("unknown template: {tpl}")));
+                    }
+                }
+                let space_id = if let Some(sid) = args.get("space_id").and_then(|v| v.as_u64()) {
+                    SpaceId(sid)
+                } else if let Some(sname) = args.get("space_name").and_then(|v| v.as_str()) {
+                    self.store
+                        .workspace()
+                        .spaces
+                        .iter()
+                        .find(|s| s.name == sname)
+                        .map(|s| s.space_id)
+                        .ok_or_else(|| Problem::missing("unknown space_name"))?
+                } else if caller_sid.0 != 0 {
+                    self.store
+                        .workspace()
+                        .tabs
+                        .iter()
+                        .find(|t| t.nodes.iter().any(|n| n.session_id == caller_sid))
+                        .map(|t| t.space_id)
+                        .unwrap_or(self.store.workspace().active_space_id)
+                } else {
+                    self.store.workspace().active_space_id
+                };
+                let sp_cwd = self
+                    .store
+                    .workspace()
+                    .spaces
+                    .iter()
+                    .find(|s| s.space_id == space_id)
+                    .map(|s| s.cwd.clone())
+                    .ok_or_else(|| Problem::missing("unknown space"))?;
+                let cwd = args
+                    .get("cwd")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or(sp_cwd);
+                if !cwd.is_empty() && !std::path::Path::new(&cwd).is_dir() {
+                    return Err(Problem::invalid("cwd does not exist"));
+                }
+                let argv = if let Some(arr) = args.get("argv").and_then(|v| v.as_array()) {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                } else if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+                    vec!["/bin/sh".into(), "-c".into(), cmd.to_string()]
+                } else {
+                    Vec::new()
+                };
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Shell")
+                    .to_string();
+                let focus = args.get("focus").and_then(|v| v.as_bool()).unwrap_or(false);
+                let created = self.create_terminal(
+                    &TerminalCreate {
+                        cols: 120,
+                        rows: 32,
+                        cwd: cwd.clone(),
+                        argv,
+                    },
+                    None,
+                )?;
+                let leaf = SplitNode {
+                    is_split: false,
+                    vertical: false,
+                    ratio_milli: 500,
+                    first: 0,
+                    second: 0,
+                    kind: PaneKind::Terminal,
+                    session_id: created.session_id,
+                    buffer_id: Default::default(),
+                    pane_name: String::new(),
+                    keep: KeepSpec::default(),
+                };
+                let tab = self.store.tab_create(
+                    &TabCreate {
+                        space_id,
+                        title: title.clone(),
+                        pinned: false,
+                        nodes: vec![leaf],
+                        labels: Vec::new(),
+                        meta_json: String::new(),
+                    },
+                    focus,
+                )?;
+                let ws = self.store.workspace().clone();
+                self.emit(
+                    Message::WorkspaceStateUpdated(WorkspaceStateUpdated { state: ws }),
+                    None,
+                );
+                Ok(json!({
+                    "space_id": space_id.0,
+                    "tab_id": tab.tab_id.0,
+                    "session_id": created.session_id.0,
+                    "title": title,
+                    "kind": "terminal",
+                    "focused": focus,
+                }))
+            }
+            "side2_add_shell" | "side2_split_pane" => {
+                let (tab_id, default_focus) = if name == "side2_add_shell" {
+                    let tid = TabId(
+                        args.get("tab_id")
+                            .and_then(|v| v.as_u64())
+                            .ok_or_else(|| Problem::invalid("missing tab_id"))?,
+                    );
+                    (tid, true)
+                } else {
+                    let sid = SessionId(
+                        args.get("session_id")
+                            .and_then(|v| v.as_u64())
+                            .ok_or_else(|| Problem::invalid("missing session_id"))?,
+                    );
+                    let tid = self
+                        .store
+                        .workspace()
+                        .tabs
+                        .iter()
+                        .find(|t| t.nodes.iter().any(|n| n.session_id == sid))
+                        .map(|t| t.tab_id)
+                        .ok_or_else(|| Problem::missing("unknown session_id"))?;
+                    (tid, false)
+                };
+                let focus = args
+                    .get("focus")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(default_focus);
+                let tab = self
+                    .store
+                    .workspace()
+                    .tabs
+                    .iter()
+                    .find(|t| t.tab_id == tab_id)
+                    .cloned()
+                    .ok_or_else(|| Problem::missing("unknown tab"))?;
+                let sp_cwd = self
+                    .store
+                    .workspace()
+                    .spaces
+                    .iter()
+                    .find(|s| s.space_id == tab.space_id)
+                    .map(|s| s.cwd.clone())
+                    .unwrap_or_default();
+                let cwd = args
+                    .get("cwd")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or(sp_cwd);
+                let argv = if let Some(arr) = args.get("argv").and_then(|v| v.as_array()) {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                } else if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+                    vec!["/bin/sh".into(), "-c".into(), cmd.to_string()]
+                } else {
+                    Vec::new()
+                };
+                let pane_name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let created = self.create_terminal(
+                    &TerminalCreate {
+                        cols: 120,
+                        rows: 32,
+                        cwd,
+                        argv,
+                    },
+                    None,
+                )?;
+                let mut nodes = tab.nodes.clone();
+                let mut active_leaf = tab.active_leaf;
+                flatten_split_nodes(&mut nodes, &mut active_leaf);
+                let leaf_index = nodes.len() as u32;
+                nodes.push(SplitNode {
+                    is_split: false,
+                    vertical: false,
+                    ratio_milli: 500,
+                    first: 0,
+                    second: 0,
+                    kind: PaneKind::Terminal,
+                    session_id: created.session_id,
+                    buffer_id: Default::default(),
+                    pane_name: pane_name.clone(),
+                    keep: KeepSpec::default(),
+                });
+                let new_active = if focus { leaf_index } else { active_leaf };
+                let updated = self.store.tab_update(&TabUpdate {
+                    tab_id: tab.tab_id,
+                    title: tab.title,
+                    pinned: tab.pinned,
+                    active_leaf: new_active,
+                    nodes,
+                    labels: tab.labels,
+                    meta_json: tab.meta_json,
+                })?;
+                let ws = self.store.workspace().clone();
+                self.emit(
+                    Message::WorkspaceStateUpdated(WorkspaceStateUpdated { state: ws }),
+                    None,
+                );
+                let mut out = json!({
+                    "tab_id": updated.tab_id.0,
+                    "session_id": created.session_id.0,
+                    "pane_name": pane_name,
+                    "leaf_index": leaf_index,
+                    "active_leaf": updated.active_leaf,
+                    "focused": focus,
+                });
+                if name == "side2_split_pane" {
+                    out["direction"] = json!(args
+                        .get("direction")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("right"));
+                }
+                Ok(out)
+            }
+            "side2_close_pane" => {
+                let target_sid = args.get("session_id").and_then(|v| v.as_u64()).map(SessionId);
+                let target_tid = args.get("tab_id").and_then(|v| v.as_u64()).map(TabId);
+                let target_leaf = args.get("leaf_index").and_then(|v| v.as_u64()).map(|v| v as usize);
+                if target_sid.is_none() && (target_tid.is_none() || target_leaf.is_none()) {
+                    return Err(Problem::invalid("provide session_id or tab_id+leaf_index"));
+                }
+                let tab = if let Some(sid) = target_sid {
+                    self.store
+                        .workspace()
+                        .tabs
+                        .iter()
+                        .find(|t| t.nodes.iter().any(|n| n.session_id == sid))
+                        .cloned()
+                } else {
+                    let tid = target_tid.unwrap();
+                    self.store
+                        .workspace()
+                        .tabs
+                        .iter()
+                        .find(|t| t.tab_id == tid)
+                        .cloned()
+                }
+                .ok_or_else(|| Problem::missing("pane not found"))?;
+                let idx = if let Some(sid) = target_sid {
+                    tab.nodes
+                        .iter()
+                        .position(|n| n.session_id == sid)
+                        .ok_or_else(|| Problem::missing("pane not found"))?
+                } else {
+                    let li = target_leaf.unwrap();
+                    if li >= tab.nodes.len() {
+                        return Err(Problem::missing("leaf_index out of range"));
+                    }
+                    li
+                };
+                let closed_sid = tab.nodes[idx].session_id;
+                let mut nodes = tab.nodes.clone();
+                nodes.remove(idx);
+                let closed_tab = nodes.is_empty();
+                let remaining_leaves = nodes.len();
+                if closed_tab {
+                    self.store.tab_close(tab.tab_id)?;
+                } else {
+                    let new_active = (tab.active_leaf as usize).min(nodes.len() - 1) as u32;
+                    self.store.tab_update(&TabUpdate {
+                        tab_id: tab.tab_id,
+                        title: tab.title,
+                        pinned: tab.pinned,
+                        active_leaf: new_active,
+                        nodes,
+                        labels: tab.labels,
+                        meta_json: tab.meta_json,
+                    })?;
+                }
+                if closed_sid.0 != 0 && self.terminals.contains_key(&closed_sid) {
+                    self.destroy_terminal(closed_sid, ReapPaneAction::None, "mcp_close_pane");
+                }
+                let ws = self.store.workspace().clone();
+                self.emit(
+                    Message::WorkspaceStateUpdated(WorkspaceStateUpdated { state: ws }),
+                    None,
+                );
+                Ok(json!({
+                    "tab_id": tab.tab_id.0,
+                    "closed_session_id": closed_sid.0,
+                    "closed_tab": closed_tab,
+                    "remaining_leaves": remaining_leaves,
+                }))
+            }
+            "side2_close_tab" => {
+                let tid = TabId(
+                    args.get("tab_id")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| Problem::invalid("missing tab_id"))?,
+                );
+                let tab = self
+                    .store
+                    .workspace()
+                    .tabs
+                    .iter()
+                    .find(|t| t.tab_id == tid)
+                    .cloned()
+                    .ok_or_else(|| Problem::missing("unknown tab"))?;
+                let sids: Vec<SessionId> = tab
+                    .nodes
+                    .iter()
+                    .filter(|n| n.session_id.0 != 0)
+                    .map(|n| n.session_id)
+                    .collect();
+                self.store.tab_close(tid)?;
+                for sid in &sids {
+                    if self.terminals.contains_key(sid) {
+                        self.destroy_terminal(*sid, ReapPaneAction::None, "mcp_close_tab");
+                    }
+                }
+                let ws = self.store.workspace().clone();
+                self.emit(
+                    Message::WorkspaceStateUpdated(WorkspaceStateUpdated { state: ws }),
+                    None,
+                );
+                Ok(json!({
+                    "tab_id": tid.0,
+                    "closed_sessions": sids.iter().map(|s| s.0).collect::<Vec<_>>(),
+                }))
+            }
+            "side2_rename_terminal" => {
+                let sid = SessionId(
+                    args.get("session_id")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| Problem::invalid("missing session_id"))?,
+                );
+                let new_name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if self.store.terminal_rename(&TerminalRename {
+                    session_id: sid,
+                    name: new_name.clone(),
+                })? {
+                    let ws = self.store.workspace().clone();
+                    self.emit(
+                        Message::WorkspaceStateUpdated(WorkspaceStateUpdated { state: ws }),
+                        None,
+                    );
+                }
+                Ok(json!({"session_id": sid.0, "name": new_name}))
+            }
+            _ => Err(Problem::invalid(format!("unknown tool: {name}"))),
+        })();
+
+        match res {
+            Ok(data) => send_resp(self, mcp_response(&rpc_id, mcp_tool_result(data, false))),
+            Err(e) => send_resp(self, mcp_tool_error(&rpc_id, &e)),
+        }
+    }
+
+    pub(crate) fn adopt_holder(&mut self, sid: SessionId, ht: HeldTerminal) {
         if let Some(fd) = ht.raw_fd() {
             let _ = self.ep.add(fd, epoll::EventFlags::IN);
             self.masters.insert(fd, sid);
@@ -761,7 +2270,7 @@ impl DaemonServer {
             }
             let sid = SessionId(raw_id);
             let sock_path = entry.path();
-            let (maybe_ht, _reason, _gone) = HeldTerminal::reconnect_held(sid, sock_path.clone());
+            let (maybe_ht, reason, _gone) = HeldTerminal::reconnect_held(sid, sock_path.clone());
             if let Some(ht) = maybe_ht {
                 self.store.reserve_session_id(raw_id);
                 self.adopt_holder(sid, ht);
@@ -771,7 +2280,13 @@ impl DaemonServer {
                     sid,
                     PendingHolder {
                         sock_path,
+                        error: if reason.is_empty() {
+                            "holder reconnect pending".into()
+                        } else {
+                            reason
+                        },
                         next_retry_ms: steady_now_ms() + 250,
+                        in_flight: false,
                     },
                 );
             }
@@ -786,22 +2301,29 @@ impl DaemonServer {
         let due: Vec<SessionId> = self
             .late_holders
             .iter()
-            .filter(|(_, p)| now >= p.next_retry_ms)
+            .filter(|(_, p)| !p.in_flight && now >= p.next_retry_ms)
             .map(|(&sid, _)| sid)
             .collect();
         for sid in due {
-            let Some(sock_path) = self.late_holders.get(&sid).map(|p| p.sock_path.clone()) else {
+            let Some(sock_path) = self.late_holders.get_mut(&sid).map(|p| {
+                p.in_flight = true;
+                p.sock_path.clone()
+            }) else {
                 continue;
             };
-            let (maybe_ht, _reason, gone) = HeldTerminal::reconnect_held(sid, sock_path.clone());
-            if let Some(ht) = maybe_ht {
-                self.late_holders.remove(&sid);
-                self.adopt_holder(sid, ht);
-            } else if gone || fs::symlink_metadata(&sock_path).is_err() {
-                self.late_holders.remove(&sid);
-            } else if let Some(p) = self.late_holders.get_mut(&sid) {
-                p.next_retry_ms = steady_now_ms() + 250;
-            }
+            let tx = self.reconnect_tx.clone();
+            let wake_fd = self.wakeup_efd.as_raw_fd();
+            std::thread::spawn(move || {
+                let (terminal, reason, gone) = HeldTerminal::reconnect_held(sid, sock_path);
+                let _ = tx.send(ReconnectResult {
+                    sid,
+                    terminal,
+                    reason,
+                    gone,
+                    from_late: true,
+                });
+                signal_eventfd(wake_fd);
+            });
         }
     }
 
@@ -840,11 +2362,13 @@ impl DaemonServer {
             let tx = self.reconnect_tx.clone();
             let wake_fd = self.wakeup_efd.as_raw_fd();
             std::thread::spawn(move || {
-                let (terminal, _reason, gone) = HeldTerminal::reconnect_held(sid, sock_path);
+                let (terminal, reason, gone) = HeldTerminal::reconnect_held(sid, sock_path);
                 let _ = tx.send(ReconnectResult {
                     sid,
                     terminal,
+                    reason,
                     gone,
+                    from_late: false,
                 });
                 signal_eventfd(wake_fd);
             });
@@ -853,8 +2377,58 @@ impl DaemonServer {
 
     fn poll_reconnects(&mut self) {
         while let Ok(res) = self.reconnect_rx.try_recv() {
-            self.reconnecting.remove(&res.sid);
             let sid = res.sid;
+            if res.from_late {
+                if let Some(ht) = res.terminal {
+                    self.late_holders.remove(&sid);
+                    if !self.terminals.contains_key(&sid) {
+                        self.adopt_holder(sid, ht);
+                        let (sp_id, tab_id, pane_name, keep) = self
+                            .store
+                            .workspace()
+                            .tabs
+                            .iter()
+                            .find_map(|t| {
+                                t.nodes.iter().find_map(|n| {
+                                    if !n.is_split && n.kind == PaneKind::Terminal && n.session_id == sid {
+                                        Some((t.space_id, t.tab_id, n.pane_name.clone(), n.keep.clone()))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            })
+                            .unwrap_or((SpaceId(0), TabId(0), String::new(), KeepSpec::default()));
+                        self.recovered_sessions.push(SessionRecoveryRecord {
+                            session_id: sid,
+                            space_id: sp_id,
+                            tab_id,
+                            pane_name,
+                            template_name: keep.template_name,
+                            harness: keep.harness,
+                            external_session_id: keep.external_session_id,
+                            cwd: keep.cwd,
+                            error: String::new(),
+                        });
+                    }
+                } else {
+                    let remove_now = res.gone
+                        || self
+                            .late_holders
+                            .get(&sid)
+                            .is_some_and(|p| fs::symlink_metadata(&p.sock_path).is_err());
+                    if remove_now {
+                        self.late_holders.remove(&sid);
+                    } else if let Some(p) = self.late_holders.get_mut(&sid) {
+                        p.in_flight = false;
+                        if !res.reason.is_empty() {
+                            p.error = res.reason;
+                        }
+                        p.next_retry_ms = steady_now_ms() + 250;
+                    }
+                }
+                continue;
+            }
+            self.reconnecting.remove(&sid);
             if let Some(mut fresh) = res.terminal {
                 if let Some(old) = self.terminals.get_mut(&sid) {
                     if old.raw_fd().is_some() {
@@ -960,7 +2534,7 @@ impl DaemonServer {
         }
     }
 
-    fn destroy_terminal(
+    pub(crate) fn destroy_terminal(
         &mut self,
         sid: SessionId,
         pane_action: ReapPaneAction,
@@ -975,6 +2549,7 @@ impl DaemonServer {
             let exit_status = t.summary.exit_status;
             self.probes.remove(&sid);
             self.exited_local.remove(&sid);
+            self.ws_v2.remove_terminal_from_all(sid);
             if self.dead_since_ms.remove(&sid).is_some() {
                 save_dead_timestamps(&self.state_dir, &self.dead_since_ms);
             }
@@ -1008,7 +2583,7 @@ impl DaemonServer {
         }
     }
 
-    fn emit_detached_terminals(&mut self, before: &BTreeSet<SessionId>, cause: &str) {
+    pub(crate) fn emit_detached_terminals(&mut self, before: &BTreeSet<SessionId>, cause: &str) {
         let after = self.store.referenced_sessions();
         let ws_rev = self.store.workspace().workspace_rev;
         for &sid in before.difference(&after) {
@@ -1078,7 +2653,7 @@ impl DaemonServer {
         Ok(())
     }
 
-    fn with_holder_rpc<T>(
+    pub(crate) fn with_holder_rpc<T>(
         &mut self,
         sid: SessionId,
         mut f: impl FnMut(&mut HeldTerminal) -> Result<T, Problem>,
@@ -1117,7 +2692,7 @@ impl DaemonServer {
     }
 
     /// Non-idempotent PTY writes MUST NEVER be replayed on holder disconnect (`holder_write_no_replay`).
-    fn with_holder_write<T>(
+    pub(crate) fn with_holder_write<T>(
         &mut self,
         sid: SessionId,
         f: impl FnOnce(&mut HeldTerminal) -> Result<T, Problem>,
@@ -1182,7 +2757,7 @@ impl DaemonServer {
             .terminals
             .get_mut(&sid)
             .ok_or_else(|| Problem::missing("unknown terminal"))?;
-        t.start_rpc(req, due_ms, retry_on_io, cfd, rid)?;
+        t.start_rpc(req, due_ms, retry_on_io, cfd, rid, None)?;
         let disconnected = t.raw_fd().is_none();
         if disconnected {
             if let Some(fd) = before_fd {
@@ -1196,7 +2771,7 @@ impl DaemonServer {
         Ok(true)
     }
 
-    fn create_terminal(
+    pub(crate) fn create_terminal(
         &mut self,
         req: &TerminalCreate,
         attach_client_fd: Option<RawFd>,
@@ -1217,7 +2792,17 @@ impl DaemonServer {
         };
         let frame = obj.attach(Generation(0));
         let gen = frame.generation;
+        let created_ms = wall_now_ms();
         self.adopt_holder(sid, obj);
+        {
+            let probe = self.probes.entry(sid).or_default();
+            probe.launch_cwd = req.cwd.clone();
+            probe.created_ms = created_ms;
+        }
+        let mut ts = TerminalTimestamps::default();
+        ts.touch(created_ms as i64);
+        self.session_timestamps.insert(sid, ts);
+        save_terminal_timestamps(&self.state_dir, &self.session_timestamps);
 
         if let Some(cfd) = attach_client_fd {
             if let Some(c) = self.clients.get_mut(&cfd) {
@@ -1244,6 +2829,143 @@ impl DaemonServer {
         })
     }
 
+    fn start_async_holder_create(
+        &mut self,
+        cfd: RawFd,
+        rid: RequestId,
+        req: &TerminalCreate,
+    ) -> Result<(), Problem> {
+        if self.terminals.len() + self.late_holders.len() >= 128 {
+            return Err(Problem::limit("terminal limit reached"));
+        }
+        let client_cookie = self.clients.get(&cfd).map(|c| c.cookie).unwrap_or(0);
+        let sid = SessionId(self.store.allocate_session_id()?);
+        let sock_path =
+            HeldTerminal::launch_holder(sid, req, self.id, &self.socket_path, &self.holders_dir())?;
+        let cwd = req.cwd.clone();
+        let tx = self.launch_tx.clone();
+        let wake_fd = self.wakeup_efd.as_raw_fd();
+        let sp_clone = sock_path.clone();
+        std::thread::spawn(move || {
+            let terminal = HeldTerminal::await_holder(sid, sp_clone.clone());
+            let _ = tx.send(LaunchResult {
+                sid,
+                cwd,
+                sock_path: sp_clone,
+                client_fd: cfd,
+                client_cookie,
+                req_id: rid,
+                terminal,
+            });
+            signal_eventfd(wake_fd);
+        });
+        Ok(())
+    }
+
+    fn poll_launches(&mut self) {
+        while let Ok(res) = self.launch_rx.try_recv() {
+            let alive_owner = self
+                .clients
+                .get(&res.client_fd)
+                .is_some_and(|c| c.cookie == res.client_cookie && !c.drop_flag && !c.closing);
+            let reply_msg = match res.terminal {
+                Ok(obj) => {
+                    let frame = obj.attach(Generation(0));
+                    let gen = frame.generation;
+                    let created_ms = wall_now_ms();
+                    self.adopt_holder(res.sid, obj);
+                    {
+                        let probe = self.probes.entry(res.sid).or_default();
+                        probe.launch_cwd = res.cwd;
+                        probe.created_ms = created_ms;
+                    }
+                    let mut ts = TerminalTimestamps::default();
+                    ts.touch(created_ms as i64);
+                    self.session_timestamps.insert(res.sid, ts);
+                    save_terminal_timestamps(&self.state_dir, &self.session_timestamps);
+                    if alive_owner {
+                        if let Some(c) = self.clients.get_mut(&res.client_fd) {
+                            c.attached.insert(res.sid);
+                            c.last_sent.insert(res.sid, gen);
+                            c.pending_frames.remove(&res.sid);
+                        }
+                    }
+                    let ws_rev = self.store.workspace().workspace_rev;
+                    self.emit(
+                        Message::TerminalLifecycleEvent(TerminalLifecycleEvent {
+                            session_id: res.sid,
+                            kind: TerminalLifecycleKind::Created,
+                            exit_status: -1,
+                            workspace_rev: ws_rev,
+                            cause: "created".into(),
+                        }),
+                        None,
+                    );
+                    self.publish_agent(res.sid, false);
+                    Message::TerminalCreated(TerminalCreated {
+                        session_id: res.sid,
+                        frame,
+                    })
+                }
+                Err(e) => {
+                    if !self.terminals.contains_key(&res.sid)
+                        && fs::symlink_metadata(&res.sock_path).is_ok()
+                    {
+                        self.late_holders.insert(
+                            res.sid,
+                            PendingHolder {
+                                sock_path: res.sock_path,
+                                error: e.message.clone(),
+                                next_retry_ms: steady_now_ms() + 250,
+                                in_flight: false,
+                            },
+                        );
+                    }
+                    Message::ErrorResponse(ErrorResponse {
+                        code: e.code,
+                        message: e.message,
+                    })
+                }
+            };
+            if alive_owner {
+                if let Ok(raw) = encode(&Packet {
+                    request_id: res.req_id,
+                    message: reply_msg,
+                }) {
+                    self.enqueue_to(res.client_fd, Rc::new(raw));
+                }
+            }
+        }
+    }
+
+    fn seed_pane_identities(&mut self, nodes: &mut [SplitNode]) {
+        for n in nodes.iter_mut() {
+            if n.is_split || n.kind != PaneKind::Terminal || n.session_id.0 == 0 {
+                continue;
+            }
+            if let Some(ag) = self.resolved_status(n.session_id) {
+                if n.keep.harness.is_empty() && !ag.harness.is_empty() {
+                    n.keep.harness = ag.harness;
+                }
+                if n.keep.external_session_id.is_empty() && !ag.external_session_id.is_empty() {
+                    n.keep.external_session_id = ag.external_session_id;
+                }
+            }
+            if n.keep.cwd.is_empty() {
+                if let Some(p) = self.probes.get(&n.session_id) {
+                    let c = if !p.process.cwd.is_empty() {
+                        &p.process.cwd
+                    } else {
+                        &p.launch_cwd
+                    };
+                    if !c.is_empty() {
+                        n.keep.cwd = c.clone();
+                    }
+                }
+            }
+        }
+    }
+
     fn handle_request(&mut self, cfd: RawFd, msg: Message) -> Result<(Message, Option<u64>), Problem> {
         if let Message::Hello(h) = msg {
             if h.version < PROTOCOL_VERSION || h.version > LIFECYCLE_SERVER_REVISION {
@@ -1260,6 +2982,12 @@ impl DaemonServer {
                 return Err(Problem::invalid("duplicate Hello"));
             }
             c.bridge = h.client_name == "side2-mcp" || h.client_name.starts_with("side2-mcp:");
+            c.bound_session_id = h
+                .client_name
+                .strip_prefix("side2-mcp:sid=")
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(SessionId)
+                .unwrap_or(SessionId(0));
             c.config_capable = h.version >= CONFIG_SERVER_REVISION;
             c.ready = true;
             return Ok((
@@ -1279,7 +3007,37 @@ impl DaemonServer {
             return Err(Problem::new(ErrorCode::Version, "send Hello first"));
         }
 
+        let caller = self
+            .clients
+            .get(&cfd)
+            .map(|c| c.caller.clone())
+            .unwrap_or_default();
+        let spec = authorize_message(&caller, &msg)?;
+        if spec.kind != OpKind::Read {
+            self.audit.record(&AuditEntry {
+                ts_ms: wall_now_ms(),
+                principal: caller.principal.clone(),
+                token_id: caller.token_id.clone(),
+                host: "local".into(),
+                op: spec.name.to_string(),
+                scope: side2_core::format_scopes(spec.required_scopes),
+                target: String::new(),
+                decision: "allow".into(),
+                outcome: "ok".into(),
+            });
+        }
+
         let reply = match msg {
+            Message::AuthenticateToken(m) => {
+                let now = wall_now_ms();
+                let Some(ctx) = self.auth.verify_token(&m.token, now, true) else {
+                    return Err(Problem::invalid("invalid or revoked token"));
+                };
+                if let Some(c) = self.clients.get_mut(&cfd) {
+                    c.caller = ctx;
+                }
+                Message::Ack(Ack {})
+            }
             Message::ClientNegotiate(m) => {
                 let c = self
                     .clients
@@ -1499,12 +3257,46 @@ impl DaemonServer {
                     .ok_or_else(|| Problem::missing("unknown terminal"))?;
                 Message::AgentStatusUpdate(st)
             }
+            Message::AgentTurnReport(m) => {
+                if m.round_id.is_empty()
+                    || m.round_id.len() > 128
+                    || !valid_utf8(m.round_id.as_bytes())
+                    || (!m.outcome.is_empty()
+                        && ((m.report.state != AgentState::Idle
+                            && m.report.state != AgentState::Exited)
+                            || !matches!(
+                                m.outcome.as_str(),
+                                "completed" | "cancelled" | "failed"
+                            )))
+                {
+                    return Err(Problem::invalid("invalid round metadata"));
+                }
+                let sid = m.report.session_id;
+                if let Some(s) = self.agent_dir.find(sid.0) {
+                    if !s.reported_round.is_empty()
+                        && ((m.report.state != AgentState::Working
+                            && s.reported_round != m.round_id)
+                            || (m.report.state == AgentState::Working
+                                && !s.active
+                                && s.reported_round == m.round_id))
+                    {
+                        return Err(Problem::invalid("stale round report"));
+                    }
+                }
+                self.with_holder_rpc(sid, |t| t.apply_agent_report(m.report.clone()))?;
+                let st = self
+                    .publish_agent_with_turn(sid, false, Some(&m), None)
+                    .ok_or_else(|| Problem::missing("unknown terminal"))?;
+                Message::AgentStatusUpdate(st)
+            }
             Message::AgentStatusList(_) => {
-                let items: Vec<AgentStatusUpdate> = self
-                    .terminals
-                    .values()
-                    .map(|t| t.current_agent_status().clone())
-                    .collect();
+                let sids: Vec<SessionId> = self.terminals.keys().copied().collect();
+                let mut items = Vec::with_capacity(sids.len());
+                for sid in sids {
+                    if let Some(st) = self.resolved_status(sid) {
+                        items.push(st);
+                    }
+                }
                 let alerts: Vec<TerminalStatusUpdate> = self
                     .terminals
                     .iter()
@@ -1597,6 +3389,7 @@ impl DaemonServer {
             Message::TabCreate(mut m) => {
                 let mut dummy = 0u32;
                 flatten_split_nodes(&mut m.nodes, &mut dummy);
+                self.seed_pane_identities(&mut m.nodes);
                 let tab = self.store.tab_create(&m, true)?;
                 let ws = self.store.workspace().clone();
                 self.emit(
@@ -1608,6 +3401,7 @@ impl DaemonServer {
             Message::TabUpdate(mut m) => {
                 let before = self.store.referenced_sessions();
                 flatten_split_nodes(&mut m.nodes, &mut m.active_leaf);
+                self.seed_pane_identities(&mut m.nodes);
                 let tab = self.store.tab_update(&m)?;
                 let ws = self.store.workspace().clone();
                 self.emit(
@@ -1739,12 +3533,14 @@ impl DaemonServer {
                 Message::Ack(Ack {})
             }
             Message::TabSelect(m) => {
+                let tid = m.tab_id;
                 let s = self.store.tab_select(&m)?;
                 let ws = self.store.workspace().clone();
                 self.emit(
                     Message::WorkspaceStateUpdated(WorkspaceStateUpdated { state: ws }),
                     None,
                 );
+                self.recover_pending_for_tab(tid);
                 Message::SpaceState(s)
             }
             Message::ConfigManifestGet(_) => {
@@ -1775,48 +3571,192 @@ impl DaemonServer {
                 Message::Ack(Ack {})
             }
             Message::ImageFetch(m) => Message::ImageData(fetch_image(&m)?),
-            Message::TranscriptFind(m) => {
+            Message::ImageUpload(m) => {
                 let sid = m.session_id;
-                if m.cwd.is_empty() && m.external_session_id.is_empty() {
-                    if self
-                        .terminals
-                        .get(&sid)
-                        .is_some_and(|t| t.is_held() && t.summary.alive)
-                    {
-                        let _ = self.with_holder_rpc(sid, |t| t.blocks(1));
-                    }
-                }
-                let (harness, ext_id) = self
+                let alive = self
                     .terminals
                     .get(&sid)
-                    .map(|t| {
-                        let ag = t.current_agent_status();
-                        (
-                            if m.harness.is_empty() {
-                                ag.harness.clone()
-                            } else {
-                                m.harness.clone()
-                            },
-                            if m.external_session_id.is_empty() {
-                                ag.external_session_id.clone()
-                            } else {
-                                m.external_session_id.clone()
-                            },
-                        )
-                    })
-                    .unwrap_or((m.harness, m.external_session_id));
-                Message::TranscriptPath(TranscriptPath {
-                    path: String::new(),
-                    harness,
-                    external_session_id: ext_id,
-                })
+                    .ok_or_else(|| Problem::missing("unknown terminal"))?
+                    .summary
+                    .alive;
+                if !alive {
+                    return Err(Problem::missing("terminal has exited"));
+                }
+                Message::ImageUploaded(store_image_upload(&self.state_dir, &m)?)
+            }
+            Message::TranscriptTail(m) => Message::TranscriptChunk(tail_transcript(&m)?),
+            Message::TranscriptWatch(m) => {
+                let cookie = self
+                    .clients
+                    .get(&cfd)
+                    .map(|c| c.cookie)
+                    .ok_or_else(|| Problem::io("client gone"))?;
+                let upd = self
+                    .transcript_watcher
+                    .watch(cookie, &m.path, m.offset, m.max_bytes)?;
+                Message::TranscriptUpdate(upd)
+            }
+            Message::TranscriptUnwatch(m) => {
+                if let Some(cookie) = self.clients.get(&cfd).map(|c| c.cookie) {
+                    self.transcript_watcher.unwatch(cookie, &m.path);
+                }
+                Message::Ack(Ack {})
+            }
+            Message::TranscriptFind(mut m) => {
+                let sid = m.session_id;
+                let mut earliest_ms = 0u64;
+                let mut should_bind = false;
+                let mut matched_cwd = String::new();
+                if self.terminals.contains_key(&sid) {
+                    let ag = self.resolved_status(sid).unwrap_or_default();
+                    let alive = self.terminals.get(&sid).is_some_and(|t| t.summary.alive);
+                    let is_held = self.terminals.get(&sid).is_some_and(|t| t.is_held());
+                    let (created_ms, proc_cwd, launch_cwd) = self
+                        .probes
+                        .get(&sid)
+                        .map(|p| (p.created_ms, p.process.cwd.clone(), p.launch_cwd.clone()))
+                        .unwrap_or((0, String::new(), String::new()));
+                    let mut observed_cwd = if !proc_cwd.is_empty() {
+                        proc_cwd
+                    } else {
+                        launch_cwd
+                    };
+                    if m.harness.is_empty() {
+                        m.harness = ag.harness.clone();
+                    }
+                    if m.external_session_id.is_empty() && m.harness == ag.harness {
+                        m.external_session_id = ag.external_session_id.clone();
+                    }
+                    if m.cwd.is_empty() && m.external_session_id.is_empty() {
+                        if observed_cwd.is_empty() && alive && is_held {
+                            if let Ok(b) = self.with_holder_rpc(sid, |t| t.blocks(1)) {
+                                observed_cwd = b.cwd;
+                            }
+                        }
+                        m.cwd = observed_cwd.clone();
+                    }
+                    if m.external_session_id.is_empty() {
+                        earliest_ms = created_ms;
+                    }
+                    should_bind = alive
+                        && ag.external_session_id.is_empty()
+                        && (ag.harness.is_empty() || ag.harness == m.harness);
+                    matched_cwd = m.cwd.clone();
+                }
+
+                let mut found = find_transcript(&m, earliest_ms);
+                if !found.path.is_empty() && should_bind {
+                    let mut conflict = false;
+                    // Reject transcripts already owned by another pane or session
+                    for tab in &self.store.workspace().tabs {
+                        for node in &tab.nodes {
+                            if !node.is_split
+                                && node.kind == PaneKind::Terminal
+                                && node.session_id != sid
+                                && node.keep.external_session_id == found.external_session_id
+                            {
+                                conflict = true;
+                            }
+                        }
+                    }
+                    let other_sids: Vec<SessionId> = self
+                        .terminals
+                        .iter()
+                        .filter(|(&other, t)| other != sid && t.summary.alive)
+                        .map(|(&other, _)| other)
+                        .collect();
+                    for other in other_sids {
+                        let oag = self.resolved_status(other).unwrap_or_default();
+                        if !oag.external_session_id.is_empty()
+                            && oag.external_session_id == found.external_session_id
+                        {
+                            conflict = true;
+                            break;
+                        }
+                        let ocwd = self
+                            .probes
+                            .get(&other)
+                            .map(|p| {
+                                if !p.process.cwd.is_empty() {
+                                    p.process.cwd.clone()
+                                } else {
+                                    p.launch_cwd.clone()
+                                }
+                            })
+                            .unwrap_or_default();
+                        if !matched_cwd.is_empty()
+                            && oag.harness == found.harness
+                            && oag.external_session_id.is_empty()
+                            && workspace_path(&ocwd) == workspace_path(&matched_cwd)
+                        {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                    if conflict {
+                        found = TranscriptPath::default();
+                    } else if !found.external_session_id.is_empty() {
+                        let probe = self.probes.entry(sid).or_default();
+                        probe.discovered_harness = found.harness.clone();
+                        probe.discovered_external_id = found.external_session_id.clone();
+                        self.publish_agent(sid, false);
+                    }
+                }
+                Message::TranscriptPath(found)
+            }
+            // Prompt V1/V2 & DaemonReload
+            Message::PromptsRead(_) => Message::PromptListing(self.mcp.prompts_v1()),
+            Message::PromptsV2Read(_) => Message::PromptV2Listing(self.mcp.prompts_v2()),
+            Message::PromptAnswer(m) => {
+                let (res, notify) = self.mcp.answer_v1(&m)?;
+                if let Some((pfd, prid, resp, v2res)) = notify {
+                    self.emit_prompt_result(v2res);
+                    if let Ok(raw) = encode(&Packet {
+                        request_id: prid,
+                        message: Message::McpResponse(resp),
+                    }) {
+                        self.enqueue_to(pfd, Rc::new(raw));
+                    }
+                }
+                Message::PromptResult(res)
+            }
+            Message::PromptV2Answer(m) => {
+                let (res, notify) = self.mcp.answer_v2(&m)?;
+                if let Some((pfd, prid, resp, v2res)) = notify {
+                    self.emit_prompt_result(v2res);
+                    if let Ok(raw) = encode(&Packet {
+                        request_id: prid,
+                        message: Message::McpResponse(resp),
+                    }) {
+                        self.enqueue_to(pfd, Rc::new(raw));
+                    }
+                }
+                Message::PromptV2Result(res)
+            }
+            Message::DaemonReload(_) => {
+                let note = McpNotification {
+                    json: json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+                        .to_string(),
+                };
+                if let Ok(raw) = encode(&Packet {
+                    request_id: RequestId(0),
+                    message: Message::McpNotification(note),
+                }) {
+                    let blob = Rc::new(raw);
+                    let targets: Vec<RawFd> = self
+                        .clients
+                        .iter()
+                        .filter(|(_, c)| c.ready && c.bridge && !c.drop_flag && !c.closing)
+                        .map(|(&fd, _)| fd)
+                        .collect();
+                    for tfd in targets {
+                        self.enqueue_to(tfd, blob.clone());
+                    }
+                }
+                Message::Ack(Ack {})
             }
             // Clean compatibility stubs for dropped editor/buffer/LSP/syntax subsystem (Step 0 cut)
             Message::BufferList(_) => Message::BufferListing(BufferListing { buffers: Vec::new() }),
-            Message::PromptsRead(_) => Message::PromptListing(PromptListing { prompts: Vec::new() }),
-            Message::PromptsV2Read(_) => {
-                Message::PromptV2Listing(PromptV2Listing { prompts: Vec::new() })
-            }
             Message::BufferOpen(_)
             | Message::BufferGet(_)
             | Message::BufferEdit(_)
@@ -1950,6 +3890,36 @@ impl DaemonServer {
             let rid = pkt.request_id;
             let is_ready = self.clients.get(&cfd).is_some_and(|c| c.ready);
             if is_ready {
+                if let Message::McpRequest(m) = pkt.message {
+                    self.handle_mcp_request(cfd, rid, m.json);
+                    continue;
+                }
+                if self.use_holders {
+                    if let Message::TerminalCreate(ref tc) = pkt.message {
+                        let caller = self
+                            .clients
+                            .get(&cfd)
+                            .map(|c| c.caller.clone())
+                            .unwrap_or_default();
+                        match authorize_message(&caller, &pkt.message)
+                            .and_then(|_| self.start_async_holder_create(cfd, rid, tc))
+                        {
+                            Ok(()) => continue,
+                            Err(e) => {
+                                if let Ok(raw) = encode(&Packet {
+                                    request_id: rid,
+                                    message: Message::ErrorResponse(ErrorResponse {
+                                        code: e.code,
+                                        message: e.message,
+                                    }),
+                                }) {
+                                    self.enqueue_to(cfd, Rc::new(raw));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
                 match self.dispatch_async_holder(cfd, rid, &pkt.message) {
                     Ok(true) => continue,
                     Ok(false) => {}
@@ -2174,6 +4144,14 @@ impl DaemonServer {
         for p in self.late_holders.values() {
             soonest = soonest.min(p.next_retry_ms);
         }
+        let ws_t = self.ws_v2.next_timeout_ms(now);
+        soonest = soonest.min(now + ws_t);
+        if self.reboot_cfg.mode == side2_core::RebootRecoveryMode::Eager
+            && !self.pending_recoveries.is_empty()
+            && self.auto_recovered_count < self.reboot_cfg.max_auto
+        {
+            soonest = soonest.min(self.next_recovery_ms);
+        }
         if soonest <= now {
             0
         } else {
@@ -2181,16 +4159,51 @@ impl DaemonServer {
         }
     }
 
+    fn drain_transcript_watcher(&mut self, poll_inotify: bool) {
+        let updates = if poll_inotify {
+            self.transcript_watcher.drain()
+        } else {
+            self.transcript_watcher.drain_pending(side2_core::DEFAULT_TICK_BUDGET_BYTES)
+        };
+        for (cookie, upd) in updates {
+            if cookie == WS_V2_TRANSCRIPT_COOKIE {
+                let ws = self.store.workspace().clone();
+                self.ws_v2
+                    .on_transcript_update(&self.ep, &upd, &self.local_host, &ws);
+                continue;
+            }
+            let target_fd = self
+                .clients
+                .iter()
+                .find(|(_, c)| c.cookie == cookie && c.ready && !c.drop_flag && !c.closing)
+                .map(|(&fd, _)| fd);
+            if let Some(cfd) = target_fd {
+                if let Ok(raw) = encode(&Packet {
+                    request_id: RequestId(0),
+                    message: Message::TranscriptUpdate(upd),
+                }) {
+                    self.enqueue_to(cfd, Rc::new(raw));
+                }
+            }
+        }
+    }
+
     pub fn run(&mut self) {
         let mut events = epoll::EventVec::with_capacity(64);
         while self.running {
-            if self.ep.wait(&mut events, self.next_timeout_ms()).is_err() {
+            let timeout = if self.transcript_watcher.has_pending_work() {
+                0
+            } else {
+                self.next_timeout_ms()
+            };
+            if self.ep.wait(&mut events, timeout).is_err() {
                 break;
             }
             let list: Vec<(RawFd, epoll::EventFlags)> = events
                 .iter()
                 .map(|ev| (ev.data.u64() as RawFd, ev.flags))
                 .collect();
+            let tw_fd = self.transcript_watcher.raw_fd();
             for (efd, flags) in list {
                 if !self.running {
                     break;
@@ -2203,16 +4216,59 @@ impl DaemonServer {
                             .add(fd, epoll::EventFlags::IN | epoll::EventFlags::RDHUP)
                             .is_ok()
                         {
-                            self.clients.insert(fd, Client::new(sock));
+                            let cookie = self.next_client_cookie;
+                            self.next_client_cookie += 1;
+                            self.clients.insert(fd, Client::new(sock, cookie));
                         }
                     }
+                } else if self.ws_v2.accept_if_listener(&self.ep, efd) {
+                    // Accepted incoming WS / WSS connection(s)
                 } else if efd == self.signals.as_raw_fd() {
                     self.handle_signal();
                 } else if efd == self.wakeup_efd.as_raw_fd() {
                     drain_eventfd(self.wakeup_efd.as_raw_fd());
                     self.poll_reconnects();
+                    self.poll_launches();
+                } else if tw_fd == Some(efd) {
+                    self.drain_transcript_watcher(true);
                 } else if self.masters.contains_key(&efd) {
                     self.handle_terminal_fd(efd, flags);
+                } else if self.ws_v2.owns_fd(efd) {
+                    let (needs_upgrade, mut texts, _alive) =
+                        self.ws_v2.pump_client_io(&self.ep, efd, flags);
+                    if needs_upgrade {
+                        let terms = self.collect_ws_terminal_infos();
+                        let ws = self.store.workspace().clone();
+                        let listeners = self.ws_v2.listeners_json();
+                        let local_host = self.local_host.clone();
+                        let did = self.id.0;
+                        let boot_id = self.boot_id.clone();
+                        let epoch = self.ws_v2.epoch;
+                        let cursor = self.ws_v2.cursor;
+                        let pipelined = self.ws_v2.try_upgrade_client(
+                            &self.ep,
+                            efd,
+                            &mut self.auth,
+                            |caller| {
+                                crate::ws_v2::build_welcome_json(
+                                    caller,
+                                    &local_host,
+                                    did,
+                                    &boot_id,
+                                    epoch,
+                                    cursor,
+                                    &ws,
+                                    &terms,
+                                    listeners,
+                                )
+                            },
+                        );
+                        texts.extend(pipelined);
+                    }
+                    for txt in texts {
+                        self.handle_ws_v2_message(efd, &txt);
+                    }
+                    self.drain_pending_ws_transcript_lookups();
                 } else if self.clients.contains_key(&efd) {
                     if flags.intersects(epoll::EventFlags::IN | epoll::EventFlags::RDHUP) {
                         self.read_client(efd);
@@ -2230,10 +4286,21 @@ impl DaemonServer {
                 }
             }
 
+            if self.transcript_watcher.has_pending_work() {
+                self.drain_transcript_watcher(false);
+            }
             self.poll_reconnects();
+            self.poll_launches();
+            self.probe_local_agents();
+            self.tick_reboot_recovery();
 
-            // Expire timed-out pending holder RPCs
+            // Expire timed-out pending holder RPCs & WS idle pings
             let now = steady_now_ms();
+            self.ws_v2.tick(&self.ep, now);
+            let (_, unwatch_paths) = self.ws_v2.cleanup_dropped(&self.ep);
+            for p in unwatch_paths {
+                self.transcript_watcher.unwatch(WS_V2_TRANSCRIPT_COOKIE, &p);
+            }
             let rpc_sids: Vec<SessionId> = self
                 .terminals
                 .iter()
@@ -2286,7 +4353,12 @@ impl DaemonServer {
                 .collect();
             for cfd in drop_fds {
                 self.ep.delete(cfd);
-                self.clients.remove(&cfd);
+                if let Some(c) = self.clients.remove(&cfd) {
+                    self.transcript_watcher.remove_client(c.cookie);
+                    for res in self.mcp.disconnected(c.cookie) {
+                        self.emit_prompt_result(res);
+                    }
+                }
             }
 
             self.retry_late_holders();
@@ -2318,9 +4390,49 @@ pub fn run_daemon_main(args: &[String]) -> i32 {
                 "--no-holders" => cfg.use_holders = false,
                 "--holders" => cfg.use_holders = true,
                 "--allow-mcp-terminal-read" => cfg.allow_mcp_terminal_read = true,
-                "--no-ws-unix" | "--allow-cleartext-ws" | "--ws-v2-tls" | "--no-auto-update" => {}
+                "--no-ws-unix" => cfg.disable_ws_unix = true,
+                "--allow-cleartext-ws" => cfg.ws_v2.allow_cleartext_ws = true,
+                "--ws-v2-tls" | "--no-auto-update" => {}
                 "--socket" => cfg.socket_path = PathBuf::from(next_val(&mut i, "--socket")?),
                 "--state-dir" => cfg.state_dir = PathBuf::from(next_val(&mut i, "--state-dir")?),
+                "--ws-unix" => {
+                    cfg.disable_ws_unix = false;
+                    cfg.ws_v2.ws_unix_path = Some(PathBuf::from(next_val(&mut i, "--ws-unix")?));
+                }
+                "--ws-v2-listen" => {
+                    cfg.ws_v2.tcp_listen_addr = next_val(&mut i, "--ws-v2-listen")?;
+                }
+                "--ws-v2-tls-listen" => {
+                    cfg.ws_v2.tls_listen_addr = next_val(&mut i, "--ws-v2-tls-listen")?;
+                }
+                "--ws-v2-tls-cert" => {
+                    cfg.ws_v2.tls_cert_path = PathBuf::from(next_val(&mut i, "--ws-v2-tls-cert")?);
+                }
+                "--ws-v2-tls-key" => {
+                    cfg.ws_v2.tls_key_path = PathBuf::from(next_val(&mut i, "--ws-v2-tls-key")?);
+                }
+                "--ws-v2-idle-ping-ms" => {
+                    let raw = next_val(&mut i, "--ws-v2-idle-ping-ms")?;
+                    cfg.ws_v2.idle_ping_ms = parse_reboot_recovery_uint(&raw, "--ws-v2-idle-ping-ms")?;
+                }
+                "--reboot-recovery" => {
+                    cfg.reboot.mode = parse_reboot_recovery_mode(
+                        &next_val(&mut i, "--reboot-recovery")?,
+                        "--reboot-recovery",
+                    )?;
+                }
+                "--reboot-recovery-stagger-ms" => {
+                    cfg.reboot.stagger_ms = parse_reboot_recovery_uint(
+                        &next_val(&mut i, "--reboot-recovery-stagger-ms")?,
+                        "--reboot-recovery-stagger-ms",
+                    )?;
+                }
+                "--reboot-recovery-max" => {
+                    cfg.reboot.max_auto = parse_reboot_recovery_uint(
+                        &next_val(&mut i, "--reboot-recovery-max")?,
+                        "--reboot-recovery-max",
+                    )? as usize;
+                }
                 "--dead-orphan-ttl" => {
                     cfg.reap.dead_orphan_ttl_s =
                         parse_ttl_seconds(&next_val(&mut i, "--dead-orphan-ttl")?, "--dead-orphan-ttl")?;
@@ -2347,11 +4459,8 @@ pub fn run_daemon_main(args: &[String]) -> i32 {
                 "--log-format" => {
                     set_log_format(parse_log_format(&next_val(&mut i, "--log-format")?)?);
                 }
-                // Accept Phase 2/3 daemon flags cleanly as no-op for now so existing scripts work
-                "--ws-unix" | "--ws-v2-listen" | "--ws-v2-tls-listen" | "--ws-v2-tls-cert"
-                | "--ws-v2-tls-key" | "--ws-v2-idle-ping-ms" | "--mesh-listen" | "--lsp-cmd"
-                | "--auto-update" | "--update-channel" | "--reboot-recovery"
-                | "--reboot-recovery-stagger-ms" | "--reboot-recovery-max" => {
+                // Accept Phase 3 daemon flags cleanly as no-op for now so existing scripts work
+                "--mesh-listen" | "--lsp-cmd" | "--auto-update" | "--update-channel" => {
                     let _ = next_val(&mut i, opt)?;
                 }
                 other => {
@@ -2359,6 +4468,28 @@ pub fn run_daemon_main(args: &[String]) -> i32 {
                         cfg.socket_path = PathBuf::from(v);
                     } else if let Some(v) = other.strip_prefix("--state-dir=") {
                         cfg.state_dir = PathBuf::from(v);
+                    } else if let Some(v) = other.strip_prefix("--ws-unix=") {
+                        cfg.disable_ws_unix = false;
+                        cfg.ws_v2.ws_unix_path = Some(PathBuf::from(v));
+                    } else if let Some(v) = other.strip_prefix("--ws-v2-listen=") {
+                        cfg.ws_v2.tcp_listen_addr = v.to_string();
+                    } else if let Some(v) = other.strip_prefix("--ws-v2-tls-listen=") {
+                        cfg.ws_v2.tls_listen_addr = v.to_string();
+                    } else if let Some(v) = other.strip_prefix("--ws-v2-tls-cert=") {
+                        cfg.ws_v2.tls_cert_path = PathBuf::from(v);
+                    } else if let Some(v) = other.strip_prefix("--ws-v2-tls-key=") {
+                        cfg.ws_v2.tls_key_path = PathBuf::from(v);
+                    } else if let Some(v) = other.strip_prefix("--ws-v2-idle-ping-ms=") {
+                        cfg.ws_v2.idle_ping_ms =
+                            parse_reboot_recovery_uint(v, "--ws-v2-idle-ping-ms")?;
+                    } else if let Some(v) = other.strip_prefix("--reboot-recovery=") {
+                        cfg.reboot.mode = parse_reboot_recovery_mode(v, "--reboot-recovery")?;
+                    } else if let Some(v) = other.strip_prefix("--reboot-recovery-stagger-ms=") {
+                        cfg.reboot.stagger_ms =
+                            parse_reboot_recovery_uint(v, "--reboot-recovery-stagger-ms")?;
+                    } else if let Some(v) = other.strip_prefix("--reboot-recovery-max=") {
+                        cfg.reboot.max_auto =
+                            parse_reboot_recovery_uint(v, "--reboot-recovery-max")? as usize;
                     } else if let Some(v) = other.strip_prefix("--dead-orphan-ttl=") {
                         cfg.reap.dead_orphan_ttl_s = parse_ttl_seconds(v, "--dead-orphan-ttl")?;
                     } else if let Some(v) = other.strip_prefix("--dead-kept-ttl=") {
@@ -2373,13 +4504,11 @@ pub fn run_daemon_main(args: &[String]) -> i32 {
                         set_log_level(parse_log_level(v)?);
                     } else if let Some(v) = other.strip_prefix("--log-format=") {
                         set_log_format(parse_log_format(v)?);
-                    } else if other.starts_with("--ws-")
-                        || other.starts_with("--mesh-")
+                    } else if other.starts_with("--mesh-")
                         || other.starts_with("--auto-update=")
                         || other.starts_with("--update-channel=")
-                        || other.starts_with("--reboot-recovery")
                     {
-                        // Phase 2/3 flag accepted cleanly
+                        // Phase 3 flag accepted cleanly
                     } else {
                         return Err(format!("unknown option {other}"));
                     }

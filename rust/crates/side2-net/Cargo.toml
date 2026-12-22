@@ -4,9 +4,17 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+base64.workspace = true
 libc.workspace = true
+pem.workspace = true
 rand.workspace = true
 rustix.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
 side2-core.workspace = true
+side2-crypto.workspace = true
 side2-proto.workspace = true
 side2-vt.workspace = true
