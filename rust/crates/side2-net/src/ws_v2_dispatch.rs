@@ -88,6 +88,18 @@ fn req_str(req: &Value, key: &str) -> Result<String, Problem> {
         .ok_or_else(|| Problem::invalid(format!("missing required string field: {key}")))
 }
 
+/// Keep the legacy field precedence for both local and forwarded writes.
+/// Workbench sends printable keystrokes using the `text` spelling.
+pub(crate) fn terminal_input_data(req: &Value) -> Result<String, Problem> {
+    if lookup_param(req, "data").is_some() {
+        req_str(req, "data")
+    } else if lookup_param(req, "bytes").is_some() {
+        req_str(req, "bytes")
+    } else {
+        req_str(req, "text")
+    }
+}
+
 fn req_bool(req: &Value, key: &str, def: bool) -> Result<bool, Problem> {
     let Some(v) = lookup_param(req, key) else {
         return Ok(def);
@@ -1583,13 +1595,7 @@ impl DaemonServer {
             "terminal.input" => {
                 let sid = SessionId(req_u64(req, "session_id")?);
                 check_session(self, sid, audit_target)?;
-                let data = if lookup_param(req, "data").is_some() {
-                    req_str(req, "data")?
-                } else if lookup_param(req, "bytes").is_some() {
-                    req_str(req, "bytes")?
-                } else {
-                    req_str(req, "text")?
-                };
+                let data = terminal_input_data(req)?;
                 self.with_holder_write(sid, |t| t.queue(data.as_bytes()))?;
                 self.note_terminal_activity(sid);
                 Ok(Some(json!({"session_id": sid.0.to_string()})))

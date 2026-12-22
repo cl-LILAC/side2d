@@ -1675,15 +1675,12 @@ impl DaemonServer {
                 "terminal.input" => {
                     let sid = SessionId(p_u64(req, "session_id")?);
                     enforce_resource(caller, target_host, None, Some(sid.0))?;
-                    let data = lookup_param(req, "data")
-                        .or_else(|| lookup_param(req, "bytes"))
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| Problem::invalid("missing data"))?;
+                    let data = crate::ws_v2_dispatch::terminal_input_data(req)?;
                     audit_target = format!("session:{}", sid.0);
                     Ok((
                         Message::TerminalInputBytes(TerminalInputBytes {
                             session_id: sid,
-                            bytes: WireBytes(data.as_bytes().to_vec()),
+                            bytes: WireBytes(data.into_bytes()),
                         }),
                         Some(json!({"session_id": sid.0.to_string(), "host": target_host, "ok": true})),
                     ))

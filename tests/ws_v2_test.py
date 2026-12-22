@@ -1519,11 +1519,14 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         assert ready_f["cols"] == 92 and ready_f["rows"] == 26, ready_f
         assert not screen_contains(ready_f, "HUB_A_LOCAL_ONLY"), ready_f
 
-        # Send terminal.input + string terminal.key ("Enter") to Peer B and verify S2F2 output
-        assert c.call(
-            "terminal.input",
-            {"host": "peer2", "session_id": sid_peer, "data": "REMOTE_STREAM_99"},
-        )["ok"] is True
+        # Workbench sends printable keys as text. All three input fields must
+        # reach the same peer PTY, in order, before the separate Enter event.
+        for field, chunk in (("text", "REMOTE_"), ("bytes", "STREAM_"), ("data", "99")):
+            reply = c.call(
+                "terminal.input",
+                {"host": "peer2", "session_id": sid_peer, field: chunk},
+            )
+            assert reply["ok"] is True, reply
         assert c.call(
             "terminal.key",
             {"host": "peer2", "session_id": sid_peer, "key": "Enter"},
