@@ -1348,19 +1348,20 @@ impl HeldTerminal {
         }
     }
 
-    pub fn current_screen(&self) -> &TerminalFrame {
+    pub(crate) fn screen(&self) -> &TerminalScreen {
         if let Some(local) = &self.local {
-            local.current_screen()
+            local.screen()
         } else {
-            self.screen.current()
+            &self.screen
         }
     }
 
+    pub fn current_screen(&self) -> &TerminalFrame {
+        self.screen().current()
+    }
+
     pub fn attach(&self, seen: Generation) -> TerminalFrame {
-        if let Some(local) = &self.local {
-            return local.attach(seen);
-        }
-        self.screen.attach(seen)
+        self.screen().attach(seen).into_owned()
     }
 
     fn sync_rpc(&mut self, req: Message, mut deadline_ms: u64) -> Result<Message, Problem> {

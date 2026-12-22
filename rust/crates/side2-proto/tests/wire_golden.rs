@@ -37,6 +37,38 @@ fn verify_golden(name: &str, expected_op: u16, req_id: u64, msg: Message, expect
 }
 
 #[test]
+fn s2f2_text_and_space_runs_with_stream_id() {
+    let cells = ["a", "λ", "e\u{301}", " ", "", "β", "⚡"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| Cell {
+            grapheme: text.chars().map(u32::from).collect(),
+            attrs: if i >= 5 { ATTR_BOLD } else { 0 },
+            ..Default::default()
+        })
+        .collect();
+    let frame = TerminalFrame {
+        session_id: SessionId(1),
+        generation: Generation(2),
+        is_full_snapshot: true,
+        cols: 7,
+        rows: 1,
+        changed: vec![Row { y: 0, cells }],
+        ..Default::default()
+    };
+    let expected = from_hex(
+        "53324632 0900 0700 0100 0000 0000 0100
+         0100000000000000 0200000000000000
+         0000 0300
+         00000000 00000000 00000000 0300 0600 61cebb65cc81
+         00000000 00000000 00000000 0200 0000
+         00000000 00000000 01000000 0200 0500 ceb2e29aa1
+         0300000000000000",
+    );
+    assert_eq!(encode_stream_s2f2_frame(&frame, 3), expected);
+}
+
+#[test]
 fn frozen_ordinals_and_caps() {
     assert_eq!(Message::VARIANT_COUNT, 149);
     assert_eq!(PROTOCOL_VERSION, 1);

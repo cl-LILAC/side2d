@@ -512,7 +512,12 @@ impl Terminal {
     }
 
     pub fn attach(&self, seen: Generation) -> TerminalFrame {
-        self.screen.attach(seen)
+        self.screen.attach(seen).into_owned()
+    }
+
+    /// Access the screen for synchronous encoding without copying a snapshot.
+    pub fn screen(&self) -> &TerminalScreen {
+        &self.screen
     }
 
     pub fn current_screen(&self) -> &TerminalFrame {

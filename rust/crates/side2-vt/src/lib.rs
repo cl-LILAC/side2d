@@ -126,6 +126,11 @@ fn to_color(c: Side2VtColor) -> Color {
     }
 }
 
+struct Capture {
+    cols: u16,
+    rows: Vec<Row>,
+}
+
 extern "C" fn collect_cell(
     ctx: *mut c_void,
     y: u32,
@@ -137,7 +142,8 @@ extern "C" fn collect_cell(
     underline: u8,
     wide: u8,
 ) {
-    let rows = unsafe { &mut *(ctx as *mut Vec<Row>) };
+    // Both capture entry points lend the synchronous C callback a Capture.
+    let capture = unsafe { &mut *ctx.cast::<Capture>() };
     let g = if !grapheme.is_null() && grapheme_len > 0 {
         unsafe { std::slice::from_raw_parts(grapheme, grapheme_len as usize).to_vec() }
     } else {
@@ -151,16 +157,15 @@ extern "C" fn collect_cell(
         underline,
         wide,
     };
-    if let Some(last) = rows.last_mut() {
+    if let Some(last) = capture.rows.last_mut() {
         if last.y == y {
             last.cells.push(cell);
             return;
         }
     }
-    rows.push(Row {
-        y,
-        cells: vec![cell],
-    });
+    let mut cells = Vec::with_capacity(usize::from(capture.cols));
+    cells.push(cell);
+    capture.rows.push(Row { y, cells });
 }
 
 pub struct VtAnchor {
@@ -253,19 +258,22 @@ impl VtTerminal {
     }
 
     pub fn read_history_row(&self, y: u32) -> Result<Row, Problem> {
-        let mut rows: Vec<Row> = Vec::with_capacity(1);
+        let mut capture = Capture {
+            cols: self.cols,
+            rows: Vec::with_capacity(1),
+        };
         let rc = unsafe {
             side2_vt_read_history_row(
                 self.raw.as_ptr(),
                 y,
                 collect_cell,
-                (&mut rows as *mut Vec<Row>).cast::<c_void>(),
+                (&mut capture as *mut Capture).cast::<c_void>(),
             )
         };
         if rc != 0 {
             return Err(Problem::io(format!("ghostty read_history_row failed: {rc}")));
         }
-        Ok(rows.into_iter().next().unwrap_or(Row {
+        Ok(capture.rows.into_iter().next().unwrap_or(Row {
             y,
             cells: Vec::new(),
         }))
@@ -289,20 +297,23 @@ impl VtTerminal {
 
     pub fn capture_raw(&mut self, full_override: bool) -> Result<(VtCaptureMeta, Vec<Row>), Problem> {
         let mut meta = VtCaptureMeta::default();
-        let mut changed: Vec<Row> = Vec::new();
+        let mut capture = Capture {
+            cols: self.cols,
+            rows: Vec::new(),
+        };
         let rc = unsafe {
             side2_vt_capture(
                 self.raw.as_ptr(),
                 full_override,
                 &mut meta,
                 collect_cell,
-                (&mut changed as *mut Vec<Row>).cast::<c_void>(),
+                (&mut capture as *mut Capture).cast::<c_void>(),
             )
         };
         if rc != 0 {
             return Err(Problem::io(format!("ghostty capture failed: {rc}")));
         }
-        Ok((meta, changed))
+        Ok((meta, capture.rows))
     }
 
     pub fn capture(&mut self, force_full: bool) -> Result<TerminalFrame, Problem> {

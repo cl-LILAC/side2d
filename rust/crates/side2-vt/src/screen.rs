@@ -1,6 +1,8 @@
 //! Reconnects ask for the latest value of each changed row. The current
 //! screen already owns those values, so history needs only the generations.
 
+use std::borrow::Cow;
+
 use side2_proto::{Generation, Row, SessionId, TerminalFrame};
 
 const REPLAY_WINDOW: u64 = 32;
@@ -84,14 +86,14 @@ impl TerminalScreen {
 
     /// Return a full snapshot for a fresh or stale observer. A viewer with a
     /// usable base gets only the latest rows written since that generation.
-    pub fn attach(&self, seen: Generation) -> TerminalFrame {
+    pub fn attach(&self, seen: Generation) -> Cow<'_, TerminalFrame> {
         let current = &self.frame;
         if seen.0 == 0
             || seen < self.oldest_base
             || seen > current.generation
             || current.generation.0 - seen.0 > REPLAY_WINDOW
         {
-            return current.clone();
+            return Cow::Borrowed(current);
         }
         let changed = self
             .changed_at
@@ -100,11 +102,11 @@ impl TerminalScreen {
             .filter(|(generation, _)| **generation > seen)
             .map(|(_, row)| row.clone())
             .collect();
-        TerminalFrame {
+        Cow::Owned(TerminalFrame {
             is_full_snapshot: false,
             changed,
             ..*current
-        }
+        })
     }
 }
 
@@ -191,7 +193,7 @@ mod tests {
             let recent = &history[history.len().saturating_sub(32)..];
             for seen in 0..=n + 1 {
                 assert_eq!(
-                    screen.attach(Generation(seen)),
+                    screen.attach(Generation(seen)).into_owned(),
                     replay(recent, &current, Generation(seen)),
                     "generation {n}, observer {seen}"
                 );
@@ -217,6 +219,7 @@ mod tests {
         update.is_full_snapshot = false;
         screen.apply(update.clone());
         assert!(screen.attach(Generation(3)).is_full_snapshot);
+        assert!(matches!(screen.attach(Generation(0)), Cow::Borrowed(_)));
         assert_eq!(screen.current().changed, vec![row(0, 97), row(1, 99)]);
         update.generation = Generation(1);
         update.is_full_snapshot = true;
