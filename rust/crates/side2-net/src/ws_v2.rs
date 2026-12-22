@@ -80,6 +80,7 @@ pub struct WsV2Config {
     pub ws_unix_path: Option<PathBuf>,
     pub tcp_listen_addr: String,
     pub allow_cleartext_ws: bool,
+    pub ws_v2_tls: bool,
     pub tls_listen_addr: String,
     pub tls_cert_path: PathBuf,
     pub tls_key_path: PathBuf,
@@ -92,6 +93,7 @@ impl Default for WsV2Config {
             ws_unix_path: None,
             tcp_listen_addr: String::new(),
             allow_cleartext_ws: false,
+            ws_v2_tls: false,
             tls_listen_addr: String::new(),
             tls_cert_path: PathBuf::new(),
             tls_key_path: PathBuf::new(),
@@ -484,7 +486,32 @@ impl WsV2State {
         let mut tcp_tls_cfg = None;
 
         if !cfg.tcp_listen_addr.is_empty() {
-            if let Some((chain, key)) = find_installed_wss_certs()? {
+            if cfg.ws_v2_tls {
+                let (chain, key) = if !cfg.tls_cert_path.as_os_str().is_empty()
+                    || !cfg.tls_key_path.as_os_str().is_empty()
+                {
+                    if cfg.tls_cert_path.as_os_str().is_empty()
+                        || cfg.tls_key_path.as_os_str().is_empty()
+                    {
+                        return Err(Problem::invalid(
+                            "--ws-v2-tls requires both --ws-v2-tls-cert and --ws-v2-tls-key",
+                        ));
+                    }
+                    (cfg.tls_cert_path.clone(), cfg.tls_key_path.clone())
+                } else if let Some(pair) = find_installed_wss_certs()? {
+                    pair
+                } else {
+                    return Err(Problem::invalid(
+                        "--ws-v2-tls requires --ws-v2-tls-cert/--ws-v2-tls-key or installed WSS certs",
+                    ));
+                };
+                let sc = build_wss_server_config(&chain, &key)?;
+                let (l, bound) = bind_tcp_listener(&cfg.tcp_listen_addr, true)?;
+                ep.add(l.as_raw_fd(), epoll::EventFlags::IN)?;
+                tcp_listener = Some(l);
+                tcp_bound_addr = bound;
+                tcp_tls_cfg = Some(sc);
+            } else if let Some((chain, key)) = find_installed_wss_certs()? {
                 let sc = build_wss_server_config(&chain, &key)?;
                 let (l, bound) = bind_tcp_listener(&cfg.tcp_listen_addr, true)?;
                 ep.add(l.as_raw_fd(), epoll::EventFlags::IN)?;

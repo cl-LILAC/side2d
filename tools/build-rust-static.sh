@@ -86,23 +86,40 @@ build_arch() {
       --jobs "${SIDE2_JOBS:-4}"
 
   local built="$ROOT/rust/target/$rust_target/release/side2d"
-  local out="$ROOT/dist/side2d-rs-$arch"
-  cp -f "$built" "$out.tmp.$$"
-  chmod +x "$out.tmp.$$"
-  mv -f "$out.tmp.$$" "$out"
+  local canonical_out
+  if [[ "$arch" == "x86_64" ]]; then
+    canonical_out="$ROOT/dist/side2d"
+  elif [[ "$arch" == "aarch64" ]]; then
+    canonical_out="$ROOT/dist/side2d-arm64"
+  else
+    canonical_out="$ROOT/dist/side2d-$arch"
+  fi
+  local alias_out="$ROOT/dist/side2d-rs-$arch"
+  cp -f "$built" "$canonical_out.tmp.$$"
+  chmod +x "$canonical_out.tmp.$$"
+  mv -f "$canonical_out.tmp.$$" "$canonical_out"
+  cp -f "$canonical_out" "$alias_out.tmp.$$"
+  chmod +x "$alias_out.tmp.$$"
+  mv -f "$alias_out.tmp.$$" "$alias_out"
+  if [[ "$arch" == "x86_64" && "${SIDE2_INSTALL_BUILD_ALIAS:-0}" == "1" ]]; then
+    mkdir -p "$ROOT/build"
+    cp -f "$canonical_out" "$ROOT/build/side2d.tmp.$$"
+    chmod +x "$ROOT/build/side2d.tmp.$$"
+    mv -f "$ROOT/build/side2d.tmp.$$" "$ROOT/build/side2d"
+  fi
 
-  echo "=== Verifying static ELF: $out ==="
-  file "$out" || true
+  echo "=== Verifying static ELF: $canonical_out ==="
+  file "$canonical_out" || true
   if command -v readelf >/dev/null 2>&1; then
-    if readelf -d "$out" 2>/dev/null | grep -q NEEDED; then
-      echo "ERROR: dynamic NEEDED entries found in $out!" >&2
-      readelf -d "$out" | grep NEEDED >&2
+    if readelf -d "$canonical_out" 2>/dev/null | grep -q NEEDED; then
+      echo "ERROR: dynamic NEEDED entries found in $canonical_out!" >&2
+      readelf -d "$canonical_out" | grep NEEDED >&2
       exit 1
     fi
     echo "readelf -d: zero DT_NEEDED entries (100% static)"
   fi
-  ls -lh "$out"
-  sha256sum "$out"
+  ls -lh "$canonical_out"
+  sha256sum "$canonical_out"
 }
 
 ARCH_ARG="${1:-x86_64}"

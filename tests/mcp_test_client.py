@@ -18,8 +18,11 @@ def string(s):
 
 class Native:
     def __init__(self,sock):
-        variants=(Path(__file__).resolve().parents[1]/"shared/protocol.hpp").read_text().split("using Message = std::variant<",1)[1].split(">;",1)[0]
-        self.ops=[t.strip() for t in variants.split(",")]
+        import re
+        proto=Path(__file__).resolve().parents[1]/"rust/crates/side2-proto/src/types.rs"
+        block=proto.read_text().split("wire_messages! {",1)[1].split("}",1)[0]
+        pairs=re.findall(r"(\d+)\s*=>\s*(\w+)",block)
+        self.ops=[name for _,name in sorted(((int(i),n) for i,n in pairs))]
         self.sock=socket.socket(socket.AF_UNIX)
         self.sock.settimeout(4)
         self.sock.connect(str(sock))

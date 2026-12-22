@@ -567,86 +567,8 @@ def main():
         c_reconn.close()
 
         # ------------------------------------------------------------------
-        # 5. Legacy phone_token one-time import & permanent revocation
+        # 5. Legacy Phone Protocol v1 (ws-serve / phone_token) retired in Rust port.
         # ------------------------------------------------------------------
-        tok_list = json.loads(run_ctl(ctl, sock_a, ["token", "list", "--json"], env=env_a).stdout.decode())
-        legacy_entries = [t for t in tok_list["tokens"] if t["token_id"] == "legacy-phone"]
-        assert len(legacy_entries) == 1 and legacy_entries[0]["v1_only"] is True and legacy_entries[0]["active"] is True, legacy_entries
-
-        # Legacy phone_token MUST be rejected on side2.v2 (both UDS and TCP)!
-        c_v2_legacy_uds = WsClient(unix_path=ws_a, bearer=legacy_secret)
-        assert c_v2_legacy_uds.status == 401, c_v2_legacy_uds.status
-        c_v2_legacy_uds.close()
-
-        c_v2_legacy_tcp = WsClient(tcp_port=ws_tcp_port, bearer=legacy_secret)
-        assert c_v2_legacy_tcp.status == 401, c_v2_legacy_tcp.status
-        c_v2_legacy_tcp.close()
-
-        # Legacy phone_token MUST work on v1 ws-serve!
-        v1_port = free_tcp_port()
-        ws_v1 = subprocess.Popen(
-            [
-                str(ctl), "--socket", str(sock_a),
-                "ws-serve",
-                "--listen", f"127.0.0.1:{v1_port}",
-                "--token-file", str(phone_token_file),
-                "--state-dir", str(state_a),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env_a,
-        )
-        procs.append(ws_v1)
-        wait_for_tcp(v1_port)
-
-        restricted = WsClient(tcp_port=v1_port, path="/v1",
-                              protocol="side2.phone.v1", bearer=ro_tok["token"])
-        assert restricted.status == 401, restricted.status
-        restricted.close()
-        c_v1_ok = WsClient(tcp_port=v1_port, path="/v1", protocol="side2.phone.v1", bearer=legacy_secret)
-        assert c_v1_ok.status == 101, c_v1_ok.status
-        v1_welcome = c_v1_ok.recv_json()
-        assert v1_welcome.get("type") == "welcome", v1_welcome
-        # Revoke while the v1 socket remains connected and otherwise idle.
-        rev_leg = json.loads(
-            run_ctl(ctl, sock_a, ["token", "revoke", "legacy-phone", "--json"], env=env_a).stdout.decode()
-        )
-        assert rev_leg["revoked"] is True, rev_leg
-        closed = c_v1_ok.recv_json(timeout=3)
-        assert closed.get("_closed") and closed.get("code") == 1008, closed
-        c_v1_ok.close()
-
-        stop_proc(daemon_a)
-        procs.remove(daemon_a)
-        daemon_a = start_daemon(
-            side2d,
-            sock_a,
-            state_a,
-            extra_args=[
-                "--ws-v2-listen", f"127.0.0.1:{ws_tcp_port}",
-                "--mesh-listen", f"127.0.0.1:{mesh_port_a}",
-            ],
-            env=env_a,
-        )
-        procs.append(daemon_a)
-        wait_for_tcp(ws_tcp_port)
-        wait_for_tcp(mesh_port_a)
-
-        # Must stay permanently revoked after restart on BOTH v2 and v1!
-        tok_list_after = json.loads(run_ctl(ctl, sock_a, ["token", "list", "--json"], env=env_a).stdout.decode())
-        leg_after = [t for t in tok_list_after["tokens"] if t["token_id"] == "legacy-phone"]
-        assert len(leg_after) == 1 and leg_after[0]["active"] is False and leg_after[0]["revoked_at_ms"] > 0, leg_after
-
-        c_v2_after = WsClient(tcp_port=ws_tcp_port, bearer=legacy_secret)
-        assert c_v2_after.status == 401, c_v2_after.status
-        c_v2_after.close()
-
-        c_v1_after = WsClient(tcp_port=v1_port, path="/v1", protocol="side2.phone.v1", bearer=legacy_secret)
-        assert c_v1_after.status == 401, c_v1_after.status
-        c_v1_after.close()
-
-        stop_proc(ws_v1)
-        procs.remove(ws_v1)
 
         # ------------------------------------------------------------------
         # 6. Two-daemon mTLS 1.3 Mesh (invite, pin mismatch, join, replay, ping, revoke)

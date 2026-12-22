@@ -138,31 +138,22 @@ def run(binary, root):
             stop_proc(proc)
 
 
-    # The per-host installation enables WSS in place on BOTH original
-    # ports. The key never belongs to the client or mesh trust database.
+    # The per-host installation enables WSS in place on the original v2 port.
+    # The key never belongs to the client or mesh trust database.
     env = clean_env({"HOME": str(root), "XDG_CONFIG_HOME": str(root)})
-    ctl = binary.with_name("side2ctl")
-    legacy = root / "phone"
-    legacy.write_text(os.urandom(32).hex())
-    legacy.chmod(0o600)
-    bridge_args = [ctl, "--socket", sock, "ws-serve", "--token-file", legacy,
-                   "--state-dir", state, "--listen"]
-    for cmd in ([binary, "--socket", sock, "--state-dir", state, "--ws-v2-listen"],
-                bridge_args):
+    for cmd in ([binary, "--socket", sock, "--state-dir", state, "--ws-v2-listen"],):
         result = subprocess.run([*cmd, "0.0.0.0:0"], env=env, capture_output=True, timeout=5)
         assert result.returncode > 0 and b"require WSS" in result.stderr
     installed = root / "side2/wss"
     installed.mkdir(mode=0o700, parents=True)
     (installed / "chain.pem").write_bytes(cert.read_bytes())
-    for cmd in ([binary, "--socket", sock, "--state-dir", state, "--ws-v2-listen"],
-                bridge_args):
+    for cmd in ([binary, "--socket", sock, "--state-dir", state, "--ws-v2-listen"],):
         result = subprocess.run([*cmd, f"{addr}:{port}"], env=env,
                                 capture_output=True, timeout=5)
         assert result.returncode > 0 and b"private key" in result.stderr
     (installed / "key.pem").write_bytes(key.read_bytes())
     (installed / "key.pem").chmod(0o600)
     proc = start_daemon(binary, sock, state, plain, env)
-    bridge = None
     try:
         wait_for_tcp(port)  # A rejected configuration may leave stale Unix socket names.
         admin = WsClient(unix_path=ws)
@@ -173,40 +164,21 @@ def run(binary, root):
         assert peer.status == 101 and peer.recv_json()["type"] == "welcome"
         assert peer.call("ping")["ok"]
         peer.close()
-        bridge = subprocess.Popen([*bridge_args, f"{addr}:{secure}", "--fleet"],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
-        wait_for_tcp(secure)
         report = subprocess.check_output(
             [binary, "doctor", "--ws-socket", ws, "--json"], env=env,
             timeout=10, text=True)
-        assert record["token"] not in report and legacy.read_text().strip() not in report
+        assert record["token"] not in report
         info = json.loads(report)
         assert info["listeners"] == [{"address": f"{addr}:{port}", "tls": True}]
         assert info["credentials"]["active"] >= 1 and info["mesh_pins"]["active"] == 0
         assert info["recovery"]["pending"] == 0
-        assert info["v1_local_same_binary"]["matching_processes"] >= 1
-        for tcp in (port, secure):
-            with socket.create_connection((addr, tcp), timeout=2) as raw:
-                raw.sendall(b"GET /v1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                try:
-                    assert not raw.recv(128).startswith(b"HTTP")
-                except ConnectionResetError:
-                    pass
-        for token, status in ((None, 401), (record["token"], 401), (legacy.read_text(), 101)):
-            phone = WsClient(tcp_port=secure, tls=context, path="/v1",
-                             protocol="side2.phone.v1", bearer=token)
+        with socket.create_connection((addr, port), timeout=2) as raw:
+            raw.sendall(b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n")
             try:
-                assert phone.status == status
-                if status == 101:
-                    assert phone.sock.version() == "TLSv1.3"
-                    assert phone.recv_json()["type"] == "welcome"
-                    assert phone.call("ping")["ok"]
-                    legacy.write_text(os.urandom(32).hex())
-                    assert phone.recv_json(timeout=3).get("code") == 1008
-            finally:
-                phone.close()
+                assert not raw.recv(128).startswith(b"HTTP")
+            except ConnectionResetError:
+                pass
     finally:
-        stop_proc(bridge)
         stop_proc(proc)
 
 

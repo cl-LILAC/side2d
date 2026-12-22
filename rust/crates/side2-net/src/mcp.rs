@@ -322,6 +322,7 @@ impl McpState {
             "schema_version": 2,
             "prompt_id": prompt_id,
             "prompt_epoch": r.prompt_epoch,
+            "session_id": p.prompt.session_id.0,
             "title": p.prompt.title,
             "status": r.status,
             "option_index": r.option_index,
@@ -660,6 +661,8 @@ pub fn mcp_tools_list() -> Value {
                 "options": {"type": "array"},
                 "questions": {"type": "array"},
                 "session_id": {"type": "integer"},
+                "external_session_id": {"type": "string"},
+                "harness": {"type": "string"},
                 "allow_custom": {"type": "boolean"},
                 "multi_select": {"type": "boolean"}
             }),

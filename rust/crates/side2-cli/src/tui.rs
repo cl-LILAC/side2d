@@ -14,6 +14,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use side2_core::{default_socket, flatten_tab_nodes};
 use side2_net::unix_io::set_nonblock;
@@ -21,7 +22,8 @@ use side2_proto::{
     decode, encode, payload_size, ErrorResponse, FleetBind, Hello, Message, Packet, PaneKind,
     Problem, RequestId, Row, SessionId, SpaceId, SpaceSelect, TabId, TabSelect,
     TerminalAttach, TerminalDetach, TerminalFrame, TerminalInputBytes, TerminalList,
-    TerminalResize, TerminalSummary, WireBytes, WorkspaceGet, WorkspaceState, PROTOCOL_VERSION,
+    TerminalResize, TerminalScrollbackRead, TerminalSummary, WireBytes, WorkspaceGet,
+    WorkspaceState, PROTOCOL_VERSION,
 };
 
 use crate::ipc_client::{connect_unix_local, IpcClient};
@@ -164,12 +166,25 @@ fn truncate_chars(s: &str, max_cols: usize) -> String {
     out
 }
 
+enum SidebarEntry {
+    Space(SpaceId),
+    Tab(SpaceId, TabId),
+}
+
 struct TuiState {
     host_label: String,
     readonly: bool,
     no_resize: bool,
     ascii: bool,
     show_sidebar: bool,
+    sidebar_focus: bool,
+    sidebar_cursor: usize,
+    scroll_mode: bool,
+    scroll_want_top: bool,
+    scroll_offset: usize,
+    scroll_total: usize,
+    scroll_rows: Vec<String>,
+    notice: Option<(String, Instant)>,
     show_help: bool,
     prefix_pending: bool,
     cols: u16,
@@ -290,6 +305,23 @@ impl TuiState {
         (pane_w, pane_h)
     }
 
+    fn sidebar_entries(&self) -> Vec<SidebarEntry> {
+        let mut out = Vec::new();
+        for sp in &self.workspace.spaces {
+            out.push(SidebarEntry::Space(sp.space_id));
+            for tid in self.tabs_in_space(sp.space_id) {
+                if self.workspace.tabs.iter().any(|t| t.tab_id == tid) {
+                    out.push(SidebarEntry::Tab(sp.space_id, tid));
+                }
+            }
+        }
+        out
+    }
+
+    fn set_notice(&mut self, msg: impl Into<String>) {
+        self.notice = Some((msg.into(), Instant::now() + Duration::from_millis(2500)));
+    }
+
     fn render(&self) {
         let mut buf = String::with_capacity(4096);
         let side_w: usize = if self.show_sidebar && self.cols >= 40 {
@@ -308,13 +340,30 @@ impl TuiState {
         if side_w > 0 {
             let inner = side_w.saturating_sub(1);
             side_lines.push(truncate_chars(&format!(" SPACES @{}", self.host_label), inner));
+            let mut idx = 0usize;
             for sp in &self.workspace.spaces {
-                let mark = if sp.space_id == self.active_space { '>' } else { ' ' };
+                let sel = self.sidebar_focus && idx == self.sidebar_cursor;
+                let mark = if sel {
+                    '@'
+                } else if sp.space_id == self.active_space {
+                    '>'
+                } else {
+                    ' '
+                };
                 side_lines.push(truncate_chars(&format!("{mark} {}", sp.name), inner));
+                idx += 1;
                 for tid in self.tabs_in_space(sp.space_id) {
                     if let Some(tab) = self.workspace.tabs.iter().find(|t| t.tab_id == tid) {
-                        let tmark = if tab.tab_id == self.active_tab { '*' } else { '-' };
+                        let tsel = self.sidebar_focus && idx == self.sidebar_cursor;
+                        let tmark = if tsel {
+                            '@'
+                        } else if tab.tab_id == self.active_tab {
+                            '*'
+                        } else {
+                            '-'
+                        };
                         side_lines.push(truncate_chars(&format!("  {tmark} {}", tab.title), inner));
+                        idx += 1;
                     }
                 }
             }
@@ -323,47 +372,86 @@ impl TuiState {
             }
         }
 
-        buf.push_str("\x1b[H\x1b[0m");
+        // Compose visible pane rows (scrollback + live or live only)
+        let mut combined: Vec<String> = Vec::new();
+        if self.scroll_mode {
+            combined.extend(self.scroll_rows.iter().cloned());
+            for row in &self.screen_rows {
+                combined.push(row_text(row));
+            }
+        }
+        let scroll_start = if self.scroll_mode {
+            let total_lines = combined.len();
+            let live_top = total_lines.saturating_sub(body_h);
+            live_top.saturating_sub(self.scroll_offset.min(live_top))
+        } else {
+            0
+        };
+
+        buf.push_str("\x1b[?2026h\x1b[H\x1b[0m");
         for r in 0..body_h {
             buf.push_str(&format!("\x1b[{};1H", r + 1));
             if side_w > 0 {
                 buf.push_str(&side_lines[r]);
                 buf.push(vbar);
             }
-            let text = self
-                .screen_rows
-                .get(r)
-                .map(row_text)
-                .unwrap_or_default();
+            let text = if self.scroll_mode {
+                combined.get(scroll_start + r).cloned().unwrap_or_default()
+            } else {
+                self.screen_rows
+                    .get(r)
+                    .map(row_text)
+                    .unwrap_or_default()
+            };
             buf.push_str(&truncate_chars(&text, pane_w));
         }
 
         // Status bar on bottom row
-        let mut flags = String::new();
-        if self.readonly {
-            flags.push_str(" [RO]");
-        }
-        if self.no_resize {
-            flags.push_str(" [NO-RESIZE]");
-        }
-        if self.prefix_pending {
-            flags.push_str(" [C-]]");
-        }
-        let tab_title = self
-            .workspace
-            .tabs
-            .iter()
-            .find(|t| t.tab_id == self.active_tab)
-            .map(|t| t.title.as_str())
-            .unwrap_or("terminal");
-        let sid_str = self
-            .active_session
-            .map(|s| format!("#{}", s.0))
-            .unwrap_or_else(|| "#-".into());
-        let status = format!(
-            " SIDE2 @{} | {} {} |{flags} Ctrl+] ? Help | Ctrl+] q Detach",
-            self.host_label, tab_title, sid_str
-        );
+        let now = Instant::now();
+        let active_notice = self
+            .notice
+            .as_ref()
+            .filter(|(_, until)| now < *until)
+            .map(|(msg, _)| msg.as_str());
+        let status = if let Some(msg) = active_notice {
+            format!(" {msg}")
+        } else {
+            let sp_name = self
+                .workspace
+                .spaces
+                .iter()
+                .find(|s| s.space_id == self.active_space)
+                .map(|s| s.name.as_str())
+                .unwrap_or("local");
+            let tab_title = self
+                .workspace
+                .tabs
+                .iter()
+                .find(|t| t.tab_id == self.active_tab)
+                .map(|t| t.title.as_str())
+                .unwrap_or("terminal");
+            let mut left = format!(" [SIDE2] {} > {} > {}", self.host_label, sp_name, tab_title);
+            if let Some(sid) = self.active_session {
+                left.push_str(&format!(" (#{})", sid.0));
+            }
+            if self.prefix_pending {
+                left.push_str("  [PREFIX ^]]");
+            } else if self.scroll_mode {
+                left.push_str(&format!(
+                    "  [SCROLL +{}/{} q=live]",
+                    self.scroll_offset, self.scroll_total
+                ));
+            } else if self.sidebar_focus {
+                left.push_str("  [SIDEBAR j/k Enter Esc]");
+            }
+            if self.no_resize {
+                left.push_str(" [NO-RESIZE]");
+            }
+            if self.readonly {
+                left.push_str(" [RO]");
+            }
+            left
+        };
         buf.push_str(&format!(
             "\x1b[{};1H\x1b[7m{}\x1b[0m",
             total_h,
@@ -377,12 +465,14 @@ impl TuiState {
                 "---------------------",
                 " Ctrl+] n / p : Next / Prev tab",
                 " Ctrl+] N / P : Next / Prev space",
-                " Ctrl+] b     : Toggle sidebar",
+                " Ctrl+] b / s : Toggle / focus sidebar",
+                " Ctrl+] [     : Scrollback mode",
+                " Ctrl+] R     : Toggle PTY resize",
                 " Ctrl+] ?     : Toggle help",
                 " Ctrl+] d / q : Detach cleanly",
                 " (Press any key to close)",
             ];
-            let box_w = 38usize.min(total_w.saturating_sub(2));
+            let box_w = 40usize.min(total_w.saturating_sub(2));
             let start_r = (total_h.saturating_sub(lines.len() + 2)) / 2 + 1;
             let start_c = (total_w.saturating_sub(box_w + 2)) / 2 + 1;
             let hch = if self.ascii { '-' } else { '─' };
@@ -401,6 +491,7 @@ impl TuiState {
             ));
         }
 
+        buf.push_str("\x1b[?2026l");
         let mut out = io::stdout().lock();
         let _ = out.write_all(buf.as_bytes());
         let _ = out.flush();
@@ -587,7 +678,15 @@ fn run_tui_inner(args: &[String]) -> Result<i32, Problem> {
         readonly,
         no_resize,
         ascii,
-        show_sidebar: true,
+        show_sidebar: explicit_sid.is_none(),
+        sidebar_focus: false,
+        sidebar_cursor: 0,
+        scroll_mode: false,
+        scroll_want_top: false,
+        scroll_offset: 0,
+        scroll_total: 0,
+        scroll_rows: Vec::new(),
+        notice: None,
         show_help: false,
         prefix_pending: false,
         cols,
@@ -722,6 +821,21 @@ fn run_tui_inner(args: &[String]) -> Result<i32, Problem> {
                             state.apply_frame(&f);
                             dirty = true;
                         }
+                        Message::ScrollbackRows(sb) => {
+                            if state.active_session == Some(sb.session_id) {
+                                state.scroll_total = sb.total as usize;
+                                state.scroll_rows = sb.rows.iter().map(row_text).collect();
+                                if state.scroll_mode {
+                                    let max_off = state.scroll_rows.len();
+                                    if state.scroll_want_top {
+                                        state.scroll_offset = max_off;
+                                    } else {
+                                        state.scroll_offset = state.scroll_offset.min(max_off);
+                                    }
+                                }
+                                dirty = true;
+                            }
+                        }
                         Message::WorkspaceState(ws) => {
                             state.workspace = ws;
                             dirty = true;
@@ -769,6 +883,102 @@ fn run_tui_inner(args: &[String]) -> Result<i32, Problem> {
                         dirty = true;
                         continue;
                     }
+                    if state.scroll_mode && !state.prefix_pending {
+                        match b {
+                            0x1d => {
+                                state.prefix_pending = true;
+                                dirty = true;
+                            }
+                            b'q' | 0x1b => {
+                                state.scroll_mode = false;
+                                state.scroll_want_top = false;
+                                state.scroll_offset = 0;
+                                dirty = true;
+                            }
+                            b'g' => {
+                                state.scroll_want_top = true;
+                                state.scroll_offset = state.scroll_rows.len();
+                                dirty = true;
+                            }
+                            b'G' => {
+                                state.scroll_want_top = false;
+                                state.scroll_offset = 0;
+                                dirty = true;
+                            }
+                            b'k' => {
+                                state.scroll_want_top = false;
+                                state.scroll_offset = (state.scroll_offset + 1).min(state.scroll_rows.len());
+                                dirty = true;
+                            }
+                            b'j' => {
+                                state.scroll_want_top = false;
+                                state.scroll_offset = state.scroll_offset.saturating_sub(1);
+                                dirty = true;
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if state.sidebar_focus && !state.prefix_pending {
+                        let entries = state.sidebar_entries();
+                        match b {
+                            0x1d => {
+                                state.prefix_pending = true;
+                                dirty = true;
+                            }
+                            0x1b => {
+                                state.sidebar_focus = false;
+                                dirty = true;
+                            }
+                            b'j' => {
+                                if !entries.is_empty() {
+                                    state.sidebar_cursor = (state.sidebar_cursor + 1) % entries.len();
+                                    dirty = true;
+                                }
+                            }
+                            b'k' => {
+                                if !entries.is_empty() {
+                                    state.sidebar_cursor = (state.sidebar_cursor + entries.len() - 1) % entries.len();
+                                    dirty = true;
+                                }
+                            }
+                            b'\r' | b'\n' => {
+                                if let Some(entry) = entries.get(state.sidebar_cursor) {
+                                    match *entry {
+                                        SidebarEntry::Space(sp_id) => {
+                                            state.active_space = sp_id;
+                                            let tabs = state.tabs_in_space(sp_id);
+                                            if let Some(tid) = tabs.first().copied() {
+                                                state.active_tab = tid;
+                                                let new_sid = state.tab_session(tid);
+                                                switch_session(ipc_fd, &mut state, new_sid);
+                                            }
+                                        }
+                                        SidebarEntry::Tab(sp_id, tid) => {
+                                            state.active_space = sp_id;
+                                            state.active_tab = tid;
+                                            if !state.readonly {
+                                                send_ipc_msg(
+                                                    ipc_fd,
+                                                    &mut state,
+                                                    Message::TabSelect(TabSelect {
+                                                        space_id: sp_id,
+                                                        tab_id: tid,
+                                                    }),
+                                                );
+                                            }
+                                            let new_sid = state.tab_session(tid);
+                                            switch_session(ipc_fd, &mut state, new_sid);
+                                        }
+                                    }
+                                }
+                                state.sidebar_focus = false;
+                                dirty = true;
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     if state.prefix_pending {
                         state.prefix_pending = false;
                         match b {
@@ -778,7 +988,74 @@ fn run_tui_inner(args: &[String]) -> Result<i32, Problem> {
                             }
                             b'b' => {
                                 state.show_sidebar = !state.show_sidebar;
+                                if !state.show_sidebar {
+                                    state.sidebar_focus = false;
+                                }
                                 dirty = true;
+                            }
+                            b's' => {
+                                state.show_sidebar = true;
+                                state.sidebar_focus = true;
+                                state.scroll_mode = false;
+                                let entries = state.sidebar_entries();
+                                if let Some(pos) = entries.iter().position(|e| {
+                                    matches!(e, SidebarEntry::Tab(_, tid) if *tid == state.active_tab)
+                                }) {
+                                    state.sidebar_cursor = pos;
+                                }
+                                dirty = true;
+                            }
+                            b'[' => {
+                                state.scroll_mode = true;
+                                state.scroll_want_top = false;
+                                state.sidebar_focus = false;
+                                state.scroll_offset = 0;
+                                state.scroll_rows.clear();
+                                state.scroll_total = 0;
+                                if let Some(sid) = state.active_session {
+                                    send_ipc_msg(
+                                        ipc_fd,
+                                        &mut state,
+                                        Message::TerminalScrollbackRead(TerminalScrollbackRead {
+                                            session_id: sid,
+                                            start_row: 0,
+                                            max_rows: 10_000,
+                                        }),
+                                    );
+                                }
+                                dirty = true;
+                            }
+                            b'R' => {
+                                state.no_resize = !state.no_resize;
+                                let msg = if state.no_resize {
+                                    "PTY resize disabled (NO-RESIZE)"
+                                } else {
+                                    "PTY resize enabled"
+                                };
+                                state.set_notice(msg);
+                                if !state.no_resize && !state.readonly {
+                                    if let Some(sid) = state.active_session {
+                                        let (pw, ph) = state.pane_dims();
+                                        send_ipc_msg(
+                                            ipc_fd,
+                                            &mut state,
+                                            Message::TerminalResize(TerminalResize {
+                                                session_id: sid,
+                                                cols: pw,
+                                                rows: ph,
+                                                cell_w_px: 0,
+                                                cell_h_px: 0,
+                                            }),
+                                        );
+                                    }
+                                }
+                                dirty = true;
+                            }
+                            b'c' => {
+                                if state.readonly {
+                                    state.set_notice("read-only mode");
+                                    dirty = true;
+                                }
                             }
                             b'?' => {
                                 state.show_help = true;

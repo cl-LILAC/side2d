@@ -103,32 +103,72 @@ fn run_phase0_check() -> Result<(), String> {
     Ok(())
 }
 
-fn run_self_check_cli(args: &[String]) -> i32 {
+fn run_self_check_cli(args: &[String], start_idx: usize) -> i32 {
     let mut checkpoint_dir = default_state();
-    let mut explicit_dir = false;
-    let mut i = 1usize;
+    let mut require_checkpoint_dir = false;
+    let mut i = start_idx;
     while i < args.len() {
         let a = args[i].as_str();
-        if a == "--self-check" {
+        if a == "--self-check" || a == "self-check" {
+            i += 1;
+        } else if a == "--require-checkpoint" {
+            require_checkpoint_dir = true;
+            i += 1;
+        } else if let Some(rest) = a.strip_prefix("--checkpoint=") {
+            checkpoint_dir = PathBuf::from(rest);
+            i += 1;
+        } else if let Some(rest) = a.strip_prefix("--state-dir=") {
+            checkpoint_dir = PathBuf::from(rest);
             i += 1;
         } else if (a == "--checkpoint" || a == "--state-dir") && i + 1 < args.len() {
             checkpoint_dir = PathBuf::from(&args[i + 1]);
-            explicit_dir = true;
             i += 2;
         } else if a == "--help" || a == "-h" {
-            println!("side2d --self-check [--checkpoint DIR]");
+            println!("Usage: side2d --self-check [--checkpoint <dir> | --state-dir <dir>] [--require-checkpoint]");
             return 0;
         } else {
-            eprintln!("side2d --self-check: unknown option: {a}");
-            return 2;
+            eprintln!("side2d --self-check: unknown or incomplete option: {a}");
+            return 1;
         }
     }
     let res = run_self_check(&SelfCheckOptions {
         checkpoint_dir,
-        require_checkpoint_dir: explicit_dir,
+        require_checkpoint_dir,
     });
     println!("{}", self_check_to_json(&res));
     if res.ok { 0 } else { 1 }
+}
+
+fn is_ctl_subcmd(s: &str) -> bool {
+    matches!(
+        s,
+        "connect"
+            | "mcp"
+            | "status"
+            | "space"
+            | "tab"
+            | "shell"
+            | "run"
+            | "read"
+            | "send"
+            | "interrupt"
+            | "register-session"
+            | "report-agent"
+            | "wait"
+            | "hook-install"
+            | "mcp-install"
+            | "term-list"
+            | "term-new"
+            | "buf-list"
+            | "buf-open"
+            | "doctor"
+            | "token"
+            | "mesh"
+            | "release"
+            | "config"
+            | "recover-sessions"
+            | "activity"
+    )
 }
 
 fn print_help() {
@@ -136,11 +176,20 @@ fn print_help() {
         "SIDE2 (Rust) — unified static headless daemon, CLI, updater, and rescue TUI\n\n\
          Usage:\n\
            side2d [daemon] [opts...]              Run headless daemon (default)\n\
+               --ws-v2-listen HOST:PORT [--ws-v2-tls]  Optional TCP listener\n\
+               --ws-v2-tls-listen HOST:PORT            Dedicated TLS 1.3 listener\n\
+               --ws-v2-tls-cert CHAIN --ws-v2-tls-key KEY  WSS PEM files\n\
+               --ws-v2-idle-ping-ms MS                 TCP idle check (120000)\n\
            side2d hold [opts...] -- <cmd>         Run detached terminal holder\n\
            side2d ctl [opts...] <cmd> [args...]   Run side2ctl CLI / MCP bridge\n\
+           side2d connect | mcp | status | space | tab | shell | run | read | send |\n\
+             interrupt | register-session | doctor | token | mesh | release | config\n\
            side2d tui [opts...]                   Run rescue console TUI\n\
            side2d updater <apply|resume|status>   Run supervised updater\n\
-           side2d --self-check [--checkpoint DIR] Run inert read-only self-check"
+           side2d --self-check [--checkpoint DIR] Run inert read-only self-check\n\n\
+         Symlink aliases:\n\
+           side2 [opts...]                        Launches console TUI directly\n\
+           side2ctl <subcmd> ...                  Runs CLI directly"
     );
 }
 
@@ -157,6 +206,14 @@ fn main() -> ExitCode {
         .unwrap_or("side2d");
 
     if prog == "side2ctl" {
+        if let Some(sub) = args.get(1).map(|s| s.as_str()) {
+            match sub {
+                "tui" => return exit_from_i32(run_tui_main(&shifted_args(&args, 2))),
+                "updater" => return exit_from_i32(run_updater_main(&shifted_args(&args, 2))),
+                "--self-check" | "self-check" => return exit_from_i32(run_self_check_cli(&args, 2)),
+                _ => {}
+            }
+        }
         return exit_from_i32(run_ctl_main(&args));
     }
     if prog == "side2_updater"
@@ -165,10 +222,25 @@ fn main() -> ExitCode {
     {
         return exit_from_i32(run_updater_main(&args));
     }
+    if prog == "side2" {
+        let mut fwd = Vec::with_capacity(args.len());
+        fwd.push(args.first().cloned().unwrap_or_else(|| "side2".into()));
+        for a in args.iter().skip(1) {
+            if a == "--tui" {
+                continue;
+            }
+            if a == "--gui" {
+                eprintln!("side2: embedded GUI client has been removed (use console TUI without --gui)");
+                return ExitCode::from(1);
+            }
+            fwd.push(a.clone());
+        }
+        return exit_from_i32(run_tui_main(&fwd));
+    }
 
     let first = args.get(1).map(|s| s.as_str());
     match first {
-        Some("--help") | Some("-h") | Some("help") if prog != "side2" => {
+        Some("--help") | Some("-h") | Some("help") => {
             print_help();
             return ExitCode::SUCCESS;
         }
@@ -176,9 +248,29 @@ fn main() -> ExitCode {
         Some("ctl") => return exit_from_i32(run_ctl_main(&shifted_args(&args, 2))),
         Some("updater") => return exit_from_i32(run_updater_main(&shifted_args(&args, 2))),
         Some("tui") => return exit_from_i32(run_tui_main(&shifted_args(&args, 2))),
-        Some("ui") => return exit_from_i32(run_tui_main(&shifted_args(&args, 2))),
+        Some("ui") => {
+            let mut fwd = vec![args.first().cloned().unwrap_or_else(|| "side2d".into())];
+            let mut start = 2;
+            if args.get(2).map(|s| s.as_str()) == Some("launch") {
+                start = 3;
+            }
+            for a in args.iter().skip(start) {
+                if a == "--gui" {
+                    eprintln!("side2d: embedded GUI client has been removed (try: side2d tui)");
+                    return ExitCode::from(1);
+                }
+                if a == "--tui" {
+                    continue;
+                }
+                fwd.push(a.clone());
+            }
+            return exit_from_i32(run_tui_main(&fwd));
+        }
         Some("daemon") => return exit_from_i32(run_daemon_main(&args[2..])),
-        Some("--self-check") => return exit_from_i32(run_self_check_cli(&args)),
+        Some("--self-check") | Some("self-check") => {
+            return exit_from_i32(run_self_check_cli(&args, 2))
+        }
+        Some(sub) if is_ctl_subcmd(sub) => return exit_from_i32(run_ctl_main(&args)),
         Some("--phase0-check") => {
             return match run_phase0_check() {
                 Ok(()) => ExitCode::SUCCESS,

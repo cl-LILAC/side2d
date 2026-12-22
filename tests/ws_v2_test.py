@@ -471,18 +471,9 @@ def test_full_lifecycle_and_s2f2(c: UnixWsClient, tmpdir: str):
 
     assert c.call("space.select", {"space_id": space_id})["ok"]
     assert c.call("agent.list")["ok"]
-    buf = Path(tmpdir) / "review.txt"
-    buf.write_text("one λ\ntwo\n", encoding="utf-8")
-    opened = c.call("buffer.open", {"path": str(buf)})
-    assert opened["ok"], opened
-    bid = opened["payload"]["id"]
-    assert any(b["id"] == bid for b in c.call("buffer.list")["payload"]["buffers"])
-    assert c.call("buffer.get", {"buffer_id": bid})["payload"]["text"] == buf.read_text()
-    for method in ("highlights", "diagnostics", "proposals", "annotations"):
-        r = c.call("buffer." + method, {"buffer_id": bid})
-        assert r["ok"] and isinstance(r["payload"]["items"], list), r
-    assert not c.call("buffer.resolve", {"buffer_id": bid, "proposal_id": "0",
-                                         "index": 0, "accept": True})["ok"]
+    # Built-in text editor/LSP was retired in the Rust port: buffer.list is empty and buffer.open is rejected.
+    assert c.call("buffer.list")["payload"]["buffers"] == []
+    assert not c.call("buffer.open", {"path": str(Path(tmpdir) / "review.txt")})["ok"]
     # Tab create + rename + terminal rename
     tab = c.call("tab.create", {"space_id": space_id, "title": "term-tab", "session_id": sid})
     assert tab["ok"] is True, tab

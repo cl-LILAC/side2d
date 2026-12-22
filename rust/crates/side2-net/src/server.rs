@@ -18,7 +18,7 @@ use rustix::event::epoll;
 use serde_json::{json, Value};
 use side2_core::{
     allows_host, allows_session, allows_space, authorize_message, default_config_dir,
-    default_socket, default_state, direct_agent,
+    default_socket, default_state, direct_agent, enforce_resource,
     fetch_image, find_transcript, flatten_split_nodes, has_scopes, hash_file_streaming,
     holder_pty_child, init_log_from_env, load_agent_profiles, load_dead_timestamps,
     load_terminal_timestamps, log_info, log_warn, parse_auto_close_mode, parse_log_format,
@@ -49,6 +49,7 @@ use side2_proto::{
     WIRE_CAP_TAB_UPDATE_IF_REVISION, WIRE_CAP_TERMINAL_RENAME, WIRE_CAP_TERMINAL_SEND_SIGNAL,
     WIRE_CAP_TRANSCRIPT_PUSH, WIRE_CAP_WORKSPACE_EDITS,
 };
+use crate::ws_v2::find_session_space_id;
 use side2_vt::{
     empty_agent_prompt, frame_plain_lines, question_pending, steady_now_ms, visible_agent_harness,
     wall_now_ms, Terminal,
@@ -1768,14 +1769,40 @@ impl DaemonServer {
                 );
                 return;
             }
-            let sid = SessionId(
-                args.get("session_id")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(caller_sid.0),
-            );
+            let explicit_sid = args
+                .get("session_id")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(0);
+            let ext_id = args
+                .get("external_session_id")
+                .or_else(|| args.get("thread_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let harness = args
+                .get("harness")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let sid = if explicit_sid != 0 {
+                SessionId(explicit_sid)
+            } else if !ext_id.is_empty() {
+                self.resolve_session_by_external_id(&caller, caller_sid, &harness, &ext_id)
+            } else {
+                caller_sid
+            };
             if sid.0 != 0 && !self.terminals.contains_key(&sid) {
                 send_resp(self, mcp_tool_error(&rpc_id, &Problem::missing("unknown session")));
                 return;
+            }
+            if sid.0 != 0 && caller.resource_scoped() {
+                let sp = find_session_space_id(self.store.workspace(), sid);
+                if let Err(e) = enforce_resource(&caller, &self.local_host, sp, Some(sid.0)) {
+                    send_resp(self, mcp_tool_error(&rpc_id, &e));
+                    return;
+                }
             }
             if self.mcp.pending_prompts.len() >= 64 {
                 send_resp(
@@ -2708,6 +2735,70 @@ impl DaemonServer {
             "allow_terminal_read": self.mcp.allow_terminal_read,
             "peers": peers,
         }))
+    }
+
+    fn resolve_session_by_external_id(
+        &mut self,
+        caller: &CallerContext,
+        fallback: SessionId,
+        harness: &str,
+        external_session_id: &str,
+    ) -> SessionId {
+        if external_session_id.is_empty() {
+            return fallback;
+        }
+        if fallback.0 != 0 && self.terminals.get(&fallback).is_some_and(|cur| cur.summary.alive) {
+            if let Some(cur_ag) = self.resolved_status(fallback) {
+                if cur_ag.external_session_id == external_session_id
+                    && (harness.is_empty() || cur_ag.harness.is_empty() || cur_ag.harness == harness)
+                {
+                    return fallback;
+                }
+            }
+        }
+        let candidates: Vec<SessionId> = self
+            .terminals
+            .iter()
+            .filter(|(&sid, t)| sid != fallback && t.summary.alive)
+            .map(|(&sid, _)| sid)
+            .collect();
+        for other in candidates {
+            let mut matched = false;
+            if let Some(ag) = self.resolved_status(other) {
+                if ag.external_session_id == external_session_id
+                    && (harness.is_empty() || ag.harness.is_empty() || ag.harness == harness)
+                {
+                    matched = true;
+                }
+            }
+            if !matched {
+                for tab in &self.store.workspace().tabs {
+                    for node in &tab.nodes {
+                        if !node.is_split
+                            && node.session_id == other
+                            && node.keep.external_session_id == external_session_id
+                            && (harness.is_empty()
+                                || node.keep.harness.is_empty()
+                                || node.keep.harness == harness)
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if matched {
+                        break;
+                    }
+                }
+            }
+            if matched {
+                let sp = find_session_space_id(self.store.workspace(), other);
+                if enforce_resource(caller, &self.local_host, sp, Some(other.0)).is_ok() {
+                    return other;
+                }
+                return fallback;
+            }
+        }
+        fallback
     }
 
     fn resolve_hook_report_target(
@@ -5042,7 +5133,7 @@ pub fn run_daemon_main(args: &[String]) -> i32 {
                 "--allow-mcp-terminal-read" => cfg.allow_mcp_terminal_read = true,
                 "--no-ws-unix" => cfg.disable_ws_unix = true,
                 "--allow-cleartext-ws" => cfg.ws_v2.allow_cleartext_ws = true,
-                "--ws-v2-tls" => {}
+                "--ws-v2-tls" => cfg.ws_v2.ws_v2_tls = true,
                 "--no-auto-update" => cfg.auto_update_mode = "off".into(),
                 "--mesh-listen" => {
                     cfg.mesh_listen = next_val(&mut i, "--mesh-listen")?;
