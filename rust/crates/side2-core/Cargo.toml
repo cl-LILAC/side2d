@@ -1,0 +1,17 @@
+[package]
+name = "side2-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crc32fast.workspace = true
+libc.workspace = true
+png.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+side2-crypto.workspace = true
+side2-proto.workspace = true
+subtle.workspace = true
+time = { workspace = true, features = ["parsing"] }

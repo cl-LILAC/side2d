@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SIDE2 Architecture &amp; Modernization Visual Guide (Phases 1–4)</title>
+<title>Archive · SIDE2 C++ architecture and modernization</title>
 <style>
   :root {
     --bg: #0d0f13;
@@ -78,6 +78,7 @@
     font-size: 14px;
     max-width: 720px;
   }
+  .subtitle a { color: var(--sky); text-underline-offset: 3px; }
   .hero-badges {
     display: flex;
     flex-wrap: wrap;
@@ -364,14 +365,15 @@
 <div class="shell">
   <header class="hero">
     <div>
-      <div class="eyebrow">cl-LILAC / SIDE2 Modernization · Phases 1–4 Complete</div>
-      <h1>SIDE2 Daemon, Pure-CL Client &amp; Zero-Downtime Mesh</h1>
-      <p class="subtitle">Interactive architecture review covering the headless C++20 daemon rehome (<code>cl-LILAC/side2d</code>), shared pure-CL client (<code>cl-LILAC/cl-side2</code>), Generix built-in Workbench mode &amp; zero-alloc C ABI painter, scoped capability auth &amp; mTLS 1.3 mesh, and signed self-update with verified holder rollback.</p>
+      <div class="eyebrow">Archive · C++ daemon before the Rust port</div>
+      <h1>SIDE2 architecture before the Rust port</h1>
+      <p class="subtitle">This historical guide describes the C++ daemon at <code>2e321dd</code>. Its release status, phone bridge, editor and deployment examples belong to that version. The Rust daemon serves WebSocket v2 directly and leaves file editing to clients.</p>
+      <p class="subtitle"><a href="rust-port-review.md">Rust port review</a> · <a href="side2-v2.md">Current client protocol</a> · <a href="agent-v1.md">Agent API</a></p>
     </div>
     <div class="hero-badges">
       <span class="pill mint">40/40 side2d CTests · Zero LuaJIT</span>
       <span class="pill sky">556 Generix · 309 CADRLET · 476 Glish</span>
-      <span class="pill amber">Release 662e767df871 Live</span>
+      <span class="pill amber">Historical release 662e767df871</span>
       <span class="pill violet">mTLS 1.3 Mesh + CADRLET v2</span>
     </div>
   </header>

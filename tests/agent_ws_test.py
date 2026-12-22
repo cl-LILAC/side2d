@@ -7,6 +7,7 @@ from contextlib import ExitStack, closing
 import json
 import os
 from pathlib import Path
+import signal
 import shutil
 import socket
 import struct
@@ -15,7 +16,7 @@ import sys
 import tempfile
 import time
 
-from ws_v2_test import (UnixWsClient, ipc_encode, ipc_recv, ipc_str, register_peer,
+from ws_v2_test import (UnixWsClient, fixture_holder_pidfd, ipc_encode, ipc_recv, ipc_str, register_peer,
                         start_daemon, stop_daemon)
 
 
@@ -177,6 +178,15 @@ def exercise(exe, root, fixture, *, held=False, routed=False, draft=False,
         denied(ws, "agent.launch", "profile_unavailable", **disabled)
         rejection = ok(ws, "agent.request.get", request_id="disabled", **args)
         assert rejection["status"] == "rejected" and rejection["error"] == "profile_unavailable"
+        # Re-evaluate launch policy on each request, including after the
+        # configured executable is replaced or made writable by others.
+        endpoint = private / harness
+        endpoint.chmod(0o720)
+        denied(ws, "agent.launch", "profile_unavailable", **{**launch, "request_id": "writable"})
+        endpoint.chmod(0o700)
+        endpoint.write_bytes(b"fixture data")
+        denied(ws, "agent.launch", "profile_unavailable", **{**launch, "request_id": "non-native"})
+        shutil.copyfile(fixture, endpoint)
         receipt = ok(ws, "agent.launch", **launch)
         assert receipt["status"] == "launched", receipt
         sid = receipt["session_id"]
@@ -216,8 +226,8 @@ def exercise(exe, root, fixture, *, held=False, routed=False, draft=False,
             direct, _ = connect(stack, str(root / "run" / "ws.sock"))
             denied(direct, "agent.message", **{k: v for k, v in send.items() if k != "host"})
 
-        def report(state, outcome=None):
-            command = [exe, "ctl", "--socket", ipc, "report-agent", sid,
+        def report(state, outcome=None, target_sid=sid):
+            command = [exe, "ctl", "--socket", ipc, "report-agent", target_sid,
                        "--state", state, "--source", "hook", "--harness", harness,
                        "--detail", "SECRET detail", "--external-id-from-hook"]
             body = {"turn_id": "SECRET opaque turn", "session_id": "SECRET conversation"}
@@ -230,7 +240,9 @@ def exercise(exe, root, fixture, *, held=False, routed=False, draft=False,
         round_id = current()["round_id"]
         assert round_id and current()["round_source"] == "reported"
         denied(ws, "agent.message", "not_ready", **{**send, "request_id": "busy"})
-        report("blocked")
+        # A resumed hook can retain a stale local session number. Route an
+        # unambiguous external id to the live terminal before queuing work.
+        report("blocked", target_sid="999999")
         assert current()["needs_input"]
         denied(ws, "agent.message", "not_ready", **{**send, "request_id": "blocked"})
         assert not (private / "received").read_bytes()
@@ -242,7 +254,26 @@ def exercise(exe, root, fixture, *, held=False, routed=False, draft=False,
         denied(ws, "agent.message", "stale_target", **{**send, "session_ref": "old", "request_id": "old"})
         wait(lambda: current()["can_message"])
         before = ok(ws, "agent.snapshot", **args)
-        posted = ok(ws, "agent.message", **send)
+        if held and not routed:
+            # Disconnect the writer before the holder can acknowledge. The
+            # receipt must be finalized once, even if a descriptor is reused.
+            writer, _ = connect(stack, path)
+            pidfd = fixture_holder_pidfd(root, sid)
+            signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
+            try:
+                writer.send_frame(1, json.dumps(dict(type="agent.message", id="write", **send)).encode())
+                assert writer.call("agent.snapshot", timeout=.7)["ok"]
+                writer.close()
+                assert ok(ws, "agent.request.get", request_id=send["request_id"])["status"] == "uncertain"
+            finally:
+                signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+                os.close(pidfd)
+            def completed():
+                receipt = ok(ws, "agent.request.get", request_id=send["request_id"])
+                return receipt if receipt["status"] != "uncertain" else None
+            posted = wait(completed)
+        else:
+            posted = ok(ws, "agent.message", **send)
         assert posted["status"] == "submitted", posted
         assert ok(ws, "agent.message", **send) == posted
         denied(ws, "agent.message", "request_conflict", **{**send, "text": "Changed"})
@@ -285,6 +316,7 @@ if __name__ == "__main__":
         exercise(binary, base / "a", inert)
         exercise(binary, base / "b", inert, draft=True)
         exercise(binary, base / "c", inert, held=True, routed=True)
+        exercise(binary, base / "d", inert, held=True)
         for harness in ("claude", "agy"):
             exercise(binary, base / (harness + "-direct"), inert, harness=harness)
             exercise(binary, base / (harness + "-held"), inert, harness=harness, held=True, routed=True)

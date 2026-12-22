@@ -8,16 +8,14 @@ checks. A bearer token over TCP does not grant desktop access.
 - `space.select` takes `space_id`. `tab.select` also takes `tab_id`.
 - `tab.update` takes `tab_id`, the last observed `workspace_rev`, a flat
   `nodes` array and zero-based `active_leaf`. Reuse a node with its original
-  zero-based `origin` to preserve restart metadata. New terminal and editor
-  nodes use `kind` with `session_id` or `buffer_id`. A revision conflict
+  zero-based `origin` to preserve restart metadata. For a new terminal
+  node use `kind` with `session_id`. A revision conflict
   requires a fresh `workspace.get` before editing again.
-- `agent.list` supplies agent states. `buffer.list` and `buffer.open`
-  supply buffer metadata and opened file content. Use `buffer.get`,
-  `buffer.proposals`, `buffer.highlights`, `buffer.diagnostics` and
-  `buffer.annotations` with a `buffer_id` for details. A `buffer.changed`
-  event invalidates cached data. The event carries no file text.
-- `buffer.resolve` takes `buffer_id`, `proposal_id`, `index` and `accept`.
-  This changes review state and does not save the file.
+- `agent.list` supplies agent states.
+- The Rust daemon sets `buffer_review` to false in `welcome`. It answers
+  `buffer.list` with an empty array for desktop discovery. Use an external
+  editor for file operations. Older desktop daemons may omit this flag and
+  support opening buffers, inspecting diagnostics and resolving proposals.
 - `fleet.peer.upsert`, `fleet.peer.remove` and `fleet.peer.reconnect`
   operate on the local hub and take a `peer_id`. Upsert also accepts
   `ssh`, `label` and `auto_connect`. Read the result with `fleet.status`.

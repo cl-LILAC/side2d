@@ -30,7 +30,93 @@ echo ' M marker'
                 assert result["structuredContent"]["git_status"].strip() == "M marker", result
 
 
+
+def workspace_options(daemon):
+    """Never select an unintended command or destroy a detached PTY."""
+    import json
+    import os
+    import tempfile
+    import time
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = Path(tmp) / "codex"
+        fake.write_text("#!/bin/sh\npwd > \"$HOME/launched\"\nexec /bin/cat\n")
+        fake.chmod(0o700)
+        with patch.dict(os.environ, PATH=tmp):
+            with instance(daemon, allow=True) as (root, sock, ctl, m, n, _):
+                def tool(method, **args):
+                    result = m.tool("side2_" + method, **args)
+                    assert not result["isError"], result
+                    return result["structuredContent"]
+
+                def saved():
+                    return json.loads((root / "state/workspace.json").read_text())
+
+                for bad in ({"template": "bogus"}, {"argv": []}, {"argv": [2]},
+                            {"template": "none", "command": "/bin/true"},
+                            {"command": "true", "argv": ["/bin/true"]},
+                            {"kind": "editor", "path": "missing"}):
+                    assert m.tool("side2_create_space", name="no", **bad)["isError"], bad
+                assert tool("list_spaces")["spaces"] == []
+                assert tool("list_terminals")["terminals"] == []
+                (root / "project").mkdir()
+                sp = tool("create_space", name="project", template="codex", cwd="~/project")
+                assert sp["title"] == "Codex" and sp["cwd"] == str(root / "project"), sp
+                for _ in range(100):
+                    if (root / "launched").exists() and (root / "launched").stat().st_size:
+                        break
+                    time.sleep(.01)
+                assert (root / "launched").read_text().strip() == sp["cwd"]
+                keep = saved()["tabs"][0]["nodes"][0]["keep"]
+                assert keep["argv"] == ["codex"] and keep["harness"] == "codex" and keep["enabled"], keep
+                a = tool("add_shell", session_id=sp["session_id"], title="A", argv=["/bin/cat"], keep=True)
+                b = tool("add_shell", tab_id=sp["tab_id"], name="B", argv=["/bin/cat"])
+                c = tool("split_pane", tab_id=sp["tab_id"], argv=["/bin/cat"], ratio=0.4)
+                tab = saved()["tabs"][0]
+                assert tab["active_leaf"] == b["shell_index"] == c["active_leaf"]
+                assert c["ratio"] == 0.4 and a["pane_name"] == "A"
+                assert tab["nodes"][1]["keep"]["enabled"] and not tab["nodes"][2]["keep"]["enabled"]
+                assert m.tool("side2_close_tab", tab_id=sp["tab_id"], terminate_terminals="false")["isError"]
+                assert m.tool("side2_close_pane", session_id=a["session_id"], leaf_index=2)["isError"]
+                closed = tool("close_pane", session_id=a["session_id"], terminate_terminal=False)
+                assert closed["remaining_leaves"] == 3
+                tab = saved()["tabs"][0]
+                assert tab["nodes"][tab["active_leaf"]]["session_id"] == b["session_id"]
+                detached = tool("close_tab", tab_id=sp["tab_id"], terminate_terminals=False)
+                assert detached["closed_sessions"] == []
+                assert saved()["tabs"] == []
+                assert {s["session_id"] for s in tool("list_terminals")["terminals"] if s["alive"]} == {
+                    sp["session_id"], a["session_id"], b["session_id"], c["session_id"]}
+                assert not m.tool("side2_terminal_send", session_id=a["session_id"], text="alive\n")["isError"]
+
+
+def remote_detach(daemon, peer, *, compatible):
+    """Exercise a rolling upgrade with an optional pre-fix Rust peer."""
+    import time
+    with instance(daemon) as (_, _, _, m, native, _), instance(peer) as (_, sock, _, remote, _, _):
+        cmd = [str(Path(peer).resolve()), "ctl", "--socket", str(sock), "connect"]
+        spec = string("detach") + string("Detach") + string("") + u32(0) + u32(len(cmd))
+        native.call("FleetPeerUpsert", spec + b"".join(string(c) for c in cmd) + b"\x01")
+        for _ in range(150):
+            hosts = m.tool("side2_list_spaces")["structuredContent"]["fleet_hosts"]
+            if any(h["id"] == "detach" and h["state"] == "connected" for h in hosts):
+                break
+            time.sleep(.02)
+        else:
+            raise AssertionError("no peer connection")
+        sp = remote.tool("side2_create_space", name="project")["structuredContent"]
+        result = m.tool("side2_close_tab", host="detach", tab_id=sp["tab_id"], terminate_terminals=False)
+        assert result["isError"] != compatible, result
+        if compatible:
+            assert result["structuredContent"]["closed_sessions"] == []
+        tabs = remote.tool("side2_list_spaces")["structuredContent"]["spaces"][0]["tabs"]
+        assert bool(tabs) != compatible, tabs
+        sessions = remote.tool("side2_list_terminals")["structuredContent"]["terminals"]
+        assert any(s["session_id"] == sp["session_id"] and s["alive"] for s in sessions), sessions
+
 def run(daemon):
+    workspace_options(daemon)
+    remote_detach(daemon, daemon, compatible=True)
     git_context_progress(daemon)
     with instance(daemon) as (root,sock,ctl,m,n,script):
         import json
@@ -39,29 +125,18 @@ def run(daemon):
         assert json.loads(piped.stdout)["id"]==7
         names={t["name"] for t in m.request("tools/list",{})["tools"]}
         assert names=={
-            "side2_read_buffer","side2_propose_edit","side2_workspace_context",
-            "side2_navigate","side2_ask_user","side2_annotate",
+            "side2_workspace_context","side2_ask_user",
             "side2_terminal_read","side2_list_terminals","side2_terminal_send",
             "side2_register_session","side2_list_spaces","side2_create_space",
             "side2_create_tab","side2_add_shell","side2_split_pane","side2_close_tab",
             "side2_close_pane","side2_rename_terminal","side2_fleet_status","list_buffers"
         },names
-        path=root/"source.txt"
-        path.write_text("zero\nαβfunction\n")
-        bid=int(subprocess.check_output([ctl,"--socket",sock,"buf-open",path]))
-        n.select(bid,5,9)
-        read=m.tool("side2_read_buffer")["structuredContent"]
-        assert read["text"]=="αβ" and read["selection"]=={"start_byte":5,"end_byte":9}
-        assert m.tool("list_buffers")["structuredContent"]["buffers"][0]["path"]==str(path)
-        p=m.tool("side2_propose_edit",buffer_id=bid,base_rev=read["buffer_rev"],label="rename",hunks=[{"start_byte":5,"end_byte":9,"replacement_utf8":"ok"}])["structuredContent"]
-        assert p["hunks"]==1
-        assert m.tool("side2_workspace_context")["structuredContent"]["path"]==str(path)
-        assert m.tool("side2_navigate",path=str(path),line=2,col=3)["structuredContent"]["cursor_byte_offset"]==9
-        assert m.tool("side2_annotate",buffer_id=bid,line=2,text="Review")["structuredContent"]["count"]==1
+        # Headless builds keep an empty buffer list for compatibility.
+        assert m.tool("list_buffers")["structuredContent"]["buffers"] == []
         assert m.tool("side2_terminal_read",session_id=1)["structuredContent"]["error"]=="permission_denied"
         resource=m.request("resources/list",{})["resources"][0]["uri"]
         assert resource=="side2://workspace/buffers",resource
-        assert str(path) in m.request("resources/read",{"uri":resource})["contents"][0]["text"]
+        assert m.request("resources/read",{"uri":resource})["contents"]
         n.call("DaemonReload")
         m.request("ping",{})
         assert any(p["method"]=="notifications/tools/list_changed" for p in m.notifications)
@@ -143,13 +218,10 @@ def run(daemon):
             time.sleep(.02)
         assert any("TAB_CMD_OK" in line for line in r["visible_lines"]),r
 
-        # Editor tab + focus=true switches active space/tab
-        doc=root/"notes.md"
-        doc.write_text("# hello\n")
-        tab_ed=m.tool("side2_create_tab",space_id=sp2["space_id"],kind="editor",path=str(doc),focus=True)["structuredContent"]
-        assert tab_ed["kind"]=="editor" and tab_ed["buffer_id"]>0 and tab_ed["focused"],tab_ed
-        ws_ed=m.tool("side2_list_spaces")["structuredContent"]
-        assert ws_ed["active_space_id"]==sp2["space_id"],ws_ed
+        # A focused shell switches active space/tab.
+        focused=m.tool("side2_create_tab",space_id=sp2["space_id"],title="Notes",focus=True)["structuredContent"]
+        assert focused["session_id"]>0 and focused["focused"],focused
+        assert m.tool("side2_list_spaces")["structuredContent"]["active_space_id"]==sp2["space_id"]
 
         # Validation errors
         assert m.tool("side2_create_tab",cwd=str(root/"no-such-dir"))["isError"]
@@ -172,6 +244,12 @@ def run(daemon):
             caller_p.stdin.flush()
             sib=c_call({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"side2_create_tab","arguments":{"title":"Sibling","argv":["/bin/sh","-c","sleep 5"]}}})["result"]["structuredContent"]
             assert sib["space_id"]==sp1["space_id"] and sib["title"]=="Sibling",sib
+            def bound(name, **args):
+                return c_call({"jsonrpc":"2.0","id":3,"method":"tools/call",
+                               "params":{"name":name,"arguments":args}})["result"]["structuredContent"]
+            assert bound("side2_list_spaces")["caller_session_id"] == tab_bg["session_id"]
+            reg = bound("side2_register_session", harness="claude", external_session_id="test-bound")
+            assert reg["session_id"] == tab_bg["session_id"]
         finally:
             caller_p.stdin.close(); caller_p.wait(timeout=5); caller_p.stdout.close()
 
@@ -186,6 +264,15 @@ def run(daemon):
         ws_sh=m.tool("side2_list_spaces")["structuredContent"]
         bg_tab_sh=[t for s in ws_sh["spaces"] for t in s["tabs"] if t["tab_id"]==tab_bg["tab_id"]][0]
         assert len(bg_tab_sh["shells"])==2 and bg_tab_sh["shells"][1]["pane_name"]=="WorkerShell",bg_tab_sh
+        assert bg_tab_sh["active_shell_index"] == bg_tab_sh["active_leaf"] == 1
+        shell = bg_tab_sh["shells"][1]
+        assert shell["cwd"] == str(root) and shell["alive"] and "agent_state" in shell, shell
+        listing = m.tool("side2_list_terminals")["structuredContent"]
+        worker = next(t for t in listing["terminals"] if t["session_id"] == sh_added["session_id"])
+        assert worker["space_name"] == "alpha" and worker["space_id"] == sp1["space_id"], worker
+        assert worker["tab_title"] == "BgRunner" and worker["tab_id"] == tab_bg["tab_id"], worker
+        assert worker["pane_name"] == "WorkerShell" and worker["cwd"] == str(root), worker
+        assert ws_sh["host"] and ws_sh["focused_session_id"] == listing["focused_session_id"]
         # Close WorkerShell so subsequent split_pane alias checks start from 1-shell tab
         cp_sh=m.tool("side2_close_pane",session_id=sh_added["session_id"])["structuredContent"]
         assert not cp_sh["closed_tab"] and cp_sh["remaining_leaves"]==1,cp_sh
@@ -217,7 +304,7 @@ def run(daemon):
         assert all(t["tab_id"]!=tab_bg["tab_id"] for s in ws_ct["spaces"] for t in s["tabs"]),ws_ct
 
         # Close last leaf of a 1-pane tab -> closes tab
-        cp_last=m.tool("side2_close_pane",tab_id=tab_ed["tab_id"],leaf_index=0)["structuredContent"]
+        cp_last=m.tool("side2_close_pane",tab_id=focused["tab_id"],leaf_index=0)["structuredContent"]
         assert cp_last["closed_tab"] and cp_last["remaining_leaves"]==0,cp_last
 
         # Multi-host Fleet MCP routing (primary -> peer1 over FleetMesh)
@@ -282,7 +369,7 @@ def run(daemon):
         rroot=Path(tmp).resolve()
         rsock=rroot/"run/s"
         def spawn_daemon():
-            p=subprocess.Popen([daemon_path,"--socket",rsock,"--state-dir",rroot/"state","--allow-mcp-terminal-read"],cwd=rroot)
+            p=subprocess.Popen([daemon_path,"--socket",rsock,"--state-dir",rroot/"state","--allow-mcp-terminal-read"],cwd=rroot,env=dict(os.environ,HOME=str(rroot),XDG_CONFIG_HOME=str(rroot),SIDE2_FLEET_FILE="/dev/null"))
             for _ in range(200):
                 if rsock.exists(): return p
                 time.sleep(.01)
@@ -294,6 +381,15 @@ def run(daemon):
             sp0=bridge.tool("side2_create_space",name="before-restart",cwd=str(rroot),template="none")["structuredContent"]
             assert sp0["name"]=="before-restart",sp0
 
+            # A real detached holder is launched off the reactor, then added to the saved tab.
+            held = bridge.tool("side2_create_tab", space_id=sp0["space_id"], argv=["/bin/sleep", "15"])
+            assert not held["isError"], held
+            tab = held["structuredContent"]
+            child = bridge.tool("side2_add_shell", tab_id=tab["tab_id"], argv=["/bin/sleep", "15"])
+            assert child["structuredContent"]["shell_index"] == 1, child
+            closed = bridge.tool("side2_close_tab", tab_id=tab["tab_id"])
+            assert set(closed["structuredContent"]["closed_sessions"]) == {
+                tab["session_id"], child["structuredContent"]["session_id"]}
             # Start an in-flight blocking ask_user, then kill side2d mid-call!
             in_flight_seq=bridge.ask()
             # Ensure daemon has received the prompt before killing it
@@ -358,4 +454,7 @@ def run(daemon):
 
     print("MCP registry, resources, tools, workspace/tab/pane lifecycle, fleet routing, restart reconnect, and terminal policy verified")
 
-if __name__=="__main__": run(sys.argv[1])
+if __name__ == "__main__":
+    run(sys.argv[1])
+    if len(sys.argv) > 2:
+        remote_detach(sys.argv[1], sys.argv[2], compatible=False)

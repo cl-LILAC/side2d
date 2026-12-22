@@ -1,0 +1,417 @@
+//! Linux `/proc` foreground agent process discovery matching `daemon/agent_status.cpp`.
+
+use std::fs;
+use std::os::fd::RawFd;
+use std::path::Path;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Default)]
+pub struct ForegroundAgent {
+    pub harness: String,
+    pub external_session_id: String,
+    pub cwd: String,
+    pub pid: libc::pid_t,
+    pub start_time_ms: u64,
+}
+
+fn boot_time_sec() -> u64 {
+    static BTIME: OnceLock<u64> = OnceLock::new();
+    *BTIME.get_or_init(|| {
+        if let Ok(raw) = fs::read_to_string("/proc/stat") {
+            for line in raw.lines() {
+                if let Some(rest) = line.strip_prefix("btime ") {
+                    if let Ok(v) = rest.trim().parse::<u64>() {
+                        return v;
+                    }
+                }
+            }
+        }
+        0
+    })
+}
+
+struct TtyProc {
+    group: libc::pid_t,
+    session: libc::pid_t,
+    tty: i32,
+    foreground: libc::pid_t,
+}
+
+fn read_tty_proc(pid: libc::pid_t) -> Option<TtyProc> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let end = raw.rfind(')')?;
+    let mut fields = raw[end + 1..].split_whitespace();
+    let _state = fields.next()?;
+    let _parent = fields.next()?;
+    let group = fields.next()?.parse().ok()?;
+    let session = fields.next()?.parse().ok()?;
+    let tty = fields.next()?.parse().ok()?;
+    let foreground = fields.next()?.parse().ok()?;
+    Some(TtyProc {
+        group,
+        session,
+        tty,
+        foreground,
+    })
+}
+
+fn process_start_time_ms(pid: libc::pid_t) -> u64 {
+    let btime = boot_time_sec();
+    let clk = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if btime == 0 || clk <= 0 {
+        return 0;
+    }
+    let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return 0;
+    };
+    let Some(end) = raw.rfind(')') else {
+        return 0;
+    };
+    let Some(tok) = raw[end + 1..].split_whitespace().nth(19) else {
+        return 0;
+    };
+    let Ok(ticks) = tok.parse::<u64>() else {
+        return 0;
+    };
+    btime
+        .saturating_mul(1000)
+        .saturating_add(ticks.saturating_mul(1000) / (clk as u64))
+}
+
+fn process_cwd(pid: libc::pid_t) -> String {
+    fs::read_link(format!("/proc/{pid}/cwd"))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && !id.starts_with('-')
+        && id != "."
+        && id != ".."
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+pub fn session_id_from_fd_path(harness: &str, mut target_path: &str) -> String {
+    if let Some(s) = target_path.strip_suffix(" (deleted)") {
+        target_path = s;
+    }
+    if !target_path.starts_with('/') {
+        return String::new();
+    }
+    let take_single = |s: &str| -> String {
+        if !s.contains('/') && valid_session_id(s) {
+            s.to_string()
+        } else {
+            String::new()
+        }
+    };
+    match harness {
+        "agy" => {
+            if let Some(p) = target_path.find("/.gemini/antigravity-cli/presence/") {
+                let rest = &target_path[p + "/.gemini/antigravity-cli/presence/".len()..];
+                if let Some(stem) = rest.strip_suffix(".lock") {
+                    return take_single(stem);
+                }
+            }
+            if let Some(p) = target_path.find("/.gemini/antigravity-cli/brain/") {
+                let rest = &target_path[p + "/.gemini/antigravity-cli/brain/".len()..];
+                if let Some((cid, tail)) = rest.split_once('/') {
+                    if tail == ".system_generated/logs/transcript.jsonl"
+                        || tail == ".system_generated/logs/transcript_full.jsonl"
+                    {
+                        return take_single(cid);
+                    }
+                }
+            }
+            String::new()
+        }
+        "codex" => {
+            if let Some(p) = target_path.find("/.codex/thread-writer-locks/") {
+                let rest = &target_path[p + "/.codex/thread-writer-locks/".len()..];
+                if let Some(stem) = rest.strip_suffix(".lock") {
+                    return take_single(stem);
+                }
+            }
+            if target_path.contains("/.codex/sessions/") {
+                if let Some(file) = target_path.rsplit('/').next() {
+                    let stamp_end = "rollout-YYYY-MM-DDTHH-MM-SS".len();
+                    if let Some(stem) = file.strip_suffix(".jsonl") {
+                        if stem.starts_with("rollout-")
+                            && stem.len() > stamp_end + 1
+                            && stem.as_bytes()[stamp_end] == b'-'
+                        {
+                            return take_single(&stem[stamp_end + 1..]);
+                        }
+                    }
+                }
+            }
+            String::new()
+        }
+        "claude" => {
+            if let Some(p) = target_path.find("/.claude/projects/") {
+                let rest = &target_path[p + "/.claude/projects/".len()..];
+                if let Some((_, file)) = rest.split_once('/') {
+                    if let Some(stem) = file.strip_suffix(".jsonl") {
+                        return take_single(stem);
+                    }
+                }
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
+fn open_fd_session_id(pid: libc::pid_t, harness: &str) -> String {
+    let Ok(rd) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return String::new();
+    };
+    let mut fallback = String::new();
+    for (seen, ent) in rd.flatten().enumerate() {
+        if seen >= 256 {
+            break;
+        }
+        let Ok(target) = fs::read_link(ent.path()) else {
+            continue;
+        };
+        let ts = target.to_string_lossy();
+        let id = session_id_from_fd_path(harness, &ts);
+        if id.is_empty() {
+            continue;
+        }
+        if ts.ends_with(".lock") || ts.ends_with(".jsonl") {
+            return id;
+        }
+        if fallback.is_empty() {
+            fallback = id;
+        }
+    }
+    fallback
+}
+
+fn command_identity(pid: libc::pid_t) -> Option<ForegroundAgent> {
+    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let args: Vec<&str> = raw
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .collect();
+    if args.is_empty() {
+        return None;
+    }
+    fn basename(p: &str) -> &str {
+        p.rsplit('/').next().unwrap_or(p)
+    }
+    let mut name = basename(args[0]);
+    let mut cmd_idx = 0usize;
+    if matches!(name, "node" | "nodejs" | "bun") && args.len() > 1 {
+        cmd_idx = 1;
+        name = basename(args[1]);
+        if name == "cli.js" && args[1].contains("/@anthropic-ai/claude-code/") {
+            name = "claude";
+        }
+        if let Some(stripped) = name.strip_suffix(".js") {
+            name = stripped;
+        }
+    }
+    let known = |h: &str| matches!(h, "claude" | "codex" | "agy");
+    let owned_name: String;
+    let harness = if known(name) {
+        name
+    } else {
+        let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let dir = exe.parent();
+        let is_claude_ver = dir
+            .and_then(|d| d.file_name())
+            .is_some_and(|n| n == "versions")
+            && dir
+                .and_then(|d| d.parent())
+                .and_then(|d| d.file_name())
+                .is_some_and(|n| n == "claude");
+        owned_name = if is_claude_ver {
+            "claude".into()
+        } else {
+            exe.file_name()?.to_string_lossy().into_owned()
+        };
+        if !known(&owned_name) {
+            return None;
+        }
+        cmd_idx = 0;
+        owned_name.as_str()
+    };
+
+    let mut found = ForegroundAgent {
+        harness: harness.to_string(),
+        external_session_id: String::new(),
+        cwd: process_cwd(pid),
+        pid,
+        start_time_ms: process_start_time_ms(pid),
+    };
+    let mut i = cmd_idx + 1;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            break;
+        }
+        let id = if arg == "--resume"
+            || arg == "--conversation"
+            || (harness == "codex" && arg == "resume")
+        {
+            args.get(i + 1).copied().unwrap_or("")
+        } else if let Some(rest) = arg
+            .strip_prefix("--conversation=")
+            .or_else(|| arg.strip_prefix("--resume="))
+        {
+            rest
+        } else {
+            ""
+        };
+        if valid_session_id(id) {
+            found.external_session_id = id.to_string();
+            break;
+        }
+        i += 1;
+    }
+    if found.external_session_id.is_empty() {
+        found.external_session_id = open_fd_session_id(pid, &found.harness);
+    }
+    Some(found)
+}
+
+/// Probe the foreground process of a local PTY master fd (and root child pid).
+pub fn probe_foreground_agent(master_fd: Option<RawFd>, root_pid: libc::pid_t) -> ForegroundAgent {
+    let mut candidate_pids = Vec::new();
+    if let Some(mfd) = master_fd {
+        let fg = unsafe { libc::tcgetpgrp(mfd) };
+        if fg > 0 {
+            candidate_pids.push(fg);
+        }
+    }
+    if root_pid > 0 {
+        if let Some(tp) = read_tty_proc(root_pid) {
+            if tp.tty != 0 {
+                if tp.foreground > 0 && !candidate_pids.contains(&tp.foreground) {
+                    candidate_pids.push(tp.foreground);
+                }
+                if tp.group > 0 && !candidate_pids.contains(&tp.group) {
+                    candidate_pids.push(tp.group);
+                }
+                // Scan children of root_pid in the same tty/session if foreground group leader isn't the agent
+                if let Ok(children) = fs::read_to_string(format!("/proc/{root_pid}/task/{root_pid}/children")) {
+                    for tok in children.split_whitespace() {
+                        if let Ok(cpid) = tok.parse::<libc::pid_t>() {
+                            if let Some(ctp) = read_tty_proc(cpid) {
+                                if ctp.tty == tp.tty
+                                    && ctp.session == tp.session
+                                    && !candidate_pids.contains(&cpid)
+                                {
+                                    candidate_pids.push(cpid);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !candidate_pids.contains(&root_pid) {
+                    candidate_pids.push(root_pid);
+                }
+            }
+        }
+    }
+
+    for pid in &candidate_pids {
+        if let Some(found) = command_identity(*pid) {
+            return found;
+        }
+    }
+    // Even if no known harness matched, still report the foreground process cwd if available.
+    for pid in &candidate_pids {
+        let cwd = process_cwd(*pid);
+        if !cwd.is_empty() && Path::new(&cwd).is_dir() {
+            return ForegroundAgent {
+                cwd,
+                pid: *pid,
+                ..Default::default()
+            };
+        }
+    }
+    ForegroundAgent::default()
+}
+
+pub fn native_agent_path(path: &Path, harness: &str) -> bool {
+    if harness.is_empty() {
+        return false;
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name == harness {
+        return true;
+    }
+    if harness == "claude" {
+        if let Some(dir) = path.parent() {
+            let is_ver = dir.file_name().and_then(|n| n.to_str()) == Some("versions")
+                && dir
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("claude");
+            if is_ver
+                && !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn direct_agent(root: libc::pid_t, harness: &str) -> bool {
+    if root <= 0 || harness.is_empty() {
+        return false;
+    }
+    let Some(tty) = read_tty_proc(root) else {
+        return false;
+    };
+    if tty.session != root || tty.foreground != root || tty.tty == 0 {
+        return false;
+    }
+    let Ok(actual) = fs::read_link(format!("/proc/{root}/exe")) else {
+        return false;
+    };
+    native_agent_path(&actual, harness)
+}
+
+pub fn holder_pty_child(holder_fd: RawFd) -> libc::pid_t {
+    if holder_fd < 0 {
+        return -1;
+    }
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            holder_fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    } != 0
+        || cred.pid <= 0
+    {
+        return -1;
+    }
+    let Ok(raw) = fs::read_to_string(format!("/proc/{}/task/{}/children", cred.pid, cred.pid)) else {
+        return -1;
+    };
+    for tok in raw.split_whitespace() {
+        if let Ok(cpid) = tok.parse::<libc::pid_t>() {
+            if cpid > 0 {
+                return cpid;
+            }
+        }
+    }
+    -1
+}

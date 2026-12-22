@@ -4,6 +4,7 @@ build-daemon/
 build-static/
 build-appimage/
 dist/
+rust/target/
 cmake-build-*/
 spikes/*/build/
 spikes/*/.zig-cache/

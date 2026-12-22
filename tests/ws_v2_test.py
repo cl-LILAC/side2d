@@ -287,6 +287,85 @@ def stop_daemon(proc):
             proc.wait(timeout=3)
 
 
+def fixture_holder_pidfd(root: Path, sid: str):
+    # Match only the unique socket of this fixture. A pidfd keeps cleanup
+    # safe if the child has already exited and its PID is recycled.
+    path = os.fsencode(root / "state" / "holders" / f"term-{sid}.sock")
+    for entry in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            if entry.read_bytes().split(b"\0")[1:4] != [b"hold", b"--socket", path]:
+                continue
+            pidfd = os.pidfd_open(int(entry.parent.name))
+            if entry.read_bytes().split(b"\0")[1:4] == [b"hold", b"--socket", path]:
+                return pidfd
+            os.close(pidfd)
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
+    raise AssertionError("test holder not found")
+
+
+def test_holder_progress(exe: str, root: Path):
+    """A slow detached holder must not pause the gateway or unrelated PTYs."""
+    import signal
+    proc, _, ws = start_daemon(exe, root, extra_args=["--holders"])
+    with ExitStack() as cleanup:
+        cleanup.callback(stop_daemon, proc)
+        c = cleanup.enter_context(closing(UnixWsClient(ws)))
+        c.recv_json()
+        sid = c.call("terminal.create", dict(cwd=str(root), argv=["/bin/cat"]))["payload"]["session_id"]
+        pidfd = fixture_holder_pidfd(root, sid)
+        cleanup.callback(os.close, pidfd)
+
+        def finish():
+            try:
+                signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+                signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+        cleanup.callback(finish)
+        for operation, args in (("terminal.scrollback", {}),
+                                ("terminal.resize", {"cols": 72, "rows": 24}),
+                                ("terminal.attach", {"cols": 75, "rows": 20})):
+            signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
+            try:
+                c.send_frame(1, json.dumps(dict(type=operation, id="pending", session_id=sid, **args)).encode())
+                start = time.monotonic()
+                assert c.call("ping", timeout=.7)["ok"]
+                assert time.monotonic() - start < .7, operation
+            finally:
+                signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+            while True:
+                response = c.recv_json()
+                if response.get("id") == "pending":
+                    assert response["ok"], response
+                    if operation == "terminal.attach":
+                        assert response["payload"]["cols"] == args["cols"]
+                    break
+        # Detaching while a resize is in flight must cancel the pending
+        # attachment. A late resize reply cannot re-open the stream.
+        assert c.call("terminal.detach", dict(session_id=sid))["ok"]
+        signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
+        try:
+            c.send_frame(1, json.dumps(dict(type="terminal.attach", id="a", session_id=sid,
+                                            cols=70, rows=21, binary_frames=True)).encode())
+            c.send_frame(1, json.dumps(dict(type="terminal.detach", id="d", session_id=sid)).encode())
+            cancelled = {}
+            while len(cancelled) < 2:
+                response = c.recv_json(timeout=.7)
+                if response.get("id") in ("a", "d"):
+                    cancelled[response["id"]] = response
+            assert cancelled["a"]["error"]["code"] == "cancelled"
+            assert cancelled["d"]["ok"]
+        finally:
+            signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+        assert c.call("terminal.scrollback", dict(session_id=sid))["ok"]
+        assert not c.binary_frames
+        assert c.call("terminal.close", dict(session_id=sid, signal=0))["ok"]
+        c.wait_event(lambda e: e["event"] == "terminal.exited" and e["payload"]["session_id"] == sid)
+        assert c.call("terminal.close", dict(session_id=sid))["ok"]
+
+
 def test_mesh_progress(exe: str, root: Path):
     """An outbound mesh wait must not pause other requests or terminal output."""
     conf = root / "side2"
@@ -351,6 +430,38 @@ def test_mesh_progress(exe: str, root: Path):
         assert control.call("terminal.close", dict(session_id=sid, signal="SIGTERM"))["ok"]
 
 
+def test_gateway_capacity(exe: str, root: Path):
+    """Outstanding upgrades consume capacity but leave four local UI slots."""
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        addr = reserved.getsockname()
+    proc, _, ws = start_daemon(exe, root, extra_args=["--ws-v2-listen", f"{addr[0]}:{addr[1]}"])
+    with ExitStack() as cleanup:
+        cleanup.callback(stop_daemon, proc)
+        pending = [cleanup.enter_context(closing(socket.create_connection(addr, timeout=2)))
+                   for _ in range(60)]
+        with closing(socket.create_connection(addr, timeout=2)) as extra:
+            assert extra.recv(1) == b""
+        local = []
+        for _ in range(4):
+            ui = cleanup.enter_context(closing(UnixWsClient(ws)))
+            assert ui.recv_json()["type"] == "welcome"
+            local.append(ui)
+        with socket.socket(socket.AF_UNIX) as extra:
+            extra.settimeout(2)
+            extra.connect(ws)
+            assert extra.recv(1) == b""
+        # Incoming bytes cannot reset the five-second deadline.
+        time.sleep(2)
+        pending[0].sendall(b"GET /v2")
+        pending[0].settimeout(4)
+        assert pending[0].recv(1) == b""
+        for ui in local:
+            assert ui.call("ping")["ok"]
+        with closing(UnixWsClient(ws)) as reopened:
+            assert reopened.recv_json()["type"] == "welcome"
+
+
 def test_handshake_and_framing(ws_sock: str):
     # Socket permissions must be 0600
     st = os.stat(ws_sock)
@@ -376,6 +487,26 @@ def test_handshake_and_framing(ws_sock: str):
     assert pipelined.recv_frame() == (0xA, b"abcd" * 25)
     pipelined.close()
 
+    # Reject a malformed UTF-8 bearer prefix and a complete oversized header.
+    for key, value, expected in [("Authorization", "Beareréinvalid", 401),
+                                  ("X-Padding", "x" * 17000, 400)]:
+        with closing(UnixWsClient(ws_sock, extra_headers={key: value})) as invalid:
+            assert invalid.status == expected, invalid.status
+    for opcode, payload, fin in [(9, b"bad", False), (9, b"x" * 126, True)]:
+        with closing(UnixWsClient(ws_sock)) as invalid:
+            invalid.recv_json()
+            invalid.send_frame(opcode, payload, fin=fin)
+            op, data = invalid.recv_frame()
+            assert op == 8 and struct.unpack(">H", data[:2])[0] == 1002
+    with closing(UnixWsClient(ws_sock)) as invalid:
+        invalid.recv_json()
+        invalid.send_frame(1, b"x" * (2 * 1024 * 1024), fin=False)
+        invalid.send_frame(0, b"y" * (2 * 1024 * 1024 + 1))
+        op, data = invalid.recv_frame()
+        assert op == 8 and struct.unpack(">H", data[:2])[0] == 1009
+
+    with closing(UnixWsClient(ws_sock, extra_headers={"X-Padding": "a" * 8192})) as large:
+        assert large.status == 400
     # Valid handshake + Welcome
     c = UnixWsClient(ws_sock, protocol="side2.v2")
     assert c.status == 101
@@ -433,6 +564,16 @@ def test_handshake_and_framing(ws_sock: str):
     assert op == 0x8 and struct.unpack(">H", payload[:2])[0] == 1002, (op, payload)
     c_unmasked.close()
 
+    for body, expected in ((b"\x03", 1002), (struct.pack(">H", 1006), 1002),
+                           (struct.pack(">H", 1000) + b"\xff", 1007),
+                           (struct.pack(">H", 1001) + b"away", 1001)):
+        peer = UnixWsClient(ws_sock)
+        peer.recv_json()
+        peer.send_frame(8, body)
+        op, payload = peer.recv_frame()
+        assert op == 8 and struct.unpack(">H", payload[:2])[0] == expected, (op, payload)
+        peer.close()
+
     return c, welcome
 
 
@@ -445,6 +586,16 @@ def test_full_lifecycle_and_s2f2(c: UnixWsClient, tmpdir: str):
 
     sp2 = c.call("space.rename", {"space_id": space_id, "name": "alpha-renamed"})
     assert sp2["ok"] is True and sp2["payload"]["name"] == "alpha-renamed", sp2
+
+    # Workbench passes peer_id alongside the request id. Do not connect
+    # to a real network endpoint in this fixture.
+    peer = {"peer_id": "workbench-test", "ssh": "test.invalid", "auto_connect": False}
+    reply = c.call("fleet.peer.upsert", peer)
+    assert reply["ok"] and reply["payload"]["id"] == peer["peer_id"], reply
+    assert not c.call("fleet.peer.remove")["ok"]
+    assert any(p["id"] == peer["peer_id"] for p in c.call("fleet.status")["payload"]["hosts"])
+    assert c.call("fleet.peer.remove", {"peer_id": peer["peer_id"]})["ok"]
+    assert all(p["id"] != peer["peer_id"] for p in c.call("fleet.status")["payload"]["hosts"])
 
     # Terminal create -> terminal.created event
     tc = c.call(
@@ -471,18 +622,9 @@ def test_full_lifecycle_and_s2f2(c: UnixWsClient, tmpdir: str):
 
     assert c.call("space.select", {"space_id": space_id})["ok"]
     assert c.call("agent.list")["ok"]
-    buf = Path(tmpdir) / "review.txt"
-    buf.write_text("one λ\ntwo\n", encoding="utf-8")
-    opened = c.call("buffer.open", {"path": str(buf)})
-    assert opened["ok"], opened
-    bid = opened["payload"]["id"]
-    assert any(b["id"] == bid for b in c.call("buffer.list")["payload"]["buffers"])
-    assert c.call("buffer.get", {"buffer_id": bid})["payload"]["text"] == buf.read_text()
-    for method in ("highlights", "diagnostics", "proposals", "annotations"):
-        r = c.call("buffer." + method, {"buffer_id": bid})
-        assert r["ok"] and isinstance(r["payload"]["items"], list), r
-    assert not c.call("buffer.resolve", {"buffer_id": bid, "proposal_id": "0",
-                                         "index": 0, "accept": True})["ok"]
+    # Built-in text editor/LSP was retired in the Rust port: buffer.list is empty and buffer.open is rejected.
+    assert c.call("buffer.list")["payload"]["buffers"] == []
+    assert not c.call("buffer.open", {"path": str(Path(tmpdir) / "review.txt")})["ok"]
     # Tab create + rename + terminal rename
     tab = c.call("tab.create", {"space_id": space_id, "title": "term-tab", "session_id": sid})
     assert tab["ok"] is True, tab
@@ -546,6 +688,28 @@ def test_full_lifecycle_and_s2f2(c: UnixWsClient, tmpdir: str):
     sel1 = c.call("tab.select_shell", {"tab_id": tab_id, "session_id": sid})
     assert sel1["ok"] is True and sel1["payload"]["active_leaf"] == 0 and sel1["payload"]["session_id"] == sid, sel1
 
+    # A session-scoped view renumbers the second shell to zero. Mutating
+    # that selection must retain the other shell and the owner's indices.
+    scoped = c.call("token.issue", dict(label="second shell", session_ids=[sid2],
+                                        scopes="workspace:read,workspace:write"))
+    assert scoped["ok"]
+    with closing(UnixWsClient(c.sock.getpeername(), extra_headers={
+        "Authorization": "Bearer " + scoped["payload"]["token"]
+    })) as second:
+        views = second.recv_json()["workspace"]["tabs"]
+        view = next(t for t in views if t["tab_id"] == tab_id)
+        assert [n["session_id"] for n in view["nodes"]] == [sid2], view
+        selected = second.call("tab.select_shell", {"tab_id": tab_id, "index": 0})
+        assert selected["ok"] and selected["payload"]["active_leaf"] == 0, selected
+        assert selected["payload"]["session_id"] == sid2
+        assert not second.call("tab.rename", dict(tab_id=tab_id, title="hidden"))["ok"]
+        assert not second.call("tab.close", dict(tab_id=tab_id))["ok"]
+        assert not second.call("space.delete", dict(space_id=space_id))["ok"]
+    assert c.call("token.revoke", {"token_id": scoped["payload"]["token_id"]})["ok"]
+    tabs = c.call("workspace.get")["payload"]["tabs"]
+    owner_tab = next(t for t in tabs if t["tab_id"] == tab_id)
+    assert owner_tab["active_leaf"] == 1 and len(owner_tab["nodes"]) == 2, owner_tab
+
     # Select second shell by flat index
     sel2 = c.call("tab.select_shell", {"tab_id": tab_id, "index": 1})
     assert sel2["ok"] is True and sel2["payload"]["active_leaf"] == 1 and sel2["payload"]["session_id"] == sid2, sel2
@@ -573,6 +737,22 @@ def test_full_lifecycle_and_s2f2(c: UnixWsClient, tmpdir: str):
         lambda f: f["session_id"] == int(sid) and screen_contains(f, "ECHO:S2F2_LIVE_42")
     )
     assert live_f["session_id"] == int(sid)
+    assert not live_f["is_snapshot"] and 0 < len(live_f["dirty_rows"]) < live_f["rows"], live_f
+
+    # A second viewer with a size request must update the first observer
+    # even when the program is asleep and produces no further PTY output.
+    other = UnixWsClient(c.sock.getpeername())
+    try:
+        assert other.recv_json()["buffer_review"] is False
+        for params in (dict(cols=513, rows=1), dict(cols=400, rows=400),
+                       dict(cols=80, rows=24, cell_w_px=65536)):
+            assert not other.call("terminal.attach", dict(session_id=sid, **params))["ok"]
+        assert other.call("terminal.attach", dict(session_id=sid, cols=91, rows=27,
+                                                  cell_w_px=8, cell_h_px=16))["ok"]
+        resized = c.wait_binary(lambda f: f["session_id"] == int(sid) and f["cols"] == 91)
+        assert resized["rows"] == 27 and resized["is_snapshot"], resized
+    finally:
+        other.close()
 
     # Scrollback read
     sb = c.call("terminal.scrollback", {"session_id": sid, "start_row": 0, "max_rows": 50})
@@ -618,7 +798,7 @@ def test_full_lifecycle_and_s2f2(c: UnixWsClient, tmpdir: str):
     ), "terminal.removed must NOT be emitted on first TerminalClose of live terminal"
 
     # Second terminal.close destroys the exited terminal and emits terminal.removed
-    cl2 = c.call("terminal.close", {"session_id": sid})
+    cl2 = c.call("terminal.close", {"session_id": sid, "signal": 0})
     assert cl2["ok"] is True, cl2
     ev_rem = c.wait_event(
         lambda e: e["event"] == "terminal.removed" and e["payload"]["session_id"] == sid
@@ -952,14 +1132,6 @@ def test_ambiguous_codex_transcript_guard(exe: str, sock: str, c: UnixWsClient, 
     sid_b = c.call("terminal.create", {"cwd": str(shared_cwd), "cols": 60, "rows": 8,
                    "argv": ["/bin/cat"]})["payload"]["session_id"]
     try:
-        # Wait until both holders' children finish chdir(shared_cwd) and probe catches up.
-        deadline = time.time() + 3.0
-        while time.time() < deadline:
-            terms = {t["session_id"]: t for t in c.call("terminal.list")["payload"]["terminals"]}
-            if (terms.get(sid_a, {}).get("cwd") == str(shared_cwd) and
-                    terms.get(sid_b, {}).get("cwd") == str(shared_cwd)):
-                break
-            time.sleep(0.05)
         for sid in (sid_a, sid_b):
             subprocess.run([exe, "ctl", "--socket", sock, "report-agent", sid,
                             "--state", "idle", "--source", "hook", "--harness", "codex"],
@@ -1003,44 +1175,64 @@ def test_ambiguous_codex_transcript_guard(exe: str, sock: str, c: UnixWsClient, 
         fake_bin.mkdir(parents=True, exist_ok=True)
         fake_codex = fake_bin / "codex"
         if not fake_codex.exists():
-            fake_codex.symlink_to("/bin/cat")
-        sid_d = c.call("terminal.create", {"cwd": str(shared_cwd), "cols": 60, "rows": 8,
-                       "argv": [str(fake_codex)]})["payload"]["session_id"]
-        try:
-            import datetime
-            now_dt = datetime.datetime.now(datetime.timezone.utc)
-            id_old = "01a29600-0000-7000-8000-00000000000e"
-            ts_old = (now_dt - datetime.timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-            p_old = day_dir / f"rollout-2026-12-20T22-58-00-{id_old}.jsonl"
-            p_old.write_text("\n".join([
-                json.dumps({"timestamp": ts_old, "type": "session_meta",
-                            "payload": {"id": id_old, "timestamp": ts_old, "cwd": str(shared_cwd)}}),
-                json.dumps({"timestamp": ts_old, "type": "response_item",
-                            "payload": {"type": "message", "id": "uo1", "role": "user",
-                                        "content": [{"type": "input_text", "text": "older conversation newer mtime"}]}}),
-            ]) + "\n", encoding="utf-8")
+            fake_codex.symlink_to("/bin/sh")
 
-            id_d = "01a296ff-0000-7000-8000-00000000000d"
-            ts_d = now_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-            p_d = day_dir / f"rollout-2026-12-20T23-00-00-{id_d}.jsonl"
-            p_d.write_text("\n".join([
-                json.dumps({"timestamp": ts_d, "type": "session_meta",
-                            "payload": {"id": id_d, "timestamp": ts_d, "cwd": str(shared_cwd)}}),
-                json.dumps({"timestamp": ts_d, "type": "response_item",
-                            "payload": {"type": "message", "id": "ud1", "role": "user",
-                                        "content": [{"type": "input_text", "text": "start-time matched prompt"}]}}),
-            ]) + "\n", encoding="utf-8")
-            # Wait until fake_codex has finished execve and chdir(shared_cwd).
-            deadline = time.time() + 3.0
-            while time.time() < deadline:
-                terms = {t["session_id"]: t for t in c.call("terminal.list")["payload"]["terminals"]}
-                td = terms.get(sid_d, {})
-                if td.get("cwd") == str(shared_cwd) and td.get("agent_harness") == "codex":
-                    break
-                time.sleep(0.05)
-            # Make the older conversation's file mtime newer than id_d so mtime-only matching would fail.
-            os.utime(p_d, (time.time() - 1, time.time() - 1))
-            os.utime(p_old, (time.time() + 10, time.time() + 10))
+        def launch(suffix):
+            marker = "ready-" + suffix
+            sid = c.call("terminal.create", {"cwd": str(shared_cwd), "cols": 60, "rows": 8,
+                         "argv": [str(fake_codex), "-c", f": > {marker}; read -r line"]})["payload"]["session_id"]
+            # The command name alone can be reported before exec and chdir.
+            deadline = time.monotonic() + 3
+            while not (shared_cwd / marker).exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert (shared_cwd / marker).exists()
+            return sid
+
+        import datetime
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        id_old = "01a29600-0000-7000-8000-00000000000e"
+        ts_old = (now_dt - datetime.timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        p_old = day_dir / f"rollout-2026-12-20T22-58-00-{id_old}.jsonl"
+        p_old.write_text("\n".join([
+            json.dumps({"timestamp": ts_old, "type": "session_meta",
+                        "payload": {"id": id_old, "timestamp": ts_old, "cwd": str(shared_cwd)}}),
+            json.dumps({"timestamp": ts_old, "type": "response_item",
+                        "payload": {"type": "message", "id": "uo1", "role": "user",
+                                    "content": [{"type": "input_text", "text": "older conversation newer mtime"}]}}),
+        ]) + "\n", encoding="utf-8")
+
+        # The terminal knows the launcher's name before /proc necessarily
+        # identifies a Codex process. Keep the probe in this state by using a
+        # wrapper whose executable never becomes Codex. Neither discovery nor
+        # an explicit request may fall back to an unrelated recent write.
+        wrapper = fake_bin / "codex-wrapper"
+        wrapper.symlink_to("/bin/cat")
+        wrapped = c.call("terminal.create", {"cwd": str(shared_cwd), "cols": 60, "rows": 8,
+                         "argv": [str(wrapper)]})["payload"]["session_id"]
+        try:
+            sub = c.call("transcript.subscribe", {"session_id": wrapped, "harness": "codex"})
+            assert not sub["ok"] and sub["error"]["code"] == "not_found", sub
+            terms = {t["session_id"]: t for t in c.call("terminal.list")["payload"]["terminals"]}
+            assert not terms[wrapped].get("external_session_id"), terms[wrapped]
+        finally:
+            c.call("terminal.close", {"session_id": wrapped, "signal": "SIGTERM"})
+
+        id_d = "01a296ff-0000-7000-8000-00000000000d"
+        ts_d = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        p_d = day_dir / f"rollout-2026-12-20T23-00-00-{id_d}.jsonl"
+        p_d.write_text("\n".join([
+            json.dumps({"timestamp": ts_d, "type": "session_meta",
+                        "payload": {"id": id_d, "timestamp": ts_d, "cwd": str(shared_cwd)}}),
+            json.dumps({"timestamp": ts_d, "type": "response_item",
+                        "payload": {"type": "message", "id": "ud1", "role": "user",
+                                    "content": [{"type": "input_text", "text": "start-time matched prompt"}]}}),
+        ]) + "\n", encoding="utf-8")
+        # Set mtimes before discovery starts. Otherwise the newer file can
+        # win the first process probe by accident, masking mtime-only matching.
+        os.utime(p_d, (time.time() - 1, time.time() - 1))
+        os.utime(p_old, (time.time() + 10, time.time() + 10))
+        sid_d = launch("d")
+        try:
             sub_d = c.call("transcript.subscribe", {"session_id": sid_d, "harness": "codex"})
             assert sub_d and sub_d["ok"] and any(
                 "start-time matched prompt" in e.get("markdown", "")
@@ -1049,6 +1241,39 @@ def test_ambiguous_codex_transcript_guard(exe: str, sock: str, c: UnixWsClient, 
         finally:
             c.call("transcript.unsubscribe", {"session_id": sid_d})
             c.call("terminal.close", {"session_id": sid_d, "signal": "SIGTERM"})
+
+        # Two distinct conversations in the same process launch window
+        # cannot safely be resolved by file modification time.
+        possible = []
+        for suffix in ("e", "f"):
+            ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            cid = "ambiguous-" + suffix
+            path = day_dir / f"rollout-2026-12-20T23-01-00-{cid}.jsonl"
+            possible.append((path, cid))
+            path.write_text(json.dumps({"type": "session_meta",
+                "payload": {"id": cid, "timestamp": ts, "cwd": str(shared_cwd)}}) + "\n")
+        sid_e = launch("e")
+        try:
+            ambiguous = c.call("transcript.subscribe", {"session_id": sid_e})
+            assert not ambiguous["ok"] and ambiguous["error"]["code"] == "not_found", ambiguous
+        finally:
+            c.call("terminal.close", {"session_id": sid_e, "signal": "SIGTERM"})
+
+        # Even legacy logs without timestamps need to be unambiguous.
+        p_d.unlink()
+        for path, cid in possible:
+            path.write_text(json.dumps({"type": "session_meta",
+                "payload": {"id": cid, "cwd": str(shared_cwd)}}) + "\n")
+        legacy = launch("legacy")
+        try:
+            ambiguous = c.call("transcript.subscribe", {"session_id": legacy})
+            assert not ambiguous["ok"] and ambiguous["error"]["code"] == "not_found", ambiguous
+            possible[1][0].unlink()
+            unique = c.call("transcript.subscribe", {"session_id": legacy})
+            assert unique["ok"] and unique["payload"]["meta"]["session_id"] == possible[0][1], unique
+        finally:
+            c.call("transcript.unsubscribe", {"session_id": legacy})
+            c.call("terminal.close", {"session_id": legacy, "signal": "SIGTERM"})
     finally:
         for sid in (sid_a, sid_b):
             c.call("transcript.unsubscribe", {"session_id": sid})
@@ -1528,11 +1753,14 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         assert ready_f["cols"] == 92 and ready_f["rows"] == 26, ready_f
         assert not screen_contains(ready_f, "HUB_A_LOCAL_ONLY"), ready_f
 
-        # Send terminal.input + string terminal.key ("Enter") to Peer B and verify S2F2 output
-        assert c.call(
-            "terminal.input",
-            {"host": "peer2", "session_id": sid_peer, "data": "REMOTE_STREAM_99"},
-        )["ok"] is True
+        # Workbench sends printable keys as text. All three input fields must
+        # reach the same peer PTY, in order, before the separate Enter event.
+        for field, chunk in (("text", "REMOTE_"), ("bytes", "STREAM_"), ("data", "99")):
+            reply = c.call(
+                "terminal.input",
+                {"host": "peer2", "session_id": sid_peer, field: chunk},
+            )
+            assert reply["ok"] is True, reply
         assert c.call(
             "terminal.key",
             {"host": "peer2", "session_id": sid_peer, "key": "Enter"},
@@ -1591,7 +1819,8 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         c.events.clear()
         sp_remote = c.call(
             "space.create",
-            {"host": "peer2", "name": "remote-ev-space", "cwd": str(root)},
+            {"host": "peer2", "name": "remote-ev-space", "cwd": str(root),
+             "labels": [{"key": "test", "value": "preserved"}]},
         )
         assert sp_remote["ok"] is True, sp_remote
         ev_ws = c.wait_event(
@@ -1601,15 +1830,47 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         )
         assert ev_ws["host"] == "peer2", ev_ws
         sp_id = sp_remote["payload"]["space_id"]
+        assert c.call("space.select", {"host": "peer2", "space_id": sp_id})["ok"]
         changed = c.call("space.rename", {"host": "peer2", "space_id": sp_id, "name": "remote-edited"})
         assert changed["ok"], changed
+        assert changed["payload"]["labels"] == [{"key": "test", "value": "preserved"}], changed
         tab = c.call("tab.create", {"host": "peer2", "space_id": sp_id, "session_id": sid_peer, "title": "peer"})
         assert tab["ok"], tab
+        tab_id = tab["payload"]["tab_id"]
+        assert c.call("tab.select", {"host": "peer2", "space_id": sp_id, "tab_id": tab_id})["ok"]
+        renamed = c.call("tab.rename", {"host": "peer2", "tab_id": tab_id, "title": "peer-renamed"})
+        assert renamed["ok"] and renamed["payload"]["title"] == "peer-renamed", renamed
+        added = c.call(
+            "tab.add_shell",
+            {
+                "host": "peer2",
+                "tab_id": tab_id,
+                "name": "extra-shell",
+                "cwd": str(root),
+                "argv": ["/bin/sh", "-c", "sleep 30"],
+            },
+        )
+        assert added["ok"] and added["payload"]["pane_name"] == "extra-shell", added
+        sid_extra = added["payload"]["session_id"]
+        assert added["payload"]["active_shell_index"] == 1, added
+        sel0 = c.call("tab.select_shell", {"host": "peer2", "tab_id": tab_id, "session_id": sid_peer})
+        assert sel0["ok"] and sel0["payload"]["active_shell_index"] == 0, sel0
+        sel1 = c.call("tab.select_shell", {"host": "peer2", "tab_id": tab_id, "index": 1})
+        assert sel1["ok"] and sel1["payload"]["active_shell_index"] == 1 and sel1["payload"]["session_id"] == sid_extra, sel1
+        ag_list = c.call("agent.list", {"host": "peer2"})
+        assert ag_list["ok"] and isinstance(ag_list["payload"]["agents"], list), ag_list
+        buf_list = c.call("buffer.list", {"host": "peer2"})
+        assert buf_list["ok"] and buf_list["payload"]["buffers"] == [], buf_list
+        # Restore single-shell tab before tab.update revision check
         rev = c.call("workspace.get", {"host": "peer2"})["payload"]["workspace_rev"]
-        edited = c.call("tab.update", {"host": "peer2", "tab_id": tab["payload"]["tab_id"],
+        missing_rev = c.call("tab.update", {"host": "peer2", "tab_id": tab_id,
+                                           "nodes": [{"origin": 0}], "active_leaf": 0})
+        assert not missing_rev["ok"], missing_rev
+        edited = c.call("tab.update", {"host": "peer2", "tab_id": tab_id,
                                         "workspace_rev": rev, "nodes": [{"origin": 0}],
                                         "active_leaf": 0, "title": "changed"})
         assert edited["ok"] and edited["payload"]["title"] == "changed", edited
+        assert c.call("terminal.close", {"host": "peer2", "session_id": sid_extra, "signal": 0})["ok"]
         assert not c.call("transcript.subscribe", {"host": "peer2", "session_id": sid_peer,
                                                    "path": "/tmp/not-a-remote-path"})["ok"]
 
@@ -1631,6 +1892,24 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         assert "remote-b" in json.dumps(ev["payload"]["entries"]), ev
         assert c.call("transcript.unsubscribe", {"host": "peer2", "session_id": sid_peer})["payload"]["removed"] == 1
         assert not any(e.get("event") == "transcript.entries" for e in c.events)
+
+        # Remote transcript.subscribe over bearer token (Android Remote Chat via hub)
+        # must succeed with transcript:read+fleet:route and still reject path overrides.
+        chat_tok = c.call("token.issue", {"label": "remote-chat", "scopes": "transcript:read,fleet:route"})
+        assert chat_tok["ok"], chat_tok
+        c_chat = UnixWsClient(ws_hub, protocol="side2.v2",
+                              extra_headers={"Authorization": "Bearer " + chat_tok["payload"]["token"]})
+        assert c_chat.status == 101 and c_chat.recv_json()["type"] == "welcome"
+        assert not c_chat.call("transcript.subscribe", {"host": "peer2", "session_id": sid_peer,
+                                                        "path": str(path)})["ok"]
+        rsub = c_chat.call("transcript.subscribe", {"host": "peer2", "session_id": sid_peer, "limit": 250})
+        assert rsub["ok"] and any("remote-b" in e.get("markdown", "") for e in rsub["payload"]["entries"]), rsub
+        with path.open("a") as out:
+            out.write(entry("remote-c-bearer"))
+        rev_chat = c_chat.wait_event(lambda e: e["event"] == "transcript.entries" and e["host"] == "peer2")
+        assert "remote-c-bearer" in json.dumps(rev_chat["payload"]["entries"]), rev_chat
+        assert c_chat.call("transcript.unsubscribe", {"host": "peer2", "session_id": sid_peer})["payload"]["removed"] == 1
+        c_chat.close()
         p_peer.send_signal(signal.SIGSTOP)
         try:
             submit("waiting", "transcript.subscribe")
@@ -2357,6 +2636,8 @@ def main():
     exe = sys.argv[1]
     root = Path(tempfile.mkdtemp(prefix="side2-wsv2-"))
     try:
+        test_gateway_capacity(exe, root / "capacity")
+        test_holder_progress(exe, root / "holder")
         proc, sock, ws_sock = start_daemon(exe, root / "main")
         try:
             c, _ = test_handshake_and_framing(ws_sock)

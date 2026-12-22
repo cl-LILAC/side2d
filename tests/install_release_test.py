@@ -236,7 +236,7 @@ def main() -> int:
             timeout=10,
         )
         ctl_out = ctl_help.stdout + ctl_help.stderr
-        assert "commands:" in ctl_out and "ws-serve" in ctl_out, (
+        assert "side2ctl" in ctl_out and "connect" in ctl_out and "mcp" in ctl_out, (
             f"unexpected side2ctl --help output (rc={ctl_help.returncode}):\n{ctl_out}"
         )
 
