@@ -202,6 +202,16 @@ def main(daemon_path):
                                check=True, timeout=3)
                 assert subprocess.run([ctl, "--socket", sock, "wait", codex_hs2, "--timeout", "0"],
                                       capture_output=True, text=True).returncode != 0
+                # Automatic compaction runs SessionStart again in the middle of the
+                # same turn. It must not finish it, even via a shared app-server.
+                subprocess.run(["sh", "-c", codex_start],
+                               input=json.dumps({"session_id": "codex-thread-id", "source": "compact",
+                                                 "hook_event_name": "SessionStart"}),
+                               text=True, env=dict(hook_env, SIDE2_SESSION_ID=apparent_sid),
+                               check=True, timeout=3)
+                after_compact = subprocess.run([ctl, "--socket", sock, "wait", codex_hs2, "--timeout", "0"],
+                                               capture_output=True, text=True, timeout=3)
+                assert after_compact.returncode == 124, "compaction ended an active turn"
                 subprocess.run(["sh", "-c", codex_stop],
                                input=json.dumps({"session_id": "codex-thread-id", "turn_id": turn_id}),
                                text=True, env=dict(hook_env, SIDE2_SESSION_ID=apparent_sid),

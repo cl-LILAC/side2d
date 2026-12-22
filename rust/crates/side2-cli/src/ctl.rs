@@ -3339,6 +3339,17 @@ fn run_ctl_inner(args: &[String]) -> Result<i32, Problem> {
                 let _ = io::stdin().read_to_string(&mut stdin_raw);
                 let payload = serde_json::from_str::<Value>(&stdin_raw).ok();
                 if let Some(obj) = payload.as_ref().and_then(|v| v.as_object()) {
+                    // Codex replays SessionStart during automatic context compaction.
+                    // No new turn began or ended. Leave both the holder and the
+                    // round ledger alone, including for existing hook installations.
+                    if req.harness == "codex"
+                        && req.source == "hook"
+                        && state == "idle"
+                        && obj.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart")
+                        && obj.get("source").and_then(Value::as_str) == Some("compact")
+                    {
+                        return Ok(0);
+                    }
                     if round_id.is_empty() {
                         for key in ["round_id", "turn_id", "turnId"] {
                             if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {

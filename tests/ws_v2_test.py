@@ -1513,6 +1513,81 @@ def test_forked_peer_fd_reuse(exe: str, root: Path):
         stop_daemon(peer)
 
 
+def test_agent_indicators(exe: str, root: Path):
+    """Check the hooks and native question screens with inert PTYs, no agent accounts."""
+    profiles = {
+        "agy": ("PreInvocation", "> 1. Foo\n  2. Bar\n↑/↓ Navigate · enter Select · esc Skip\nesc to cancel"),
+        "codex": ("UserPromptSubmit", "› 1. Foo\n  2. Bar\ntab to add notes | enter to submit answer | esc to interrupt"),
+        "claude": ("UserPromptSubmit", "❯ 1. Foo\n  2. Bar\nEnter to select · ↑/↓ to navigate · Esc to cancel"),
+    }
+    with ExitStack() as stack:
+        proc, ipc, ws = start_daemon(exe, root)
+        stack.callback(stop_daemon, proc)
+        viewer = stack.enter_context(closing(UnixWsClient(ws)))
+        assert viewer.recv_json()["type"] == "welcome"
+        ctl = Path(exe).absolute().with_name("side2ctl")
+        for harness, (submit, choices) in profiles.items():
+            cfg = root / (harness + ".json")
+            subprocess.run([ctl, "--socket", ipc, "hook-install", harness, "--config-path", cfg],
+                           check=True, capture_output=True, timeout=5)
+            hooks = json.loads(cfg.read_text())["side2" if harness == "agy" else "hooks"]
+            argv = ["/bin/sh", "-c", "stty -echo; echo READY; exec /bin/cat"]
+            sid = viewer.call("terminal.create", {"argv": argv, "cwd": str(root),
+                                                  "cols": 100, "rows": 24})["payload"]["session_id"]
+            assert viewer.call("terminal.attach", {"session_id": sid, "binary_frames": True})["ok"]
+            viewer.wait_binary(lambda frame: "READY" in str(frame))
+            env = dict(os.environ, SIDE2_SOCKET=ipc, SIDE2_SESSION_ID=sid,
+                       PATH=str(ctl.parent) + os.pathsep + os.environ["PATH"])
+
+            def hook(event, **extra):
+                command = hooks[event][0]
+                if harness != "agy":
+                    command = command["hooks"][0]
+                identity = "conversationId" if harness == "agy" else "session_id"
+                payload = {identity: harness + "-test", "hook_event_name": event, **extra}
+                subprocess.run(["sh", "-c", command["command"]], env=env, text=True,
+                               input=json.dumps(payload), check=True, capture_output=True, timeout=5)
+
+            # One redraw can repeat the same state. A previously queued
+            # "working" sample must never satisfy the post-question check.
+            cursor = 0
+
+            def expect(state, source):
+                nonlocal cursor
+                event = viewer.wait_event(lambda e: e["event"] == "terminal.status"
+                                          and int(e["cursor"]) > cursor
+                                          and e["payload"].get("session_id") == sid
+                                          and e["payload"].get("agent_state") == state
+                                          and e["payload"].get("source") == source, timeout=3)
+                cursor = int(event["cursor"])
+                rows = viewer.call("terminal.list")["payload"]["terminals"]
+                row = next(t for t in rows if t["session_id"] == sid)
+                assert (row["harness"], row["agent_state"]) == (harness, state), row
+
+            def render(body):
+                assert viewer.call("terminal.input", {"session_id": sid, "data": "\x1b[2J\x1b[H" + body + "\n"})["ok"]
+
+            hook(submit)
+            expect("working", "hook")
+            render("Question 1/2\nChoose foobar?\n" + choices)
+            expect("blocked", "screen:question")
+            render("Continuing")
+            expect("working", "hook")
+            if harness == "codex":
+                hook("PermissionRequest")
+                expect("blocked", "hook")
+                hook("SessionStart", source="compact")
+                assert subprocess.check_output([ctl, "--socket", ipc, "wait", sid, "--timeout", "0"],
+                                               timeout=5, text=True).split()[0] == "blocked"
+            elif harness == "claude":
+                hook("Notification", notification_type="permission_prompt")
+                expect("blocked", "hook")
+                hook("PreToolUse")
+                expect("working", "hook")
+            hook("Stop")
+            expect("idle", "hook")
+
+
 def test_fleet_metadata_before_attach(exe: str, root: Path):
     """A desktop monitoring a peer must see turns before opening any pane."""
     with ExitStack() as stack:
@@ -2657,6 +2732,7 @@ def main():
         test_owner_revision(exe, root / "stale")
         test_owner_revision(exe, root / "older", legacy=True)
         test_forked_peer_fd_reuse(exe, root / "reuse")
+        test_agent_indicators(exe, root / "indicators")
         test_fleet_metadata_before_attach(exe, root / "meta")
         test_fleet_remote_attach_and_streaming(exe, root / "fleet_remote")
         test_prompt_v2(exe, root / "prompt_v2")
