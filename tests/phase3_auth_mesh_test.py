@@ -27,6 +27,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mcp_failover_test import RawMcpBridge  # noqa: E402
+from mcp_test_client import Native, string  # noqa: E402
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -366,6 +367,15 @@ def main():
         finally:
             bridge.close()
 
+        # Authentication failure ends the bridge after its error response.
+        # An authenticated bridge accepts MCP requests only.
+        failed = Native(sock_a, "side2-mcp")
+        try:
+            failed.call("AuthenticateToken", string("invalid-test-token"), "ErrorResponse")
+            assert failed.sock.recv(1) == b""
+        finally:
+            failed.sock.close()
+
         # Invalid token file MUST fail-closed (never fall back to UID Scope::All)
         bad_file = tmp / "bad.tok"
         write_secret_file(bad_file, "s2t_000000000000_" + "f" * 64)
@@ -398,6 +408,13 @@ def main():
         assert sp_tok["allowed_space_ids"] == [str(sp_alpha)], sp_tok
         sp_file = tmp / "alpha.tok"
         write_secret_file(sp_file, sp_tok["token"])
+
+        scoped_ipc = Native(sock_a, "side2-mcp")
+        try:
+            scoped_ipc.call("AuthenticateToken", string(sp_tok["token"]))
+            scoped_ipc.call("TerminalList", expect="ErrorResponse")
+        finally:
+            scoped_ipc.sock.close()
 
         # Test via MCP bridge
         sp_bridge = RawMcpBridge(ctl, sock_a, extra_args=["--token-file", str(sp_file)], env=env_a)
@@ -497,7 +514,14 @@ def main():
                     break
                 time.sleep(.02)
             assert pending and pending[0]["session_id"] == str(sid_beta)
-            assert limited.call("prompt.list")["payload"]["prompts"] == []
+            # call() skips pushes. Inspect everything preceding the response too.
+            limited.send_frame(1, b'{"type":"prompt.list","id":"limited"}')
+            while True:
+                packet = limited.recv_json()
+                assert not packet.get("event", "").startswith("prompt."), packet
+                if packet.get("id") == "limited":
+                    assert packet["payload"]["prompts"] == []
+                    break
             answer = {key: pending[0][key] for key in ("prompt_id", "prompt_epoch")}
             answer.update(option_index=0, request_id="private-fixture")
             assert limited.call("prompt.answer", answer)["error"]["code"] == "permission_denied"

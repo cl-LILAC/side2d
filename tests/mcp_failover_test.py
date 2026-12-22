@@ -482,6 +482,25 @@ def run(daemon_arg):
                 assert field in p_entry, (field, p_entry)
             assert p_entry["terminal_count"] >= 1, p_entry
 
+            # Once the gateway reconnects, route through its live connection.
+            for host in ("peer-b", "Peer Bravo"):
+                routed = failover_bridge.call_raw("tools/call", {
+                    "name": "side2_list_terminals", "arguments": {"host": host}})
+                result = routed["result"]["structuredContent"]
+                assert result["host"] == "peer-b", routed
+                assert any(t["session_id"] == peer_sid for t in result["terminals"])
+                assert json.loads(routed["result"]["content"][0]["text"]) == result
+            sent = failover_bridge.call_raw("tools/call", {
+                "name": "side2_terminal_send",
+                "arguments": {"host": "peer-b", "session_id": peer_sid,
+                              "text": "live", "submit": True}})
+            assert sent["result"]["structuredContent"]["bytes_sent"] == 5, sent
+            for _ in range(100):
+                if peer_marker.exists() and peer_marker.read_text() == "live":
+                    break
+                time.sleep(.02)
+            assert peer_marker.read_text() == "live"
+
             # resources/list & resources/read on side2://fleet/mcp-directory
             rlist = failover_bridge.call_raw("resources/list", {})
             uris = [r["uri"] for r in rlist["result"]["resources"]]

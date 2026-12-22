@@ -646,12 +646,8 @@ pub fn mcp_tools_list() -> Value {
         })
     };
     json!([
-        schema("side2_read_buffer", "Read buffer slice (legacy stub)", json!({}), vec![]),
-        schema("side2_propose_edit", "Propose buffer edit (legacy stub)", json!({}), vec![]),
         schema("side2_workspace_context", "Get workspace context", json!({}), vec![]),
-        schema("side2_navigate", "Navigate editor (legacy stub)", json!({}), vec![]),
-        schema("side2_annotate", "Annotate buffer (legacy stub)", json!({}), vec![]),
-        schema("list_buffers", "List open buffers (legacy stub)", json!({}), vec![]),
+        schema("list_buffers", "List open buffers (empty on a headless daemon)", json!({}), vec![]),
         schema(
             "side2_ask_user",
             "Ask the user one or more structured questions (Prompt V1/V2). When running under a shared app-server daemon with multiple sessions, pass external_session_id/thread_id or session_id so the prompt routes to the calling session.",
@@ -687,26 +683,28 @@ pub fn mcp_tools_list() -> Value {
         ),
         schema(
             "side2_terminal_send",
-            "Send input bytes to a terminal",
+            "Queue input (up to 65536 bytes). Submit adds Enter. Safe refuses unknown, blocked or exited agents unless forced.",
             json!({
                 "session_id": {"type": "integer"},
                 "text": {"type": "string"},
                 "submit": {"type": "boolean"},
                 "safe": {"type": "boolean"},
+                "force": {"type": "boolean"},
                 "host": {"type": "string"}
             }),
             vec!["session_id", "text"],
         ),
         schema(
             "side2_register_session",
-            "Register agent harness and external session ID for auto-resume",
+            "Register agent identity for auto-resume. Omit session_id only from a bound local terminal.",
             json!({
+                "host": {"type": "string"},
                 "session_id": {"type": "integer"},
                 "harness": {"type": "string"},
                 "external_session_id": {"type": "string"},
                 "cwd": {"type": "string"}
             }),
-            vec!["session_id", "harness", "external_session_id"],
+            vec!["harness", "external_session_id"],
         ),
         schema(
             "side2_list_spaces",
@@ -716,11 +714,15 @@ pub fn mcp_tools_list() -> Value {
         ),
         schema(
             "side2_create_space",
-            "Create a workspace space",
+            "Create a space with an initial terminal. Set template to none for an empty space.",
             json!({
                 "name": {"type": "string"},
+                "title": {"type": "string"},
                 "cwd": {"type": "string"},
-                "template": {"type": "string"},
+                "template": {"enum": ["none", "shell", "claude", "codex", "agy"], "type": "string"},
+                "command": {"type": "string"},
+                "argv": {"type": "array", "items": {"type": "string"}},
+                "keep": {"type": "boolean"},
                 "focus": {"type": "boolean"},
                 "host": {"type": "string"}
             }),
@@ -728,14 +730,16 @@ pub fn mcp_tools_list() -> Value {
         ),
         schema(
             "side2_create_tab",
-            "Create a tab in a space",
+            "Create a terminal tab. Choose at most one of template, command or argv.",
             json!({
                 "space_id": {"type": "integer"},
                 "space_name": {"type": "string"},
                 "title": {"type": "string"},
                 "cwd": {"type": "string"},
+                "template": {"type": "string"},
                 "command": {"type": "string"},
-                "argv": {"type": "array"},
+                "argv": {"type": "array", "items": {"type": "string"}},
+                "keep": {"type": "boolean"},
                 "focus": {"type": "boolean"},
                 "host": {"type": "string"}
             }),
@@ -743,44 +747,61 @@ pub fn mcp_tools_list() -> Value {
         ),
         schema(
             "side2_add_shell",
-            "Add a flat shell to an existing tab",
+            "Append a flat shell to a tab. Defaults to the caller's tab.",
             json!({
                 "tab_id": {"type": "integer"},
+                "session_id": {"type": "integer"},
                 "name": {"type": "string"},
+                "title": {"type": "string"},
                 "cwd": {"type": "string"},
+                "template": {"type": "string"},
                 "command": {"type": "string"},
-                "argv": {"type": "array"},
+                "argv": {"type": "array", "items": {"type": "string"}},
+                "keep": {"type": "boolean"},
                 "focus": {"type": "boolean"},
                 "host": {"type": "string"}
             }),
-            vec!["tab_id"],
+            vec![],
         ),
         schema(
             "side2_split_pane",
-            "Add a shell to the tab containing session_id (flat alias)",
-            json!({
-                "session_id": {"type": "integer"},
-                "direction": {"type": "string"},
-                "command": {"type": "string"},
-                "argv": {"type": "array"},
-                "focus": {"type": "boolean"},
-                "host": {"type": "string"}
-            }),
-            vec!["session_id"],
-        ),
-        schema(
-            "side2_close_tab",
-            "Close a tab and its terminals",
-            json!({"tab_id": {"type": "integer"}, "host": {"type": "string"}}),
-            vec!["tab_id"],
-        ),
-        schema(
-            "side2_close_pane",
-            "Close a terminal pane/shell",
+            "Append a flat shell. Keeps the active shell unless focus is true.",
             json!({
                 "session_id": {"type": "integer"},
                 "tab_id": {"type": "integer"},
                 "leaf_index": {"type": "integer"},
+                "direction": {"type": "string"},
+                "ratio": {"type": "number"},
+                "name": {"type": "string"},
+                "title": {"type": "string"},
+                "cwd": {"type": "string"},
+                "template": {"type": "string"},
+                "command": {"type": "string"},
+                "argv": {"type": "array", "items": {"type": "string"}},
+                "keep": {"type": "boolean"},
+                "focus": {"type": "boolean"},
+                "host": {"type": "string"}
+            }),
+            vec![],
+        ),
+        schema(
+            "side2_close_tab",
+            "Close a tab and its terminals. Set terminate_terminals to false to keep sessions running.",
+            json!({
+                "tab_id": {"type": "integer"},
+                "terminate_terminals": {"type": "boolean"},
+                "host": {"type": "string"}
+            }),
+            vec!["tab_id"],
+        ),
+        schema(
+            "side2_close_pane",
+            "Close a shell by session or tab and optional index. Set terminate_terminal to false to detach.",
+            json!({
+                "session_id": {"type": "integer"},
+                "tab_id": {"type": "integer"},
+                "leaf_index": {"type": "integer"},
+                "terminate_terminal": {"type": "boolean"},
                 "host": {"type": "string"}
             }),
             vec![],
@@ -798,7 +819,7 @@ pub fn mcp_tools_list() -> Value {
         schema(
             "side2_fleet_status",
             "List local host and fleet peers",
-            json!({}),
+            json!({"host": {"type": "string"}}),
             vec![],
         ),
     ])

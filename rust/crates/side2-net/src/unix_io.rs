@@ -12,13 +12,17 @@ use side2_vt::steady_now_ms;
 
 pub struct Epoll {
     fd: OwnedFd,
+    paused: std::cell::RefCell<Vec<(RawFd, u64)>>,
 }
 
 impl Epoll {
     pub fn new() -> Result<Self, Problem> {
         let fd = epoll::create(epoll::CreateFlags::CLOEXEC)
             .map_err(|e| Problem::io(format!("epoll_create1: {e}")))?;
-        Ok(Self { fd })
+        Ok(Self {
+            fd,
+            paused: Default::default(),
+        })
     }
 
     pub fn add(&self, raw_fd: RawFd, flags: epoll::EventFlags) -> Result<(), Problem> {
@@ -44,15 +48,38 @@ impl Epoll {
     }
 
     pub fn delete(&self, raw_fd: RawFd) {
+        self.paused.borrow_mut().retain(|&(fd, _)| fd != raw_fd);
         let bfd = unsafe { BorrowedFd::borrow_raw(raw_fd) };
         let _ = epoll::delete(self.fd.as_fd(), bfd);
     }
 
-    pub fn wait(
-        &self,
-        events: &mut epoll::EventVec,
-        timeout_ms: i32,
-    ) -> Result<(), Problem> {
+    // A level-triggered listener stays readable on EMFILE. Temporarily
+    // disarm just that listener so existing sessions keep making progress.
+    pub fn accept_error(&self, fd: RawFd, source: &str, err: io::Error) {
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+        ) {
+            side2_core::log_warn("io", &format!("{source} failed: {err}"));
+            if self.modify(fd, epoll::EventFlags::empty()).is_ok() {
+                self.paused.borrow_mut().push((fd, steady_now_ms() + 250));
+            }
+        }
+    }
+
+    pub fn wait(&self, events: &mut epoll::EventVec, timeout_ms: i32) -> Result<(), Problem> {
+        let mut timeout_ms = timeout_ms;
+        if !self.paused.borrow().is_empty() {
+            let now = steady_now_ms();
+            self.paused.borrow_mut().retain(|&(fd, due)| {
+                if due <= now {
+                    let _ = self.modify(fd, epoll::EventFlags::IN);
+                    return false;
+                }
+                timeout_ms = timeout_ms.min((due - now) as i32);
+                true
+            });
+        }
         events.clear();
         match epoll::wait(self.fd.as_fd(), events, timeout_ms) {
             Ok(()) => Ok(()),
@@ -238,7 +265,7 @@ pub fn bind_unix_listener(path: &Path, backlog: i32) -> Result<OwnedFd, Problem>
     Ok(owned)
 }
 
-pub fn accept_unix_nonblock(listener_fd: RawFd) -> Option<OwnedFd> {
+pub fn accept_unix_nonblock(ep: &Epoll, listener_fd: RawFd, source: &str) -> Option<OwnedFd> {
     let fd = unsafe {
         libc::accept4(
             listener_fd,
@@ -248,6 +275,7 @@ pub fn accept_unix_nonblock(listener_fd: RawFd) -> Option<OwnedFd> {
         )
     };
     if fd < 0 {
+        ep.accept_error(listener_fd, source, io::Error::last_os_error());
         return None;
     }
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };

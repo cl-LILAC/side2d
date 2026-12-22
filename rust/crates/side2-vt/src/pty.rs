@@ -49,6 +49,7 @@ struct CallbackSink {
     signals: Vec<TerminalSignal>,
     pending_prompts: Vec<(SignalKind, Option<i32>)>,
     pty_replies: Vec<u8>,
+    reply_overflow: bool,
     render_held: bool,
     render_hold_started_ms: u64,
 }
@@ -60,6 +61,7 @@ impl CallbackSink {
             signals: Vec::new(),
             pending_prompts: Vec::new(),
             pty_replies: Vec::new(),
+            reply_overflow: false,
             render_held: false,
             render_hold_started_ms: 0,
         }
@@ -142,7 +144,9 @@ extern "C" fn cb_semantic_prompt(
 
 extern "C" fn cb_write_pty(ctx: *mut c_void, bytes: *const u8, len: usize) {
     let sink = unsafe { &mut *(ctx as *mut CallbackSink) };
-    if !bytes.is_null() && len > 0 && len <= 1024 * 1024 - sink.pty_replies.len() {
+    if len > 1024 * 1024 - sink.pty_replies.len() {
+        sink.reply_overflow = true;
+    } else if !bytes.is_null() && len > 0 {
         let sl = unsafe { std::slice::from_raw_parts(bytes, len) };
         sink.pty_replies.extend_from_slice(sl);
     }
@@ -748,10 +752,16 @@ impl Terminal {
         if utf8.len() > 1024 * 1024 || !valid_utf8(utf8) {
             return Err(Problem::invalid("invalid paste text"));
         }
-        self.vt.paste(utf8)?;
-        self.drain_sink_side_effects();
-        self.last_activity_ms = wall_now_ms();
-        Ok(())
+        // Ghostty can emit multiple callbacks for a bracketed paste. Commit
+        // the entire encoded operation or none, including both delimiters.
+        self.sink.reply_overflow = false;
+        let result = self.vt.paste(utf8);
+        let encoded = std::mem::take(&mut self.sink.pty_replies);
+        result?;
+        if self.sink.reply_overflow {
+            return Err(Problem::limit("encoded paste too large"));
+        }
+        self.queue(&encoded)
     }
 
     pub fn send_signal(&self, sig: i32) {

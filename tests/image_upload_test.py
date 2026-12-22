@@ -2,6 +2,8 @@
 import base64
 from contextlib import ExitStack, closing
 import hashlib
+import json
+import signal
 import os
 from pathlib import Path
 import re
@@ -34,7 +36,7 @@ def exercise(exe, root, stack):
     def daemon(name):
         proc, sock, ws = start_daemon(exe, root / name)
         stack.callback(stop_daemon, proc)
-        return sock, ws
+        return proc, sock, ws
 
     def open_ws(ws, bearer=None):
         headers = {"Authorization": "Bearer " + bearer} if bearer else {}
@@ -73,8 +75,8 @@ def exercise(exe, root, stack):
         suffix = hashlib.sha256(str(root / owner / "state").encode()).hexdigest()[:12]
         return Path(f"/tmp/side2-images-{os.geteuid()}-{suffix}")
 
-    sock, ws = daemon("hub")
-    peer_sock, _ = daemon("owner")
+    hub, sock, ws = daemon("hub")
+    _, peer_sock, _ = daemon("owner")
     register_peer(exe, sock, peer_sock)
     client = open_ws(ws)
     local_host = client.call("fleet.status")["payload"]["local"]
@@ -137,6 +139,28 @@ def exercise(exe, root, stack):
         (b"\0" * (512 * 3 + 1)) * 1280, level=0)) + chunk(b"IEND", b"")
     assert 1_900_000 < len(big) <= 2 * 1024 * 1024
     upload(remote, "owner", image=big, host="peer2")
+    # Enqueue both complete frames before the daemon wakes. PNG validation
+    # and storage must yield to the later ping even for a full-size bitmap.
+    pixels = png(2048, 2048)[:33] + chunk(b"IDAT", zlib.compress(
+        (b"\0" * (2048 * 3 + 1)) * 2048)) + chunk(b"IEND", b"")
+    hub.send_signal(signal.SIGSTOP)
+    try:
+        _, status = os.waitpid(hub.pid, os.WUNTRACED)
+        assert os.WIFSTOPPED(status)
+        client.send_frame(1, json.dumps(dict(type="image.upload", id="decode", **fields(pixels))).encode())
+        client.send_frame(1, b'{"type":"ping","id":"ping"}')
+    finally:
+        hub.send_signal(signal.SIGCONT)
+    replies = []
+    while len(replies) < 2:
+        response = client.recv_json()
+        if response.get("id") in ("ping", "decode"):
+            replies.append(response)
+    assert [r["id"] for r in replies] == ["ping", "decode"], replies
+    assert all(r["ok"] for r in replies), replies
+    path = Path(replies[1]["payload"]["path"])
+    assert path.parent == directory("hub") and path.read_bytes() == pixels
+    path.unlink()
     first = upload(local, "hub", host=local_host)
     other = upload(remote, "owner", host="peer2")
     assert not (root / "hub.txt").exists() and not (root / "owner.txt").exists()

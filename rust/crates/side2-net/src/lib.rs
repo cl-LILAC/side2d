@@ -2,11 +2,15 @@
 //! and detached `side2d hold` holders.
 
 pub mod activity_srv;
+mod background;
 pub mod fleet;
 pub mod holder;
 pub mod mcp;
+mod mcp_edits;
+mod mcp_workspace;
 pub mod mesh_server;
 pub mod server;
+mod transcript_lookup;
 pub mod unix_io;
 pub mod ws_framing;
 pub mod ws_v2;

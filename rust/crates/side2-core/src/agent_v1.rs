@@ -159,7 +159,13 @@ fn clean_label(s: &str) -> String {
         return String::new();
     }
     s.chars()
-        .map(|c| if (c as u32) < 32 || (c as u32) == 127 { ' ' } else { c })
+        .map(|c| {
+            if (c as u32) < 32 || (c as u32) == 127 {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -684,6 +690,45 @@ pub struct AgentProfile {
     pub spaces: BTreeSet<u64>,
 }
 
+impl AgentProfile {
+    /// Check the installed program on each launch. A profile may survive a
+    /// package upgrade, permission change, or a new symlink target.
+    pub fn checked_program(&self) -> Option<String> {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let executable = fs::canonicalize(&self.executable).ok()?;
+        if !crate::native_agent_path(&executable, &self.harness) {
+            return None;
+        }
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&executable)
+            .ok()?;
+        let info = file.metadata().ok()?;
+        if !info.is_file()
+            || (info.uid() != 0 && info.uid() != unsafe { libc::geteuid() })
+            || info.mode() & 0o6022 != 0
+        {
+            return None;
+        }
+        let mut magic = [0; 4];
+        file.read_exact(&mut magic).ok()?;
+        if &magic != b"\x7fELF" || !Path::new(&self.cwd).is_dir() {
+            return None;
+        }
+        let program = executable.to_str()?;
+        for path in [program, self.cwd.as_str()] {
+            let path = CString::new(path).ok()?;
+            if unsafe { libc::access(path.as_ptr(), libc::X_OK) } != 0 {
+                return None;
+            }
+        }
+        Some(program.to_string())
+    }
+}
+
 fn read_private_json(parent: RawFd, name: &str, limit: usize) -> Result<Option<Value>, Problem> {
     let cname = CString::new(name).map_err(|_| Problem::invalid("invalid agent file name"))?;
     let raw = unsafe {
@@ -797,6 +842,8 @@ pub fn load_agent_profiles(state_dir: &Path) -> Result<BTreeMap<String, AgentPro
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
             || !label.bytes().all(|b| b >= 32 && b != 127)
             || !matches!(harness.as_str(), "codex" | "claude" | "agy")
+            || cwd.contains('\0')
+            || executable.contains('\0')
             || !Path::new(&cwd).is_absolute()
             || !Path::new(&executable).is_absolute()
             || Path::new(&executable)
@@ -817,7 +864,11 @@ pub fn load_agent_profiles(state_dir: &Path) -> Result<BTreeMap<String, AgentPro
         for item in allowed {
             let sid = item
                 .as_str()
-                .and_then(|s| s.parse::<u64>().ok().filter(|&v| v > 0 && v.to_string() == s))
+                .and_then(|s| {
+                    s.parse::<u64>()
+                        .ok()
+                        .filter(|&v| v > 0 && v.to_string() == s)
+                })
                 .ok_or_else(|| Problem::invalid("invalid space_id in profile"))?;
             spaces.insert(sid);
         }

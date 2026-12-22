@@ -63,8 +63,8 @@ impl ActivityServer {
         }
     }
 
-    pub fn enabled(&self) -> bool {
-        self.enabled
+    pub fn is_listener(&self, fd: RawFd) -> bool {
+        self.listener.as_ref().is_some_and(|l| l.as_raw_fd() == fd)
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -122,7 +122,7 @@ impl ActivityServer {
         snapshot_fn: &dyn Fn() -> String,
     ) {
         if self.listener.as_ref().map(|l| l.as_raw_fd()) == Some(fd) {
-            while let Some(client) = accept_unix_nonblock(fd) {
+            while let Some(client) = accept_unix_nonblock(ep, fd, "activity") {
                 if self.readers.len() >= MAX_READERS {
                     continue;
                 }
@@ -156,25 +156,31 @@ impl ActivityServer {
         }
     }
 
-    pub fn tick(&mut self, now_ms: u64, snapshot_fn: &dyn Fn() -> String) {
+    pub fn push_due(&mut self, now_ms: u64) -> bool {
         if !self.enabled {
-            return;
+            return false;
         }
         if self.curl_pid > 0 && now_ms.saturating_sub(self.curl_started_ms) >= CURL_KILL_MS {
             unsafe {
                 libc::kill(self.curl_pid, libc::SIGKILL);
             }
         }
+        if self.push_cfg.is_none() {
+            return false;
+        }
+        if self.curl_pid > 0 {
+            return false;
+        }
+        if self.last_push_ms != 0 && now_ms.saturating_sub(self.last_push_ms) < PUSH_INTERVAL_MS {
+            return false;
+        }
+        true
+    }
+
+    pub fn push(&mut self, now_ms: u64, body: String) {
         let Some(cfg) = self.push_cfg.as_ref() else {
             return;
         };
-        if self.curl_pid > 0 {
-            return;
-        }
-        if self.last_push_ms != 0 && now_ms.saturating_sub(self.last_push_ms) < PUSH_INTERVAL_MS {
-            return;
-        }
-        let body = snapshot_fn();
         self.last_push_ms = now_ms;
         if body.is_empty() || body == self.last_sent_body {
             return;

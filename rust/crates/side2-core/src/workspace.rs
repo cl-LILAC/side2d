@@ -771,16 +771,20 @@ impl WorkspaceStore {
         out
     }
 
-    pub fn space_create(&mut self, req: &SpaceCreate, focus: bool) -> Result<SpaceState, Problem> {
+    fn insert_space(
+        &self,
+        next: &mut WorkspaceState,
+        req: &SpaceCreate,
+        focus: bool,
+    ) -> Result<SpaceState, Problem> {
         if req.name.is_empty() || req.name.len() > 256 || req.cwd.len() > 4096 {
             return Err(Problem::invalid("invalid space name or cwd"));
         }
-        if self.workspace.spaces.len() >= 64 {
+        if next.spaces.len() >= 64 {
             return Err(Problem::limit("too many spaces"));
         }
         check_labels(&req.labels)?;
         check_meta(&req.meta_json)?;
-        let mut next = self.workspace.clone();
         let s = SpaceState {
             space_id: SpaceId(self.next_space),
             name: req.name.clone(),
@@ -794,9 +798,29 @@ impl WorkspaceStore {
         if focus || next.active_space_id.0 == 0 {
             next.active_space_id = s.space_id;
         }
+        Ok(s)
+    }
+
+    pub fn space_create(&mut self, req: &SpaceCreate, focus: bool) -> Result<SpaceState, Problem> {
+        let mut next = self.workspace.clone();
+        let space = self.insert_space(&mut next, req, focus)?;
         self.commit_workspace(next)?;
         self.next_space += 1;
-        Ok(s)
+        Ok(space)
+    }
+
+    /// Persist an initial shell and its new space in one workspace revision.
+    pub fn space_create_with_tab(
+        &mut self,
+        space: &SpaceCreate,
+        mut tab: TabCreate,
+        focus: bool,
+    ) -> Result<TabState, Problem> {
+        let mut next = self.workspace.clone();
+        tab.space_id = self.insert_space(&mut next, space, focus)?.space_id;
+        let created = self.insert_tab(next, &tab, focus)?;
+        self.next_space += 1;
+        Ok(created)
     }
 
     pub fn space_update(&mut self, req: &SpaceUpdate) -> Result<SpaceState, Problem> {
@@ -849,16 +873,24 @@ impl WorkspaceStore {
     }
 
     pub fn tab_create(&mut self, req: &TabCreate, focus: bool) -> Result<TabState, Problem> {
+        self.insert_tab(self.workspace.clone(), req, focus)
+    }
+
+    fn insert_tab(
+        &mut self,
+        mut next: WorkspaceState,
+        req: &TabCreate,
+        focus: bool,
+    ) -> Result<TabState, Problem> {
         if req.title.is_empty() || req.title.len() > 256 {
             return Err(Problem::invalid("invalid tab title"));
         }
-        if self.workspace.tabs.len() >= 512 {
+        if next.tabs.len() >= 512 {
             return Err(Problem::limit("too many tabs"));
         }
         check_nodes(&req.nodes)?;
         check_labels(&req.labels)?;
         check_meta(&req.meta_json)?;
-        let mut next = self.workspace.clone();
         if !next.spaces.iter().any(|s| s.space_id == req.space_id) {
             return Err(Problem::missing("unknown space"));
         }
@@ -906,6 +938,15 @@ impl WorkspaceStore {
     }
 
     pub fn tab_update(&mut self, req: &TabUpdate) -> Result<TabState, Problem> {
+        self.tab_update_with_focus(req, false)
+    }
+
+    /// Change a tab and optionally select it without a second commit.
+    pub fn tab_update_with_focus(
+        &mut self,
+        req: &TabUpdate,
+        focus: bool,
+    ) -> Result<TabState, Problem> {
         if req.title.is_empty() || req.title.len() > 256 {
             return Err(Problem::invalid("invalid tab title"));
         }
@@ -974,6 +1015,15 @@ impl WorkspaceStore {
         t.labels = req.labels.clone();
         t.meta_json = req.meta_json.clone();
         let copy = t.clone();
+        if focus {
+            let space = next
+                .spaces
+                .iter_mut()
+                .find(|s| s.space_id == copy.space_id)
+                .ok_or_else(|| Problem::missing("unknown space"))?;
+            space.active_tab_id = copy.tab_id;
+            next.active_space_id = copy.space_id;
+        }
         self.commit_workspace(next)?;
         for n in &copy.nodes {
             if !n.is_split && n.kind == PaneKind::Terminal && n.session_id.0 != 0 {

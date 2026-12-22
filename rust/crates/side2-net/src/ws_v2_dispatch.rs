@@ -9,12 +9,11 @@ use base64::Engine;
 use serde_json::{json, Value};
 use side2_core::{
     allows_host, allows_session, allows_space, authorize_ws_v2_method, build_resume_argv,
-    collect_reboot_recovery_candidates, enforce_resource, fetch_image, find_transcript,
-    flatten_split_nodes, flatten_tab_nodes, format_scopes, has_scopes, is_agent_method,
-    is_executable_command, parse_scopes, reboot_recovery_mode_str, resolve_recovery_cwd,
-    sha256_hex, store_image_upload, workspace_path, AgentActor, AgentLedger, AuditEntry,
-    CallerContext, OpKind, PendingSessionRecovery, RebootRecoveryMode, RebootRecoveryStatus,
-    Scope, SessionRecoveryRecord, TokenIssueRequest, TokenRecord,
+    collect_reboot_recovery_candidates, enforce_resource, flatten_split_nodes, flatten_tab_nodes,
+    format_scopes, has_scopes, is_agent_method, is_executable_command, parse_scopes,
+    reboot_recovery_mode_str, resolve_recovery_cwd, sha256_hex, workspace_path, AgentActor,
+    AgentLedger, AuditEntry, CallerContext, OpKind, PendingSessionRecovery, RebootRecoveryMode,
+    RebootRecoveryStatus, Scope, SessionRecoveryRecord, TokenIssueRequest, TokenRecord,
 };
 use side2_proto::{
     valid_utf8, AgentSubmit, ErrorCode, Generation, ImageFetch, ImageUpload, KeepSpec, Label,
@@ -25,7 +24,7 @@ use side2_proto::{
 };
 use side2_vt::{empty_agent_prompt, steady_now_ms, valid_agent_text, wall_now_ms};
 
-use crate::holder::HeldTerminal;
+use crate::holder::{HeldTerminal, ReplyTo, WsDeferredOp, WsReply};
 use crate::server::DaemonServer;
 use crate::ws_v2::{
     build_prompt_v2_answer_from_ws, encode_stream_frame, filter_workspace_for_caller,
@@ -33,7 +32,7 @@ use crate::ws_v2::{
     json_prompt_result_v2, json_prompt_v2, json_space, json_tab, json_terminal_frame,
     json_terminal_info, json_workspace, map_problem_code, parse_opt_u64_field, parse_signal_field,
     parse_strict_base64, parse_u64_field, parse_ws_key, parse_ws_mods, serialize_ws_event,
-    ws_terminal_timestamps_or_default, WsV2TerminalInfo, WS_V2_TRANSCRIPT_COOKIE,
+    visible_shell, ws_terminal_timestamps_or_default, WsV2TerminalInfo, WS_V2_TRANSCRIPT_COOKIE,
 };
 
 fn json_token_record(rec: &TokenRecord, now_ms: u64) -> Value {
@@ -54,7 +53,7 @@ fn json_token_record(rec: &TokenRecord, now_ms: u64) -> Value {
     })
 }
 
-fn lookup_param<'a>(req: &'a Value, key: &str) -> Option<&'a Value> {
+pub(crate) fn lookup_param<'a>(req: &'a Value, key: &str) -> Option<&'a Value> {
     if let Some(v) = req.get(key) {
         return Some(v);
     }
@@ -100,6 +99,80 @@ pub(crate) fn terminal_input_data(req: &Value) -> Result<String, Problem> {
     }
 }
 
+pub(crate) fn terminal_key(req: &Value, sid: SessionId) -> Result<TerminalKeyEvent, Problem> {
+    let action = req_u64_def(req, "action", 1)?;
+    if action > 2 {
+        return Err(Problem::invalid("invalid key action"));
+    }
+    let action = action as u8;
+    let mods = parse_ws_mods(lookup_param(req, "mods"))?;
+    let mut utf8 = req_str_opt(req, "utf8")?.unwrap_or_default();
+    let key = match lookup_param(req, "key") {
+        None | Some(Value::Null) => 0u32,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|k| u32::try_from(k).ok())
+            .ok_or_else(|| Problem::invalid("invalid key field"))?,
+        Some(Value::String(s)) => {
+            if let Ok((k, u)) = parse_ws_key(s, (mods & 1) != 0) {
+                if utf8.is_empty() {
+                    utf8 = u;
+                }
+                k
+            } else if let Ok(n) = s.parse::<u32>() {
+                n
+            } else {
+                return Err(Problem::invalid(format!("unknown key: {s}")));
+            }
+        }
+        _ => return Err(Problem::invalid("invalid key field")),
+    };
+    if utf8.len() > 4096 {
+        return Err(Problem::invalid("oversized key event"));
+    }
+    Ok(TerminalKeyEvent {
+        session_id: sid,
+        key,
+        action,
+        mods,
+        utf8: side2_proto::WireBytes(utf8.into_bytes()),
+    })
+}
+
+pub(crate) fn terminal_resize(req: &Value, sid: SessionId) -> Result<TerminalResize, Problem> {
+    let cols = req_u64(req, "cols")?;
+    let rows = req_u64(req, "rows")?;
+    if !(1..=512).contains(&cols) || !(1..=512).contains(&rows) || cols * rows > 32768 {
+        return Err(Problem::limit("invalid terminal dimensions"));
+    }
+    let pixels = |key| {
+        u16::try_from(req_u64_def(req, key, 0)?)
+            .map_err(|_| Problem::invalid("invalid cell pixel dimensions"))
+    };
+    Ok(TerminalResize {
+        session_id: sid,
+        cols: cols as u16,
+        rows: rows as u16,
+        cell_w_px: pixels("cell_w_px")?,
+        cell_h_px: pixels("cell_h_px")?,
+    })
+}
+
+pub(crate) fn terminal_paste(req: &Value) -> Result<String, Problem> {
+    let text = req_str(
+        req,
+        if lookup_param(req, "text").is_some() {
+            "text"
+        } else {
+            "utf8"
+        },
+    )?;
+    if text.len() > 1024 * 1024 {
+        return Err(Problem::invalid("oversized paste"));
+    }
+    Ok(text)
+}
+
 fn req_bool(req: &Value, key: &str, def: bool) -> Result<bool, Problem> {
     let Some(v) = lookup_param(req, key) else {
         return Ok(def);
@@ -139,7 +212,78 @@ fn parse_u64_val(v: &Value) -> Option<u64> {
     None
 }
 
-fn parse_labels(req: &Value) -> Vec<Label> {
+pub(crate) fn tab_edit(
+    req: &Value,
+    workspace: &side2_proto::WorkspaceState,
+) -> Result<TabUpdate, Problem> {
+    let tid = TabId(req_u64(req, "tab_id")?);
+    let rev = req_u64(req, "workspace_rev")?;
+    let active = req_u64(req, "active_leaf")?;
+    let nodes_arr = lookup_param(req, "nodes")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty() && a.len() <= 64 && (active as usize) < a.len())
+        .ok_or_else(|| Problem::invalid("invalid flat tab"))?;
+    if workspace.workspace_rev != rev {
+        return Err(Problem::new(
+            ErrorCode::RevisionConflict,
+            "workspace changed",
+        ));
+    }
+    let mut tab = workspace
+        .tabs
+        .iter()
+        .find(|t| t.tab_id == tid)
+        .cloned()
+        .ok_or_else(|| Problem::missing("unknown tab"))?;
+    flatten_tab_nodes(&mut tab);
+    let mut next = Vec::with_capacity(nodes_arr.len());
+    for node in nodes_arr {
+        if node.get("origin").is_some() {
+            let idx = parse_u64_field(node, "origin")? as usize;
+            if idx >= tab.nodes.len() {
+                return Err(Problem::invalid("invalid shell origin"));
+            }
+            next.push(tab.nodes[idx].clone());
+        } else {
+            let kind = match node.get("kind").and_then(|v| v.as_str()) {
+                Some("editor") => PaneKind::Editor,
+                Some("custom") => PaneKind::Custom,
+                _ => PaneKind::Terminal,
+            };
+            next.push(SplitNode {
+                is_split: false,
+                vertical: false,
+                ratio_milli: 500,
+                first: 0,
+                second: 0,
+                kind,
+                session_id: SessionId(parse_opt_u64_field(node, "session_id")?.unwrap_or(0)),
+                buffer_id: side2_proto::BufferId(
+                    parse_opt_u64_field(node, "buffer_id")?.unwrap_or(0),
+                ),
+                pane_name: node
+                    .get("pane_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                keep: KeepSpec::default(),
+            });
+        }
+    }
+    let title = req_str_opt(req, "title")?.unwrap_or(tab.title);
+    let pinned = req_bool(req, "pinned", tab.pinned)?;
+    Ok(TabUpdate {
+        tab_id: tid,
+        title,
+        pinned,
+        active_leaf: active as u32,
+        nodes: next,
+        labels: tab.labels,
+        meta_json: tab.meta_json,
+    })
+}
+
+pub(crate) fn parse_labels(req: &Value) -> Vec<Label> {
     let mut out = Vec::new();
     if let Some(arr) = lookup_param(req, "labels").and_then(|v| v.as_array()) {
         for el in arr {
@@ -183,9 +327,8 @@ fn row_plain_text(row: &side2_proto::Row) -> String {
 fn is_valid_agent_field(s: &str, max: usize) -> bool {
     !s.is_empty()
         && s.len() <= max
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b':')
-        })
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b':'))
 }
 
 fn parse_canonical_agent_u64(v: &Value, allow_zero: bool) -> Option<u64> {
@@ -326,6 +469,42 @@ fn parse_agent_envelope(raw: &Value, local_host: &str) -> Result<Value, Problem>
         }
     }
     Ok(Value::Object(out))
+}
+
+#[derive(Clone, Debug)]
+enum AgentReply {
+    Ipc {
+        fd: RawFd,
+        cookie: u64,
+        rid: side2_proto::RequestId,
+    },
+    WebSocket {
+        fd: RawFd,
+        client_id: u64,
+        id: Value,
+        caller: Box<CallerContext>,
+        method: String,
+        scope: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct AgentLaunch {
+    space_id: u64,
+    tab_id: u64,
+    profile: side2_core::AgentProfile,
+    subject: String,
+}
+
+// Holds the receipt, never the submitted text. Complete the ledger entry even
+// when the requester has disconnected and can only query it after reconnect.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingAgent {
+    reply: AgentReply,
+    key: String,
+    fingerprint: String,
+    initial: Value,
+    launch: Option<AgentLaunch>,
 }
 
 fn agent_receipt(req: &Value) -> Value {
@@ -477,6 +656,27 @@ impl DaemonServer {
             }
         };
 
+        if matches!(
+            method.as_str(),
+            "space.select" | "tab.select" | "tab.update" | "agent.list" | "buffer.list"
+        ) && (caller.auth_kind != "uds_peercred" || caller.resource_scoped())
+        {
+            self.audit_ws(
+                &caller,
+                &eff_host,
+                &method,
+                "scope",
+                &method,
+                "deny",
+                "permission_denied",
+            );
+            self.ws_v2.send_client_json(
+                &self.ep,
+                cfd,
+                &json_err_response(&req_id, "permission_denied", "local desktop required"),
+            );
+            return;
+        }
         if (method.starts_with("token.") || method.starts_with("mesh."))
             && (remote_host
                 || caller.resource_scoped()
@@ -605,6 +805,224 @@ impl DaemonServer {
         }
     }
 
+    fn ws_created_payload(&self, created: &side2_proto::TerminalCreated) -> Value {
+        let ts = ws_terminal_timestamps_or_default(&self.session_timestamps, created.session_id);
+        let mut payload = json!({
+            "session_id": created.session_id.0.to_string(),
+            "cols": created.frame.cols,
+            "rows": created.frame.rows,
+            "generation": created.frame.generation.0.to_string(),
+            "alive": true,
+            "exit_status": -1,
+        });
+        if ts.created_at_ms > 0 {
+            payload["created_at_ms"] = json!(ts.created_at_ms);
+        }
+        if ts.last_activity_ms > 0 {
+            payload["last_activity_ms"] = json!(ts.last_activity_ms);
+        }
+        payload
+    }
+
+    fn scrollback_payload(
+        sid: SessionId,
+        start_row: u32,
+        rows: &side2_proto::ScrollbackRows,
+    ) -> Value {
+        let out_rows: Vec<Value> = rows
+            .rows
+            .iter()
+            .map(|r| json!({"y": r.y, "text": row_plain_text(r)}))
+            .collect();
+        json!({
+            "session_id": sid.0.to_string(),
+            "start_row": start_row,
+            "total": rows.total.to_string(),
+            "rows": out_rows,
+        })
+    }
+
+    fn cancel_ws_attach(&mut self, fd: RawFd, client_id: u64, sid: SessionId) {
+        if let Some(id) = self
+            .terminals
+            .get_mut(&sid)
+            .and_then(|t| t.cancel_pending_attach(client_id))
+        {
+            self.ws_v2.send_client_json_if_id(
+                &self.ep,
+                fd,
+                client_id,
+                &json_err_response(&id, "cancelled", "terminal attach superseded"),
+            );
+        }
+    }
+
+    fn send_ws_attach(
+        &mut self,
+        cfd: RawFd,
+        req_id: &Value,
+        sid: SessionId,
+        binary_frames: bool,
+        stream_id: u64,
+    ) -> Result<(), Problem> {
+        let local_host = &self.local_host;
+        let (summary, frame) = {
+            let t = self
+                .terminals
+                .get(&sid)
+                .ok_or_else(|| Problem::missing("unknown terminal"))?;
+            (t.summary.clone(), t.attach(Generation(0)))
+        };
+        self.ws_v2
+            .attach_client_terminal(cfd, sid, frame.generation, binary_frames, stream_id);
+        let ts = ws_terminal_timestamps_or_default(&self.session_timestamps, sid);
+        let mut payload = json!({
+            "session_id": sid.0.to_string(),
+            "host": local_host,
+            "attached": true,
+            "cols": frame.cols,
+            "rows": frame.rows,
+            "generation": frame.generation.0.to_string(),
+            "binary_frames": binary_frames,
+            "alive": summary.alive,
+            "exit_status": summary.exit_status,
+        });
+        if ts.created_at_ms > 0 {
+            payload["created_at_ms"] = json!(ts.created_at_ms);
+        }
+        if ts.last_activity_ms > 0 {
+            payload["last_activity_ms"] = json!(ts.last_activity_ms);
+        }
+        self.ws_v2
+            .send_client_json(&self.ep, cfd, &json_ok_response(req_id, payload));
+        if binary_frames {
+            if let Ok(blob) = encode_stream_frame(&frame, stream_id) {
+                self.ws_v2.send_client_binary(&self.ep, cfd, &blob);
+            }
+        } else {
+            let ev = json!({
+                "type": "event",
+                "event": "terminal.frame",
+                "cursor": self.ws_v2.cursor.to_string(),
+                "epoch": self.ws_v2.epoch.to_string(),
+                "host": local_host,
+                "payload": json_terminal_frame(&frame),
+            });
+            self.ws_v2.send_client_json(&self.ep, cfd, &ev);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn complete_ws_request(&mut self, sid: SessionId, ws: WsReply, msg: Message) {
+        let WsReply {
+            fd,
+            client_id,
+            id,
+            op,
+        } = ws;
+        if !self.ws_v2.client_matches_id(fd, client_id) {
+            return;
+        }
+        let Some((_, caller)) = self.ws_v2.client_info(fd) else {
+            return;
+        };
+        let method = match op {
+            WsDeferredOp::ImageFetch => "image.fetch",
+            WsDeferredOp::ImageUpload => "image.upload",
+            WsDeferredOp::Create => "terminal.create",
+            WsDeferredOp::Resize => "terminal.resize",
+            WsDeferredOp::Attach { .. } => "terminal.attach",
+            WsDeferredOp::Scrollback { .. } => "terminal.scrollback",
+        };
+        let local_host = self.local_host.clone();
+        let staged_path = if let Message::ImageUploaded(file) = &msg {
+            Some(file.path.clone())
+        } else {
+            None
+        };
+        let mut scope = String::new();
+        let result = (|| -> Result<Option<Value>, Problem> {
+            if caller.expires_at_ms != 0 && wall_now_ms() >= caller.expires_at_ms {
+                return Err(Problem::invalid("permission_denied: token expired"));
+            }
+            let spec = authorize_ws_v2_method(&caller, method, false)?;
+            scope = format_scopes(spec.required_scopes);
+            // Space ownership can change while the holder is working.
+            if !matches!(op, WsDeferredOp::Create | WsDeferredOp::ImageFetch) {
+                let space = find_session_space_id(self.store.workspace(), sid);
+                enforce_resource(&caller, &local_host, space, Some(sid.0))?;
+            }
+            match (op, msg) {
+                (_, Message::ErrorResponse(e)) => Err(Problem::new(e.code, e.message)),
+                (WsDeferredOp::Create, Message::TerminalCreated(created)) => {
+                    Ok(Some(self.ws_created_payload(&created)))
+                }
+                (WsDeferredOp::Resize, Message::Ack(_)) => {
+                    Ok(Some(json!({"session_id": sid.0.to_string()})))
+                }
+                (
+                    WsDeferredOp::Attach {
+                        binary_frames,
+                        stream_id,
+                    },
+                    Message::Ack(_),
+                ) => {
+                    self.send_ws_attach(fd, &id, sid, binary_frames, stream_id)?;
+                    Ok(None)
+                }
+                (WsDeferredOp::Scrollback { start_row }, Message::ScrollbackRows(rows)) => {
+                    Ok(Some(Self::scrollback_payload(sid, start_row, &rows)))
+                }
+                (WsDeferredOp::ImageUpload, Message::ImageUploaded(uploaded)) => Ok(Some(json!({
+                    "session_id": sid.0.to_string(),
+                    "host": local_host,
+                    "mime_type": "image/png",
+                    "path": uploaded.path,
+                    "size_bytes": uploaded.size_bytes,
+                }))),
+                (WsDeferredOp::ImageFetch, Message::ImageData(data)) => Ok(Some(json!({
+                    "path": data.path,
+                    "mime_type": data.mime_type,
+                    "data_base64": base64::engine::general_purpose::STANDARD.encode(&data.bytes.0),
+                    "mtime_ms": data.mtime_ms.to_string(),
+                }))),
+                _ => Err(Problem::io("unexpected deferred reply")),
+            }
+        })();
+        if result.is_err() {
+            if let Some(path) = staged_path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        let code = result.as_ref().err().map_or("ok", map_problem_code);
+        let decision = if code == "permission_denied" {
+            "deny"
+        } else {
+            "allow"
+        };
+        let target = if matches!(op, WsDeferredOp::ImageFetch) {
+            "image:fetch".into()
+        } else {
+            format!("session:{}", sid.0)
+        };
+        self.audit_ws(
+            &caller,
+            &local_host,
+            method,
+            &scope,
+            &target,
+            decision,
+            code,
+        );
+        let response = match result {
+            Ok(None) => return,
+            Ok(Some(payload)) => json_ok_response(&id, payload),
+            Err(e) => json_err_response(&id, code, &e.message),
+        };
+        self.ws_v2
+            .send_client_json_if_id(&self.ep, fd, client_id, &response);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_local_ws_v2(
         &mut self,
@@ -617,12 +1035,49 @@ impl DaemonServer {
         audit_target: &mut String,
     ) -> Result<Option<Value>, Problem> {
         let local_host = self.local_host.clone();
-        let check_session = |srv: &Self, sid: SessionId, target: &mut String| -> Result<(), Problem> {
-            let owning_sp = find_session_space_id(srv.store.workspace(), sid);
-            enforce_resource(caller, &srv.local_host, owning_sp, Some(sid.0))?;
-            *target = format!("session:{}", sid.0);
-            Ok(())
+        let reply = |op| {
+            ReplyTo::WebSocket(WsReply {
+                fd: cfd,
+                client_id,
+                id: req_id.clone(),
+                op,
+            })
         };
+        let check_session =
+            |srv: &Self, sid: SessionId, target: &mut String| -> Result<(), Problem> {
+                let owning_sp = find_session_space_id(srv.store.workspace(), sid);
+                enforce_resource(caller, &srv.local_host, owning_sp, Some(sid.0))?;
+                *target = format!("session:{}", sid.0);
+                Ok(())
+            };
+
+        // A write to a complete layout must cover every affected terminal.
+        // The workspace snapshot can hide individual shells in a shared tab.
+        if !caller.allowed_session_ids.is_empty() {
+            let tabs = &self.store.workspace().tabs;
+            let can_edit = |tab: &side2_proto::TabState| {
+                tab.nodes
+                    .iter()
+                    .all(|n| n.is_split || visible_shell(caller, tab.space_id, n))
+            };
+            let permitted = match method {
+                "space.create" => false,
+                "space.rename" | "space.delete" => {
+                    let sp = SpaceId(req_u64(req, "space_id")?);
+                    tabs.iter().filter(|t| t.space_id == sp).all(can_edit)
+                }
+                "tab.rename" | "tab.close" => {
+                    let tid = TabId(req_u64(req, "tab_id")?);
+                    tabs.iter().find(|t| t.tab_id == tid).is_some_and(can_edit)
+                }
+                _ => true,
+            };
+            if !permitted {
+                return Err(Problem::invalid(
+                    "permission_denied: layout outside session grant",
+                ));
+            }
+        }
 
         match method {
             "ping" => {
@@ -644,80 +1099,13 @@ impl DaemonServer {
                         if let Some(mut env) =
                             serialize_ws_event(&ev, seq, self.ws_v2.epoch, &local_host)
                         {
-                            let allowed = match &ev {
-                                Message::WorkspaceStateUpdated(w) => {
-                                    if has_scopes(caller, Scope::WORKSPACE_READ)
-                                        && allows_host(caller, &local_host)
-                                    {
-                                        if caller.resource_scoped() {
-                                            env["payload"] = json_workspace(
-                                                &filter_workspace_for_caller(&w.state, caller),
-                                            );
-                                        }
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                }
-                                Message::TerminalLifecycleEvent(e) => {
-                                    has_scopes(caller, Scope::TERM_META)
-                                        && allows_host(caller, &local_host)
-                                        && allows_session(
-                                            caller,
-                                            e.session_id.0,
-                                            find_session_space_id(self.store.workspace(), e.session_id),
-                                        )
-                                }
-                                Message::TerminalStatusUpdate(t) => {
-                                    has_scopes(caller, Scope::TERM_META)
-                                        && allows_host(caller, &local_host)
-                                        && allows_session(
-                                            caller,
-                                            t.session_id.0,
-                                            find_session_space_id(self.store.workspace(), t.session_id),
-                                        )
-                                }
-                                Message::AgentStatusUpdate(a) => {
-                                    has_scopes(caller, Scope::TERM_META)
-                                        && allows_host(caller, &local_host)
-                                        && allows_session(
-                                            caller,
-                                            a.session_id.0,
-                                            find_session_space_id(self.store.workspace(), a.session_id),
-                                        )
-                                }
-                                Message::PromptV2Opened(p) => {
-                                    has_scopes(caller, Scope::PROMPT_READ)
-                                        && allows_host(caller, &local_host)
-                                        && (!caller.resource_scoped()
-                                            || (p.session_id.0 != 0
-                                                && allows_session(
-                                                    caller,
-                                                    p.session_id.0,
-                                                    find_session_space_id(
-                                                        self.store.workspace(),
-                                                        p.session_id,
-                                                    ),
-                                                )))
-                                }
-                                Message::PromptV2Result(r) => {
-                                    let psid = self.mcp.prompt_session(r.prompt_id, r.prompt_epoch);
-                                    has_scopes(caller, Scope::PROMPT_READ)
-                                        && allows_host(caller, &local_host)
-                                        && (!caller.resource_scoped()
-                                            || (psid.0 != 0
-                                                && allows_session(
-                                                    caller,
-                                                    psid.0,
-                                                    find_session_space_id(
-                                                        self.store.workspace(),
-                                                        psid,
-                                                    ),
-                                                )))
-                                }
-                                _ => false,
-                            };
-                            if allowed {
+                            if crate::ws_v2::event_allowed(
+                                caller,
+                                &ev,
+                                &local_host,
+                                Some((self.store.workspace(), &self.mcp)),
+                            ) {
+                                crate::ws_v2::filter_event_workspace(&mut env, &ev, caller);
                                 events.push(env);
                             }
                         }
@@ -854,76 +1242,9 @@ impl DaemonServer {
                         Ok(Some(json!({"applied": true})))
                     }
                     "tab.update" => {
-                        let tid = TabId(req_u64(req, "tab_id")?);
-                        let rev = req_u64(req, "workspace_rev")?;
-                        let active = req_u64(req, "active_leaf")?;
-                        let nodes_arr = lookup_param(req, "nodes")
-                            .and_then(|v| v.as_array())
-                            .filter(|a| !a.is_empty() && a.len() <= 64 && (active as usize) < a.len())
-                            .ok_or_else(|| Problem::invalid("invalid flat tab"))?;
-                        if self.store.workspace().workspace_rev != rev {
-                            return Err(Problem::new(
-                                ErrorCode::RevisionConflict,
-                                "workspace changed",
-                            ));
-                        }
-                        let mut tab = self
-                            .store
-                            .workspace()
-                            .tabs
-                            .iter()
-                            .find(|t| t.tab_id == tid)
-                            .cloned()
-                            .ok_or_else(|| Problem::missing("unknown tab"))?;
-                        flatten_tab_nodes(&mut tab);
-                        let mut next = Vec::with_capacity(nodes_arr.len());
-                        for node in nodes_arr {
-                            if node.get("origin").is_some() {
-                                let idx = parse_u64_field(node, "origin")? as usize;
-                                if idx >= tab.nodes.len() {
-                                    return Err(Problem::invalid("invalid shell origin"));
-                                }
-                                next.push(tab.nodes[idx].clone());
-                            } else {
-                                let kind = match node.get("kind").and_then(|v| v.as_str()) {
-                                    Some("editor") => PaneKind::Editor,
-                                    Some("custom") => PaneKind::Custom,
-                                    _ => PaneKind::Terminal,
-                                };
-                                next.push(SplitNode {
-                                    is_split: false,
-                                    vertical: false,
-                                    ratio_milli: 500,
-                                    first: 0,
-                                    second: 0,
-                                    kind,
-                                    session_id: SessionId(
-                                        parse_opt_u64_field(node, "session_id")?.unwrap_or(0),
-                                    ),
-                                    buffer_id: side2_proto::BufferId(
-                                        parse_opt_u64_field(node, "buffer_id")?.unwrap_or(0),
-                                    ),
-                                    pane_name: node
-                                        .get("pane_name")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    keep: KeepSpec::default(),
-                                });
-                            }
-                        }
-                        let title = req_str_opt(req, "title")?.unwrap_or(tab.title);
-                        let pinned = req_bool(req, "pinned", tab.pinned)?;
+                        let update = tab_edit(req, self.store.workspace())?;
                         let before = self.store.referenced_sessions();
-                        let updated = self.store.tab_update(&TabUpdate {
-                            tab_id: tid,
-                            title,
-                            pinned,
-                            active_leaf: active as u32,
-                            nodes: next,
-                            labels: tab.labels,
-                            meta_json: tab.meta_json,
-                        })?;
+                        let updated = self.store.tab_update(&update)?;
                         let ws = self.store.workspace().clone();
                         self.emit(
                             Message::WorkspaceStateUpdated(WorkspaceStateUpdated { state: ws }),
@@ -962,9 +1283,11 @@ impl DaemonServer {
                     "buffer.list" => Ok(Some(json!({"buffers": []}))),
                     "buffer.highlights" | "buffer.diagnostics" | "buffer.proposals"
                     | "buffer.annotations" => Ok(Some(json!({"items": []}))),
+                    // "id" belongs to JSON-RPC correlation. Peer management
+                    // always addresses the separately supplied peer_id.
                     "fleet.peer.upsert" => {
                         let spec = side2_proto::FleetPeerSpec {
-                            id: req_str(req, "id")?,
+                            id: req_str(req, "peer_id")?,
                             label: req_str_opt(req, "label")?.unwrap_or_default(),
                             ssh: req_str_opt(req, "ssh")?.unwrap_or_default(),
                             ssh_fallbacks: lookup_param(req, "ssh_fallbacks")
@@ -990,13 +1313,13 @@ impl DaemonServer {
                         Ok(Some(crate::ws_v2_mesh::json_fleet_peer_host(&info)))
                     }
                     "fleet.peer.remove" => {
-                        let id = req_str(req, "id")?;
+                        let id = req_str(req, "peer_id")?;
                         self.fleet.remove_peer(&self.ep, &id)?;
                         self.drain_fleet_actions();
                         Ok(Some(json!({"id": id, "removed": true})))
                     }
                     "fleet.peer.reconnect" => {
-                        let id = req_str(req, "id")?;
+                        let id = req_str(req, "peer_id")?;
                         self.fleet.reconnect_peer(&self.ep, &id)?;
                         self.drain_fleet_actions();
                         Ok(Some(json!({"id": id, "reconnecting": true})))
@@ -1390,21 +1713,21 @@ impl DaemonServer {
                     return Err(Problem::missing("unknown tab"));
                 };
                 flatten_tab_nodes(&mut flat);
-                let target_idx = if let Some(rs) = req_sid {
-                    flat.nodes
-                        .iter()
-                        .position(|n| n.kind == PaneKind::Terminal && n.session_id.0 == rs)
-                        .map(|i| i as u32)
-                        .ok_or_else(|| Problem::missing("session not in tab"))?
-                } else {
-                    let idx = req_idx.unwrap();
-                    if (idx as usize) >= flat.nodes.len() {
-                        return Err(Problem::invalid("shell index out of range"));
-                    }
-                    idx
-                };
+                // Translate the index in the caller's filtered snapshot back
+                // to the full layout. Always write the original, complete tab.
+                let (visible_idx, (target_idx, _)) = flat
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, node)| visible_shell(caller, flat.space_id, node))
+                    .enumerate()
+                    .find(|(i, (_, node))| match req_sid {
+                        Some(sid) => node.kind == PaneKind::Terminal && node.session_id.0 == sid,
+                        None => Some(*i as u32) == req_idx,
+                    })
+                    .ok_or_else(|| Problem::invalid("shell not in visible tab"))?;
                 let sel_sid = {
-                    let n = &flat.nodes[target_idx as usize];
+                    let n = &flat.nodes[target_idx];
                     if n.kind == PaneKind::Terminal && n.session_id.0 != 0 {
                         Some(n.session_id.0)
                     } else {
@@ -1416,7 +1739,7 @@ impl DaemonServer {
                     tab_id: flat.tab_id,
                     title: flat.title,
                     pinned: flat.pinned,
-                    active_leaf: target_idx,
+                    active_leaf: target_idx as u32,
                     nodes: flat.nodes,
                     labels: flat.labels,
                     meta_json: flat.meta_json,
@@ -1428,8 +1751,8 @@ impl DaemonServer {
                 );
                 Ok(Some(json!({
                     "tab_id": updated.tab_id.0.to_string(),
-                    "active_leaf": updated.active_leaf,
-                    "active_shell_index": updated.active_leaf,
+                    "active_leaf": visible_idx,
+                    "active_shell_index": visible_idx,
                     "session_id": sel_sid.map(|v| json!(v.to_string())).unwrap_or(Value::Null),
                 })))
             }
@@ -1472,31 +1795,18 @@ impl DaemonServer {
                     }
                 }
                 *audit_target = "terminal:new".into();
-                let created = self.create_terminal(
-                    &TerminalCreate {
-                        cols,
-                        rows,
-                        cwd,
-                        argv,
-                    },
-                    None,
-                )?;
-                let ts = ws_terminal_timestamps_or_default(&self.session_timestamps, created.session_id);
-                let mut payload = json!({
-                    "session_id": created.session_id.0.to_string(),
-                    "cols": created.frame.cols,
-                    "rows": created.frame.rows,
-                    "generation": created.frame.generation.0.to_string(),
-                    "alive": true,
-                    "exit_status": -1,
-                });
-                if ts.created_at_ms > 0 {
-                    payload["created_at_ms"] = json!(ts.created_at_ms);
+                let create = TerminalCreate {
+                    cols,
+                    rows,
+                    cwd,
+                    argv,
+                };
+                if self.use_holders {
+                    self.start_async_holder_create(reply(WsDeferredOp::Create), &create)?;
+                    return Ok(None);
                 }
-                if ts.last_activity_ms > 0 {
-                    payload["last_activity_ms"] = json!(ts.last_activity_ms);
-                }
-                Ok(Some(payload))
+                let created = self.create_terminal(&create, None)?;
+                Ok(Some(self.ws_created_payload(&created)))
             }
             "terminal.attach" => {
                 let sid = SessionId(req_u64(req, "session_id")?);
@@ -1510,51 +1820,37 @@ impl DaemonServer {
                 let has_cols = lookup_param(req, "cols").is_some_and(|v| !v.is_null());
                 let has_rows = lookup_param(req, "rows").is_some_and(|v| !v.is_null());
                 self.ensure_session_recovered(sid);
-                if has_cols && has_rows {
+                let resize = if has_cols && has_rows {
                     if !has_scopes(caller, Scope::TERM_WRITE) {
                         return Err(Problem::invalid(
                             "permission_denied: missing scope [term:write] for resize in terminal.attach",
                         ));
                     }
-                    let cols = req_u64(req, "cols")?.clamp(1, 1000) as u16;
-                    let rows = req_u64(req, "rows")?.clamp(1, 500) as u16;
-                    let _ = self.with_holder_write(sid, |t| {
-                        t.resize(&TerminalResize {
-                            session_id: sid,
-                            cols,
-                            rows,
-                            cell_w_px: 0,
-                            cell_h_px: 0,
-                        })
-                    });
-                }
-                let (summary, frame) = {
-                    let t = self
-                        .terminals
+                    // Exited sessions still have a readable final screen.
+                    self.terminals
                         .get(&sid)
-                        .ok_or_else(|| Problem::missing("unknown terminal"))?;
-                    (t.summary.clone(), t.attach(Generation(0)))
+                        .is_some_and(|t| t.summary.alive)
+                        .then(|| terminal_resize(req, sid))
+                        .transpose()?
+                } else {
+                    None
                 };
-                self.ws_v2
-                    .attach_client_terminal(cfd, sid, frame.generation, binary_frames, stream_id);
-                let ts = ws_terminal_timestamps_or_default(&self.session_timestamps, sid);
-                let mut payload = json!({
-                    "session_id": sid.0.to_string(),
-                    "host": local_host,
-                    "attached": true,
-                    "cols": frame.cols,
-                    "rows": frame.rows,
-                    "generation": frame.generation.0.to_string(),
-                    "binary_frames": binary_frames,
-                    "alive": summary.alive,
-                    "exit_status": summary.exit_status,
-                });
-                if ts.created_at_ms > 0 {
-                    payload["created_at_ms"] = json!(ts.created_at_ms);
+                self.cancel_ws_attach(cfd, client_id, sid);
+                if let Some(resize) = resize {
+                    if self.dispatch_async_holder(
+                        reply(WsDeferredOp::Attach {
+                            binary_frames,
+                            stream_id,
+                        }),
+                        &Message::TerminalResize(resize.clone()),
+                    )? {
+                        return Ok(None);
+                    }
+                    if self.with_holder_write(sid, |t| t.resize(&resize))? {
+                        self.notify_frame(sid);
+                    }
                 }
-                if ts.last_activity_ms > 0 {
-                    payload["last_activity_ms"] = json!(ts.last_activity_ms);
-                }
+                self.send_ws_attach(cfd, req_id, sid, binary_frames, stream_id)?;
                 self.audit_ws(
                     caller,
                     &local_host,
@@ -1564,27 +1860,11 @@ impl DaemonServer {
                     "allow",
                     "ok",
                 );
-                self.ws_v2
-                    .send_client_json(&self.ep, cfd, &json_ok_response(req_id, payload));
-                if binary_frames {
-                    if let Ok(blob) = encode_stream_frame(&frame, stream_id) {
-                        self.ws_v2.send_client_binary(&self.ep, cfd, &blob);
-                    }
-                } else {
-                    let ev = json!({
-                        "type": "event",
-                        "event": "terminal.frame",
-                        "cursor": self.ws_v2.cursor.to_string(),
-                        "epoch": self.ws_v2.epoch.to_string(),
-                        "host": local_host,
-                        "payload": json_terminal_frame(&frame),
-                    });
-                    self.ws_v2.send_client_json(&self.ep, cfd, &ev);
-                }
                 Ok(None)
             }
             "terminal.detach" => {
                 let sid = SessionId(req_u64(req, "session_id")?);
+                self.cancel_ws_attach(cfd, client_id, sid);
                 self.ws_v2.detach_client_terminal(cfd, sid);
                 Ok(Some(json!({
                     "session_id": sid.0.to_string(),
@@ -1596,66 +1876,33 @@ impl DaemonServer {
                 let sid = SessionId(req_u64(req, "session_id")?);
                 check_session(self, sid, audit_target)?;
                 let data = terminal_input_data(req)?;
-                self.with_holder_write(sid, |t| t.queue(data.as_bytes()))?;
-                self.note_terminal_activity(sid);
+                self.terminal_input(sid, crate::server::TerminalInput::Bytes(data.into_bytes()))?;
                 Ok(Some(json!({"session_id": sid.0.to_string()})))
             }
             "terminal.key" => {
                 let sid = SessionId(req_u64(req, "session_id")?);
                 check_session(self, sid, audit_target)?;
-                let action = req_u64_def(req, "action", 1)? as u8;
-                let mods = parse_ws_mods(lookup_param(req, "mods"))?;
-                let mut utf8 = req_str_opt(req, "utf8")?.unwrap_or_default();
-                let key = match lookup_param(req, "key") {
-                    None | Some(Value::Null) => 0u32,
-                    Some(v) if v.is_u64() => v.as_u64().unwrap() as u32,
-                    Some(Value::String(s)) => {
-                        if let Ok((k, u)) = parse_ws_key(s, (mods & 1) != 0) {
-                            if utf8.is_empty() {
-                                utf8 = u;
-                            }
-                            k
-                        } else if let Ok(n) = s.parse::<u32>() {
-                            n
-                        } else {
-                            return Err(Problem::invalid(format!("unknown key: {s}")));
-                        }
-                    }
-                    _ => return Err(Problem::invalid("invalid key field")),
-                };
-                let ke = TerminalKeyEvent {
-                    session_id: sid,
-                    key,
-                    action,
-                    mods,
-                    utf8: side2_proto::WireBytes(utf8.into_bytes()),
-                };
-                self.with_holder_write(sid, |t| t.key(&ke))?;
-                self.note_terminal_activity(sid);
+                let ke = terminal_key(req, sid)?;
+                self.terminal_input(sid, crate::server::TerminalInput::Key(ke))?;
                 Ok(Some(json!({"session_id": sid.0.to_string()})))
             }
             "terminal.paste" => {
                 let sid = SessionId(req_u64(req, "session_id")?);
                 check_session(self, sid, audit_target)?;
-                let utf8 = if lookup_param(req, "text").is_some() {
-                    req_str(req, "text")?
-                } else {
-                    req_str(req, "utf8")?
-                };
-                self.with_holder_write(sid, |t| t.paste(utf8.as_bytes()))?;
-                self.note_terminal_activity(sid);
+                let utf8 = terminal_paste(req)?;
+                self.terminal_input(sid, crate::server::TerminalInput::Paste(utf8.into_bytes()))?;
                 Ok(Some(json!({"session_id": sid.0.to_string()})))
             }
             "terminal.resize" => {
                 let sid = SessionId(req_u64(req, "session_id")?);
                 check_session(self, sid, audit_target)?;
-                let tr = TerminalResize {
-                    session_id: sid,
-                    cols: req_u64(req, "cols")?.clamp(1, 1000) as u16,
-                    rows: req_u64(req, "rows")?.clamp(1, 500) as u16,
-                    cell_w_px: req_u64_def(req, "cell_w_px", 0)? as u16,
-                    cell_h_px: req_u64_def(req, "cell_h_px", 0)? as u16,
-                };
+                let tr = terminal_resize(req, sid)?;
+                if self.dispatch_async_holder(
+                    reply(WsDeferredOp::Resize),
+                    &Message::TerminalResize(tr.clone()),
+                )? {
+                    return Ok(None);
+                }
                 let changed = self.with_holder_write(sid, |t| t.resize(&tr))?;
                 if changed {
                     self.notify_frame(sid);
@@ -1751,26 +1998,22 @@ impl DaemonServer {
             "terminal.scrollback" => {
                 let sid = SessionId(req_u64(req, "session_id")?);
                 check_session(self, sid, audit_target)?;
-                let start_row = req_u64_def(req, "start_row", 0)? as u32;
+                let start_row = u32::try_from(req_u64_def(req, "start_row", 0)?)
+                    .map_err(|_| Problem::invalid("start_row out of range"))?;
                 let max_rows = req_u64_def(req, "max_rows", 200)?.clamp(1, 10000) as u32;
-                let rows = self.with_holder_rpc(sid, |t| {
-                    t.history(&TerminalScrollbackRead {
-                        session_id: sid,
-                        start_row,
-                        max_rows,
-                    })
-                })?;
-                let out_rows: Vec<Value> = rows
-                    .rows
-                    .iter()
-                    .map(|r| json!({"y": r.y, "text": row_plain_text(r)}))
-                    .collect();
-                Ok(Some(json!({
-                    "session_id": sid.0.to_string(),
-                    "start_row": start_row,
-                    "total": rows.total.to_string(),
-                    "rows": out_rows,
-                })))
+                let sr = TerminalScrollbackRead {
+                    session_id: sid,
+                    start_row,
+                    max_rows,
+                };
+                if self.dispatch_async_holder(
+                    reply(WsDeferredOp::Scrollback { start_row }),
+                    &Message::TerminalScrollbackRead(sr.clone()),
+                )? {
+                    return Ok(None);
+                }
+                let rows = self.with_holder_rpc(sid, |t| t.history(&sr))?;
+                Ok(Some(Self::scrollback_payload(sid, start_row, &rows)))
             }
             "prompt.list" => {
                 enforce_resource(caller, &local_host, None, None)?;
@@ -1868,27 +2111,14 @@ impl DaemonServer {
                     return Err(Problem::invalid("expected image/png"));
                 }
                 let bytes = parse_strict_base64(&req_str(req, "data_base64")?)?;
-                let alive = self
-                    .terminals
-                    .get(&sid)
-                    .is_some_and(|t| t.summary.alive);
-                if !alive {
-                    return Err(Problem::missing("unknown or exited terminal"));
-                }
-                let uploaded = store_image_upload(
-                    &self.state_dir,
-                    &ImageUpload {
+                self.queue_image(
+                    reply(WsDeferredOp::ImageUpload),
+                    Message::ImageUpload(ImageUpload {
                         session_id: sid,
                         png: WireBytes(bytes),
-                    },
+                    }),
                 )?;
-                Ok(Some(json!({
-                    "session_id": sid.0.to_string(),
-                    "host": local_host,
-                    "mime_type": "image/png",
-                    "path": uploaded.path,
-                    "size_bytes": uploaded.size_bytes,
-                })))
+                Ok(None)
             }
             "image.fetch" => {
                 if caller.resource_scoped() {
@@ -1900,16 +2130,12 @@ impl DaemonServer {
                 let im = ImageFetch {
                     path: req_str(req, "path")?,
                     cwd: req_str_opt(req, "cwd")?.unwrap_or_default(),
-                    max_bytes: req_u64_def(req, "max_bytes", 2 * 1024 * 1024)? as u32,
+                    max_bytes: u32::try_from(req_u64_def(req, "max_bytes", 2 * 1024 * 1024)?)
+                        .map_err(|_| Problem::invalid("max_bytes out of range"))?,
                 };
                 *audit_target = "image:fetch".into();
-                let data = fetch_image(&im)?;
-                Ok(Some(json!({
-                    "path": data.path,
-                    "mime_type": data.mime_type,
-                    "data_base64": base64::engine::general_purpose::STANDARD.encode(&data.bytes.0),
-                    "mtime_ms": data.mtime_ms.to_string(),
-                })))
+                self.queue_image(reply(WsDeferredOp::ImageFetch), Message::ImageFetch(im))?;
+                Ok(None)
             }
             "fleet.status" => {
                 let mut hosts = Vec::new();
@@ -1989,18 +2215,24 @@ impl DaemonServer {
                     ));
                 }
 
-                // Queue an async-capable lookup so a pipelined `transcript.unsubscribe`
-                // in the same recv batch can cancel it cleanly (`test_local_transcript_pending`).
-                self.pending_ws_transcript_lookups.push(crate::server::PendingWsTranscriptLookup {
+                let client = crate::server::PendingWsTranscriptLookup {
                     client_fd: cfd,
                     client_id,
                     req_id: req_id.clone(),
                     sid: SessionId(sid),
-                    harness,
                     from_epoch,
                     from_cursor,
                     limit,
-                });
+                };
+                self.queue_lookup(
+                    TranscriptFind {
+                        session_id: SessionId(sid),
+                        harness,
+                        cwd: String::new(),
+                        external_session_id: String::new(),
+                    },
+                    crate::transcript_lookup::LookupClient::Web(client),
+                )?;
                 Ok(None)
             }
             "transcript.unsubscribe" => {
@@ -2060,18 +2292,19 @@ impl DaemonServer {
                         let name_or_id = el
                             .as_str()
                             .ok_or_else(|| Problem::invalid("spaces entries must be strings"))?;
-                        let found = ws
-                            .spaces
-                            .iter()
-                            .find(|s| s.name == name_or_id)
-                            .or_else(|| {
-                                name_or_id
-                                    .parse::<u64>()
-                                    .ok()
-                                    .and_then(|id| ws.spaces.iter().find(|s| s.space_id.0 == id))
-                            })
-                            .map(|s| s.space_id.0)
-                            .ok_or_else(|| Problem::missing(format!("unknown space: {name_or_id}")))?;
+                        let found =
+                            ws.spaces
+                                .iter()
+                                .find(|s| s.name == name_or_id)
+                                .or_else(|| {
+                                    name_or_id.parse::<u64>().ok().and_then(|id| {
+                                        ws.spaces.iter().find(|s| s.space_id.0 == id)
+                                    })
+                                })
+                                .map(|s| s.space_id.0)
+                                .ok_or_else(|| {
+                                    Problem::missing(format!("unknown space: {name_or_id}"))
+                                })?;
                         space_set.insert(found);
                     }
                 }
@@ -2202,91 +2435,6 @@ impl DaemonServer {
         Ok(payload)
     }
 
-    pub(crate) fn cancel_pending_ws_transcript_lookups(&mut self, client_id: u64, sid: u64) {
-        let mut kept = Vec::new();
-        let pending = std::mem::take(&mut self.pending_ws_transcript_lookups);
-        for item in pending {
-            if item.client_id == client_id && item.sid.0 == sid {
-                self.ws_v2.send_client_json(
-                    &self.ep,
-                    item.client_fd,
-                    &json_err_response(&item.req_id, "cancelled", "subscription cancelled"),
-                );
-            } else {
-                kept.push(item);
-            }
-        }
-        self.pending_ws_transcript_lookups = kept;
-    }
-
-    pub(crate) fn drain_pending_ws_transcript_lookups(&mut self) {
-        let pending = std::mem::take(&mut self.pending_ws_transcript_lookups);
-        for item in pending {
-            if self.ws_v2.client_fd_by_id(item.client_id) != Some(item.client_fd) {
-                continue;
-            }
-            let found = self.resolve_transcript_find(&TranscriptFind {
-                session_id: item.sid,
-                harness: item.harness.clone(),
-                cwd: String::new(),
-                external_session_id: String::new(),
-            });
-            match found {
-                Ok(tp) if !tp.path.is_empty() => {
-                    let h = if !item.harness.is_empty() {
-                        item.harness
-                    } else if !tp.harness.is_empty() {
-                        tp.harness
-                    } else {
-                        "claude".into()
-                    };
-                    match self.install_ws_local_transcript(
-                        item.client_id,
-                        item.sid.0,
-                        h,
-                        tp.path,
-                        item.from_epoch,
-                        item.from_cursor,
-                        item.limit,
-                    ) {
-                        Ok(payload) => {
-                            self.ws_v2.send_client_json(
-                                &self.ep,
-                                item.client_fd,
-                                &json_ok_response(&item.req_id, payload),
-                            );
-                        }
-                        Err(e) => {
-                            self.ws_v2.send_client_json(
-                                &self.ep,
-                                item.client_fd,
-                                &json_err_response(&item.req_id, map_problem_code(&e), &e.message),
-                            );
-                        }
-                    }
-                }
-                Ok(_) => {
-                    self.ws_v2.send_client_json(
-                        &self.ep,
-                        item.client_fd,
-                        &json_err_response(
-                            &item.req_id,
-                            "not_found",
-                            "no transcript found for session",
-                        ),
-                    );
-                }
-                Err(e) => {
-                    self.ws_v2.send_client_json(
-                        &self.ep,
-                        item.client_fd,
-                        &json_err_response(&item.req_id, map_problem_code(&e), &e.message),
-                    );
-                }
-            }
-        }
-    }
-
     // ---------- `agent.v1` API Handler ----------
 
     fn handle_agent_v1_ws(
@@ -2364,13 +2512,164 @@ impl DaemonServer {
             subject,
         };
 
+        let reply = AgentReply::WebSocket {
+            fd: cfd,
+            client_id,
+            id: req_id.clone(),
+            caller: Box::new(caller.clone()),
+            method: op.to_string(),
+            scope: scope_text.to_string(),
+        };
+        let result = self.run_agent(&req, &actor, &reply);
+        self.reply_agent(reply, result);
+    }
+
+    pub(crate) fn handle_agent_rpc(
+        &mut self,
+        fd: RawFd,
+        cookie: u64,
+        rid: side2_proto::RequestId,
+        rpc: &side2_proto::AgentRpc,
+    ) {
+        let reply = AgentReply::Ipc { fd, cookie, rid };
+        let result = match self.prepare_agent_rpc(rpc) {
+            Ok((req, actor)) => self.run_agent(&req, &actor, &reply),
+            Err(code) => Err(code.to_string()),
+        };
+        self.reply_agent(reply, result);
+    }
+
+    fn prepare_agent_rpc(
+        &self,
+        rpc: &side2_proto::AgentRpc,
+    ) -> Result<(Value, AgentActor), &'static str> {
+        if rpc.expires_at_ms != 0 && wall_now_ms() >= rpc.expires_at_ms {
+            return Err("permission_denied");
+        }
+        let mut raw_req: Value = match serde_json::from_str(&rpc.request) {
+            Ok(v) => v,
+            Err(_) => return Err("invalid"),
+        };
+        if let Some(obj) = raw_req.as_object_mut() {
+            if !obj.contains_key("id") {
+                obj.insert("id".into(), json!("rpc"));
+            }
+        }
+        let local_host = self.local_host.clone();
+        let mut req = match parse_agent_envelope(&raw_req, &local_host) {
+            Ok(v) => v,
+            Err(_) => return Err("invalid"),
+        };
+        let op = req["type"].as_str().unwrap_or("").to_string();
+        let caller = CallerContext {
+            principal: format!("agent:{}", rpc.subject),
+            token_id: String::new(),
+            auth_kind: "fleet_rpc".into(),
+            scopes: rpc.scopes,
+            v1_only: false,
+            expires_at_ms: rpc.expires_at_ms,
+            allowed_hosts: Vec::new(),
+            allowed_space_ids: rpc.spaces.to_vec(),
+            allowed_session_ids: rpc.sessions.to_vec(),
+            ..CallerContext::default()
+        };
+        if authorize_ws_v2_method(&caller, &op, false).is_err() {
+            return Err("permission_denied");
+        }
+        let actor = AgentActor {
+            grants: caller.clone(),
+            subject: rpc.subject.clone(),
+        };
+        let host_label = if rpc.host.is_empty() {
+            local_host
+        } else {
+            rpc.host.clone()
+        };
+        req["host"] = json!(host_label);
+        Ok((req, actor))
+    }
+
+    fn reply_agent(&mut self, reply: AgentReply, result: Result<Option<Value>, String>) {
+        let result = match result {
+            Ok(None) => return,
+            Ok(Some(v)) => Ok(v),
+            Err(code) => Err(code),
+        };
+        match reply {
+            AgentReply::Ipc { fd, cookie, rid } => {
+                if !self.live_ipc_client(fd, cookie) {
+                    return;
+                }
+                let rpc = match result {
+                    Ok(v) => side2_proto::AgentRpcResult {
+                        error: String::new(),
+                        payload: v.to_string(),
+                    },
+                    Err(error) => side2_proto::AgentRpcResult {
+                        error,
+                        payload: "{}".into(),
+                    },
+                };
+                if let Ok(raw) = side2_proto::encode(&side2_proto::Packet {
+                    request_id: rid,
+                    message: Message::AgentRpcResult(rpc),
+                }) {
+                    self.enqueue_to(fd, std::rc::Rc::new(raw));
+                }
+            }
+            AgentReply::WebSocket {
+                fd,
+                client_id,
+                id,
+                caller,
+                method,
+                scope,
+            } => {
+                let host = self.local_host.clone();
+                let outcome = match &result {
+                    Ok(v) => v["status"].as_str().unwrap_or("ok"),
+                    Err(code) => code,
+                };
+                if result.is_err() || matches!(method.as_str(), "agent.message" | "agent.launch") {
+                    let decision = if outcome == "permission_denied" {
+                        "deny"
+                    } else {
+                        "allow"
+                    };
+                    self.audit_ws(&caller, &host, &method, &scope, &method, decision, outcome);
+                }
+                let response = match result {
+                    Ok(v) => json_ok_response(&id, v),
+                    Err(e) => json_err_response(&id, &e, "agent request failed"),
+                };
+                self.ws_v2
+                    .send_client_json_if_id(&self.ep, fd, client_id, &response);
+            }
+        }
+    }
+
+    fn run_agent(
+        &mut self,
+        req: &Value,
+        actor: &AgentActor,
+        reply: &AgentReply,
+    ) -> Result<Option<Value>, String> {
+        let op = req["type"].as_str().unwrap_or("");
+        let caller = &actor.grants;
+        let host = req["host"].as_str().unwrap_or("");
         if op == "agent.snapshot" || op == "agent.watch" {
             let mut out = if op == "agent.snapshot" {
-                self.agent_dir.snapshot(&actor)
+                self.agent_dir.snapshot(actor)
             } else {
-                let epoch = req["epoch"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
-                let after = req["after"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
-                self.agent_dir.watch(&actor, epoch, after)
+                let epoch = req["epoch"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let after = req["after"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                self.agent_dir.watch(actor, epoch, after)
             };
             out["host"] = json!(host);
             out["daemon_id"] = json!(self.id.0.to_string());
@@ -2406,77 +2705,52 @@ impl DaemonServer {
                 }
                 out["profiles"] = Value::Array(profiles_arr);
             }
-            self.ws_v2
-                .send_client_json(&self.ep, cfd, &json_ok_response(req_id, out));
-            return;
+            return Ok(Some(out));
         }
 
-        // Ledger-backed operations: agent.request.get, agent.launch, agent.message
         let lookup = op == "agent.request.get";
         let request_id = req["request_id"].as_str().unwrap_or("");
-        let key = AgentLedger::key(&actor, request_id);
+        let key = AgentLedger::key(actor, request_id);
         let fingerprint = sha256_hex(req.to_string().as_bytes());
-
-        let existing = match self.agent_ledger.as_ref() {
-            Some(l) => match l.lookup(&key) {
-                Ok(v) => v,
-                Err(_) => {
-                    reply_err(self, "ledger_unavailable");
-                    return;
-                }
-            },
-            None => {
-                reply_err(self, "ledger_unavailable");
-                return;
-            }
-        };
-
-        if let Some(old) = existing {
-            let r = old.get("receipt").cloned().unwrap_or(Value::Null);
-            if r.get("host").and_then(|v| v.as_str()) != Some(host)
-                || (!lookup && old.get("digest").and_then(|v| v.as_str()) != Some(&fingerprint))
+        let ledger = self.agent_ledger.as_mut().ok_or("ledger_unavailable")?;
+        if let Some(old) = ledger.lookup(&key).map_err(|_| "ledger_unavailable")? {
+            let receipt = old.get("receipt").cloned().unwrap_or(Value::Null);
+            if receipt["host"].as_str() != Some(host)
+                || (!lookup && old["digest"].as_str() != Some(&fingerprint))
             {
-                reply_err(self, "request_conflict");
-                return;
+                return Err("request_conflict".into());
             }
-            if let Some(orig_method) = r.get("method").and_then(|v| v.as_str()) {
-                if authorize_ws_v2_method(caller, orig_method, false).is_err() {
-                    reply_err(self, "permission_denied");
-                    return;
-                }
-            }
+            let method = receipt["method"].as_str().ok_or("ledger_unavailable")?;
+            authorize_ws_v2_method(caller, method, false).map_err(|_| "permission_denied")?;
             if !lookup {
-                if let Some(err) = r.get("error").and_then(|v| v.as_str()) {
-                    reply_err(self, err);
-                    return;
+                if let Some(err) = receipt["error"].as_str() {
+                    return Err(err.to_string());
                 }
             }
-            self.ws_v2
-                .send_client_json(&self.ep, cfd, &json_ok_response(req_id, r));
-            return;
+            return Ok(Some(receipt));
         }
-
         if lookup {
-            reply_err(self, "request_unknown");
-            return;
+            return Err("request_unknown".into());
         }
-
-        let initial = agent_receipt(&req);
-        if let Some(l) = self.agent_ledger.as_mut() {
-            if l.reserve(&key, &json!({"digest": fingerprint, "receipt": initial}))
-                .is_err()
-            {
-                reply_err(self, "ledger_unavailable");
-                return;
-            }
-        }
-
-        let action_res: Result<Value, &'static str> = (|| {
-            let epoch: u64 = req["epoch"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let initial = agent_receipt(req);
+        ledger
+            .reserve(&key, &json!({"digest": fingerprint, "receipt": initial}))
+            .map_err(|_| "ledger_unavailable")?;
+        let mut pending = PendingAgent {
+            reply: reply.clone(),
+            key,
+            fingerprint,
+            initial,
+            launch: None,
+        };
+        let action = (|| -> Result<Option<Message>, &'static str> {
+            let epoch: u64 = req["epoch"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
             if epoch != self.agent_dir.generation() {
                 return Err("stale_target");
             }
-            let mut r = initial.clone();
             if op == "agent.launch" {
                 let space_id: u64 = req["space_id"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
                 let tab_id: u64 = req["tab_id"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -2493,85 +2767,33 @@ impl DaemonServer {
                 if !self.agent_dir.target(space_id, tab_id) {
                     return Err("stale_target");
                 }
-                if !is_executable_command(&profile.executable) || !Path::new(&profile.cwd).is_dir() {
-                    return Err("profile_unavailable");
-                }
-                let created = self
-                    .create_terminal(
-                        &TerminalCreate {
-                            cols: 100,
-                            rows: 30,
-                            cwd: profile.cwd.clone(),
-                            argv: vec![profile.executable.clone()],
-                        },
-                        None,
+                self.agent_tab(space_id, tab_id)
+                    .map_err(|_| "stale_target")?;
+                let executable = profile.checked_program().ok_or("profile_unavailable")?;
+                let create = TerminalCreate {
+                    cols: 100,
+                    rows: 30,
+                    cwd: profile.cwd.clone(),
+                    argv: vec![executable],
+                };
+                pending.launch = Some(AgentLaunch {
+                    space_id,
+                    tab_id,
+                    profile,
+                    subject: actor.subject.clone(),
+                });
+                if self.use_holders {
+                    self.start_async_holder_create(
+                        ReplyTo::Agent(Box::new(pending.clone())),
+                        &create,
                     )
                     .map_err(|_| "unavailable")?;
-                let sid = created.session_id;
-                let attach_res = (|| -> Result<(), Problem> {
-                    let mut tab = self
-                        .store
-                        .workspace()
-                        .tabs
-                        .iter()
-                        .find(|t| t.tab_id == TabId(tab_id) && t.space_id == SpaceId(space_id))
-                        .cloned()
-                        .ok_or_else(|| Problem::missing("unknown tab"))?;
-                    flatten_tab_nodes(&mut tab);
-                    tab.nodes.push(SplitNode {
-                        is_split: false,
-                        vertical: false,
-                        ratio_milli: 500,
-                        first: 0,
-                        second: 0,
-                        kind: PaneKind::Terminal,
-                        session_id: sid,
-                        buffer_id: Default::default(),
-                        pane_name: profile.label.clone(),
-                        keep: KeepSpec {
-                            enabled: false,
-                            template_name: String::new(),
-                            cwd: profile.cwd.clone(),
-                            argv: Vec::new(),
-                            harness: profile.harness.clone(),
-                            external_session_id: String::new(),
-                        },
-                    });
-                    self.store.tab_update(&TabUpdate {
-                        tab_id: tab.tab_id,
-                        title: tab.title,
-                        pinned: tab.pinned,
-                        active_leaf: tab.active_leaf,
-                        nodes: tab.nodes,
-                        labels: tab.labels,
-                        meta_json: tab.meta_json,
-                    })?;
-                    let ws = self.store.workspace().clone();
-                    self.emit(
-                        Message::WorkspaceStateUpdated(WorkspaceStateUpdated { state: ws }),
-                        None,
-                    );
-                    Ok(())
-                })();
-                if attach_res.is_err() {
-                    if !self.store.referenced_sessions().contains(&sid) {
-                        self.destroy_terminal(
-                            sid,
-                            side2_core::ReapPaneAction::None,
-                            "agent_add_failed",
-                        );
-                    }
-                    return Ok(r);
+                    return Ok(None);
                 }
-                self.agent_dir.owned(sid.0, &actor.subject, &profile.harness);
-                if let Some(s) = self.agent_dir.find(sid.0) {
-                    r["session_id"] = json!(sid.0.to_string());
-                    r["session_ref"] = json!(s.session_ref.clone());
-                    if s.owner == actor.subject && s.alive {
-                        r["status"] = json!("launched");
-                    }
-                }
-                Ok(r)
+                let created = self
+                    .create_terminal(&create, None)
+                    .map_err(|_| "unavailable")?;
+                Ok(Some(Message::TerminalCreated(created)))
             } else {
                 // agent.message
                 let sid_u64: u64 = req["session_id"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -2580,13 +2802,13 @@ impl DaemonServer {
                 let Some(s) = self.agent_dir.find(sid_u64).cloned() else {
                     return Err("permission_denied");
                 };
-                if !s.may_message(&actor) {
+                if !s.may_message(actor) {
                     return Err("permission_denied");
                 }
                 if s.session_ref != session_ref {
                     return Err("stale_target");
                 }
-                if !s.can_message(&actor) {
+                if !s.can_message(actor) {
                     return Err("not_ready");
                 }
                 let sid = SessionId(sid_u64);
@@ -2604,7 +2826,7 @@ impl DaemonServer {
                         t.current_screen().clone(),
                     )
                 };
-                if !alive || !supports_sub || has_pending || wants_w {
+                if !alive || !supports_sub || has_pending || wants_w || self.submit_pending(sid) {
                     return Err("not_ready");
                 }
                 let status = self.resolved_status(sid).unwrap_or_default();
@@ -2623,381 +2845,160 @@ impl DaemonServer {
                     external_session_id: s.external.clone(),
                     text: text.to_string(),
                 };
-                let submit_res = self
+                let msg = Message::AgentSubmit(submit_req.clone());
+                if self
+                    .dispatch_async_holder(ReplyTo::Agent(Box::new(pending.clone())), &msg)
+                    .map_err(|_| "not_ready")?
+                {
+                    return Ok(None);
+                }
+                let result = self
                     .terminals
                     .get_mut(&sid)
                     .ok_or("not_ready")?
-                    .submit_held_agent(&submit_req);
-                match submit_res {
-                    Ok(()) => {
-                        r["status"] = json!("submitted");
-                        Ok(r)
-                    }
-                    Err(e) if e.code == ErrorCode::Invalid => Err("not_ready"),
-                    Err(_) => Ok(r), // uncertain
-                }
+                    .submit_local_agent(&submit_req);
+                Ok(Some(match result {
+                    Ok(()) => Message::Ack(side2_proto::Ack {}),
+                    Err(e) => Message::ErrorResponse(side2_proto::ErrorResponse {
+                        code: e.code,
+                        message: e.message,
+                    }),
+                }))
             }
         })();
-
-        let final_receipt = match &action_res {
-            Ok(r) => r.clone(),
-            Err(code) => {
-                let mut f = initial.clone();
-                f["status"] = json!("rejected");
-                f["error"] = json!(code);
-                f
-            }
+        let result = match action {
+            Ok(None) => return Ok(None),
+            Ok(Some(msg)) => Ok(msg),
+            Err(code) => Err(code),
         };
-        if let Some(l) = self.agent_ledger.as_ref() {
-            if final_receipt != initial {
-                let _ = l.finish(&key, &json!({"digest": fingerprint, "receipt": final_receipt}));
-            }
+        self.finish_agent(&pending, result).map(Some)
+    }
+
+    fn agent_tab(&self, space_id: u64, tab_id: u64) -> Result<side2_proto::TabState, Problem> {
+        let mut tab = self
+            .store
+            .workspace()
+            .tabs
+            .iter()
+            .find(|t| t.tab_id == TabId(tab_id) && t.space_id == SpaceId(space_id))
+            .cloned()
+            .ok_or_else(|| Problem::missing("unknown tab"))?;
+        flatten_tab_nodes(&mut tab);
+        if tab.nodes.len() >= 64 {
+            return Err(Problem::limit("agent tab full"));
         }
-        match action_res {
-            Ok(r) => {
-                let outcome = r.get("status").and_then(|v| v.as_str()).unwrap_or("ok");
-                self.audit_ws(caller, &local_host, op, scope_text, op, "allow", outcome);
-                self.ws_v2
-                    .send_client_json(&self.ep, cfd, &json_ok_response(req_id, r));
+        Ok(tab)
+    }
+
+    fn place_agent(&mut self, launch: &AgentLaunch, sid: SessionId, r: &mut Value) {
+        let AgentLaunch {
+            space_id,
+            tab_id,
+            profile,
+            subject,
+        } = launch;
+        let attach_res = (|| -> Result<(), Problem> {
+            // Fetch the current layout again after a potentially slow launch.
+            let mut tab = self.agent_tab(*space_id, *tab_id)?;
+            tab.nodes.push(SplitNode {
+                is_split: false,
+                vertical: false,
+                ratio_milli: 500,
+                first: 0,
+                second: 0,
+                kind: PaneKind::Terminal,
+                session_id: sid,
+                buffer_id: Default::default(),
+                pane_name: profile.label.clone(),
+                keep: KeepSpec {
+                    enabled: false,
+                    template_name: String::new(),
+                    cwd: profile.cwd.clone(),
+                    argv: Vec::new(),
+                    harness: profile.harness.clone(),
+                    external_session_id: String::new(),
+                },
+            });
+            self.store.tab_update(&TabUpdate {
+                tab_id: tab.tab_id,
+                title: tab.title,
+                pinned: tab.pinned,
+                active_leaf: tab.active_leaf,
+                nodes: tab.nodes,
+                labels: tab.labels,
+                meta_json: tab.meta_json,
+            })?;
+            let ws = self.store.workspace().clone();
+            self.emit(
+                Message::WorkspaceStateUpdated(WorkspaceStateUpdated { state: ws }),
+                None,
+            );
+            Ok(())
+        })();
+        if attach_res.is_err() {
+            if !self.store.referenced_sessions().contains(&sid) {
+                self.destroy_terminal(sid, side2_core::ReapPaneAction::None, "agent_add_failed");
             }
-            Err(code) => {
-                reply_err(self, code);
+            return;
+        }
+        self.agent_dir.owned(sid.0, subject, &profile.harness);
+        if let Some(s) = self.agent_dir.find(sid.0) {
+            r["session_id"] = json!(sid.0.to_string());
+            r["session_ref"] = json!(s.session_ref.clone());
+            if s.owner == *subject && s.alive {
+                r["status"] = json!("launched");
             }
         }
     }
 
-    pub(crate) fn execute_local_agent_rpc(
-        &mut self,
-        rpc: &side2_proto::AgentRpc,
-    ) -> side2_proto::AgentRpcResult {
-        let mk_err = |code: &str| side2_proto::AgentRpcResult {
-            error: code.to_string(),
-            payload: "{}".to_string(),
-        };
-        if rpc.expires_at_ms != 0 && wall_now_ms() >= rpc.expires_at_ms {
-            return mk_err("permission_denied");
-        }
-        let mut raw_req: Value = match serde_json::from_str(&rpc.request) {
-            Ok(v) => v,
-            Err(_) => return mk_err("invalid"),
-        };
-        if let Some(obj) = raw_req.as_object_mut() {
-            if !obj.contains_key("id") {
-                obj.insert("id".into(), json!("rpc"));
-            }
-        }
-        let local_host = self.local_host.clone();
-        let mut req = match parse_agent_envelope(&raw_req, &local_host) {
-            Ok(v) => v,
-            Err(_) => return mk_err("invalid"),
-        };
-        let op = req["type"].as_str().unwrap_or("").to_string();
-        let caller = CallerContext {
-            principal: format!("agent:{}", rpc.subject),
-            token_id: String::new(),
-            auth_kind: "fleet_rpc".into(),
-            scopes: rpc.scopes,
-            v1_only: false,
-            expires_at_ms: rpc.expires_at_ms,
-            allowed_hosts: Vec::new(),
-            allowed_space_ids: rpc.spaces.iter().copied().collect(),
-            allowed_session_ids: rpc.sessions.iter().copied().collect(),
-            ..CallerContext::default()
-        };
-        if authorize_ws_v2_method(&caller, &op, false).is_err() {
-            return mk_err("permission_denied");
-        }
-        let actor = AgentActor {
-            grants: caller.clone(),
-            subject: rpc.subject.clone(),
-        };
-        let host_label = if rpc.host.is_empty() {
-            local_host.clone()
-        } else {
-            rpc.host.clone()
-        };
-        if op == "agent.snapshot" || op == "agent.watch" {
-            let mut out = if op == "agent.snapshot" {
-                self.agent_dir.snapshot(&actor)
-            } else {
-                let epoch = req["epoch"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
-                let after = req["after"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
-                self.agent_dir.watch(&actor, epoch, after)
-            };
-            out["host"] = json!(host_label);
-            out["daemon_id"] = json!(self.id.0.to_string());
-            if op == "agent.snapshot" {
-                let mut profiles_arr = Vec::new();
-                if self.agent_ledger.is_some()
-                    && has_scopes(&caller, Scope::AGENT_LAUNCH)
-                    && caller.allowed_session_ids.is_empty()
-                {
-                    let visible_spaces: BTreeSet<u64> = out["spaces"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|sp| sp["space_id"].as_str()?.parse::<u64>().ok())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    for (pid, p) in &self.agent_profiles {
-                        let spaces: Vec<String> = visible_spaces
-                            .iter()
-                            .filter(|sp| p.spaces.contains(sp))
-                            .map(|sp| sp.to_string())
-                            .collect();
-                        if !spaces.is_empty() {
-                            profiles_arr.push(json!({
-                                "profile_id": pid,
-                                "label": p.label,
-                                "harness": p.harness,
-                                "space_ids": spaces,
-                            }));
-                        }
-                    }
-                }
-                out["profiles"] = Value::Array(profiles_arr);
-            }
-            return side2_proto::AgentRpcResult {
-                error: String::new(),
-                payload: out.to_string(),
-            };
-        }
+    pub(crate) fn complete_agent(&mut self, pending: PendingAgent, msg: Message) {
+        let result = self.finish_agent(&pending, Ok(msg));
+        self.reply_agent(pending.reply, result.map(Some));
+    }
 
-        // Ledger-backed operations: agent.request.get, agent.launch, agent.message
-        req["host"] = json!(host_label);
-        let lookup = op == "agent.request.get";
-        let request_id = req["request_id"].as_str().unwrap_or("");
-        let key = AgentLedger::key(&actor, request_id);
-        let fingerprint = sha256_hex(req.to_string().as_bytes());
-        let Some(existing_res) = self.agent_ledger.as_ref().map(|l| l.lookup(&key)) else {
-            return mk_err("ledger_unavailable");
+    fn finish_agent(
+        &mut self,
+        pending: &PendingAgent,
+        result: Result<Message, &'static str>,
+    ) -> Result<Value, String> {
+        let mut receipt = pending.initial.clone();
+        let error = match result {
+            Err(code) => Some(code),
+            Ok(Message::TerminalCreated(created)) if pending.launch.is_some() => {
+                if let Some(launch) = &pending.launch {
+                    self.place_agent(launch, created.session_id, &mut receipt);
+                }
+                None
+            }
+            Ok(_) if pending.launch.is_some() => Some("unavailable"),
+            Ok(Message::Ack(_)) => {
+                receipt["status"] = json!("submitted");
+                if let Some(sid) = receipt["session_id"].as_str().and_then(|s| s.parse().ok()) {
+                    self.note_terminal_activity(SessionId(sid));
+                }
+                None
+            }
+            Ok(Message::ErrorResponse(e)) if e.code == ErrorCode::Invalid => Some("not_ready"),
+            // A lost submit acknowledgement leaves the reserved receipt uncertain.
+            Ok(_) => None,
         };
-        let existing = match existing_res {
-            Ok(v) => v,
-            Err(_) => return mk_err("ledger_unavailable"),
-        };
-        if let Some(old) = existing {
-            let r = old.get("receipt").cloned().unwrap_or(Value::Null);
-            if r.get("host").and_then(|v| v.as_str()) != Some(&host_label)
-                || (!lookup && old.get("digest").and_then(|v| v.as_str()) != Some(&fingerprint))
-            {
-                return mk_err("request_conflict");
-            }
-            if let Some(orig_method) = r.get("method").and_then(|v| v.as_str()) {
-                if authorize_ws_v2_method(&caller, orig_method, false).is_err() {
-                    return mk_err("permission_denied");
-                }
-            }
-            if !lookup {
-                if let Some(err) = r.get("error").and_then(|v| v.as_str()) {
-                    return mk_err(err);
-                }
-            }
-            return side2_proto::AgentRpcResult {
-                error: String::new(),
-                payload: r.to_string(),
-            };
+        if let Some(code) = error {
+            receipt["status"] = json!("rejected");
+            receipt["error"] = json!(code);
         }
-        if lookup {
-            return mk_err("request_unknown");
-        }
-        let initial = agent_receipt(&req);
-        if let Some(l) = self.agent_ledger.as_mut() {
-            if l.reserve(&key, &json!({"digest": fingerprint, "receipt": initial}))
-                .is_err()
-            {
-                return mk_err("ledger_unavailable");
-            }
-        }
-        let action_res: Result<Value, &'static str> = (|| {
-            let epoch: u64 = req["epoch"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
-            if epoch != self.agent_dir.generation() {
-                return Err("stale_target");
-            }
-            let mut r = initial.clone();
-            if op == "agent.launch" {
-                let space_id: u64 = req["space_id"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
-                let tab_id: u64 = req["tab_id"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
-                let profile_id = req["profile_id"].as_str().unwrap_or("");
-                let Some(profile) = self.agent_profiles.get(profile_id).cloned() else {
-                    return Err("permission_denied");
-                };
-                if !caller.allowed_session_ids.is_empty()
-                    || !allows_space(&caller, space_id)
-                    || !profile.spaces.contains(&space_id)
-                {
-                    return Err("permission_denied");
-                }
-                if !self.agent_dir.target(space_id, tab_id) {
-                    return Err("stale_target");
-                }
-                if !is_executable_command(&profile.executable) || !Path::new(&profile.cwd).is_dir()
-                {
-                    return Err("profile_unavailable");
-                }
-                let created = self
-                    .create_terminal(
-                        &TerminalCreate {
-                            cols: 100,
-                            rows: 30,
-                            cwd: profile.cwd.clone(),
-                            argv: vec![profile.executable.clone()],
-                        },
-                        None,
+        if receipt != pending.initial {
+            if let Some(ledger) = &self.agent_ledger {
+                ledger
+                    .finish(
+                        &pending.key,
+                        &json!({"digest": pending.fingerprint, "receipt": receipt}),
                     )
-                    .map_err(|_| "unavailable")?;
-                let sid = created.session_id;
-                let attach_res = (|| -> Result<(), Problem> {
-                    let mut tab = self
-                        .store
-                        .workspace()
-                        .tabs
-                        .iter()
-                        .find(|t| t.tab_id == TabId(tab_id) && t.space_id == SpaceId(space_id))
-                        .cloned()
-                        .ok_or_else(|| Problem::missing("unknown tab"))?;
-                    flatten_tab_nodes(&mut tab);
-                    tab.nodes.push(SplitNode {
-                        is_split: false,
-                        vertical: false,
-                        ratio_milli: 500,
-                        first: 0,
-                        second: 0,
-                        kind: PaneKind::Terminal,
-                        session_id: sid,
-                        buffer_id: Default::default(),
-                        pane_name: profile.label.clone(),
-                        keep: KeepSpec {
-                            enabled: false,
-                            template_name: String::new(),
-                            cwd: profile.cwd.clone(),
-                            argv: Vec::new(),
-                            harness: profile.harness.clone(),
-                            external_session_id: String::new(),
-                        },
-                    });
-                    self.store.tab_update(&TabUpdate {
-                        tab_id: tab.tab_id,
-                        title: tab.title,
-                        pinned: tab.pinned,
-                        active_leaf: tab.active_leaf,
-                        nodes: tab.nodes,
-                        labels: tab.labels,
-                        meta_json: tab.meta_json,
-                    })?;
-                    let ws = self.store.workspace().clone();
-                    self.emit(
-                        Message::WorkspaceStateUpdated(WorkspaceStateUpdated { state: ws }),
-                        None,
-                    );
-                    Ok(())
-                })();
-                if attach_res.is_err() {
-                    if !self.store.referenced_sessions().contains(&sid) {
-                        self.destroy_terminal(
-                            sid,
-                            side2_core::ReapPaneAction::None,
-                            "agent_add_failed",
-                        );
-                    }
-                    return Ok(r);
-                }
-                self.agent_dir.owned(sid.0, &actor.subject, &profile.harness);
-                if let Some(s) = self.agent_dir.find(sid.0) {
-                    r["session_id"] = json!(sid.0.to_string());
-                    r["session_ref"] = json!(s.session_ref.clone());
-                    if s.owner == actor.subject && s.alive {
-                        r["status"] = json!("launched");
-                    }
-                }
-                Ok(r)
-            } else {
-                // agent.message
-                let sid_u64: u64 = req["session_id"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
-                let session_ref = req["session_ref"].as_str().unwrap_or("");
-                let text = req["text"].as_str().unwrap_or("");
-                let Some(s) = self.agent_dir.find(sid_u64).cloned() else {
-                    return Err("permission_denied");
-                };
-                if !s.may_message(&actor) {
-                    return Err("permission_denied");
-                }
-                if s.session_ref != session_ref {
-                    return Err("stale_target");
-                }
-                if !s.can_message(&actor) {
-                    return Err("not_ready");
-                }
-                let sid = SessionId(sid_u64);
-                let (alive, supports_sub, supports_v2, has_pending, wants_w, gen, screen) = {
-                    let Some(t) = self.terminals.get(&sid) else {
-                        return Err("not_ready");
-                    };
-                    (
-                        t.summary.alive && t.raw_fd().is_some(),
-                        t.supports_submit(),
-                        t.supports_prompt_v2(),
-                        t.has_pending_rpcs(),
-                        t.wants_write(),
-                        t.summary.generation,
-                        t.current_screen().clone(),
-                    )
-                };
-                if !alive || !supports_sub || has_pending || wants_w {
-                    return Err("not_ready");
-                }
-                let status = self.resolved_status(sid).unwrap_or_default();
-                if status.state != side2_proto::AgentState::Idle
-                    || status.harness != s.harness
-                    || status.external_session_id != s.external
-                    || side2_vt::question_pending(&status)
-                    || !empty_agent_prompt(&screen, &s.harness, supports_v2)
-                {
-                    return Err("not_ready");
-                }
-                let submit_req = AgentSubmit {
-                    session_id: sid,
-                    generation: gen,
-                    harness: s.harness.clone(),
-                    external_session_id: s.external.clone(),
-                    text: text.to_string(),
-                };
-                let submit_res = self
-                    .terminals
-                    .get_mut(&sid)
-                    .ok_or("not_ready")?
-                    .submit_held_agent(&submit_req);
-                match submit_res {
-                    Ok(()) => {
-                        r["status"] = json!("submitted");
-                        Ok(r)
-                    }
-                    Err(e) if e.code == ErrorCode::Invalid => Err("not_ready"),
-                    Err(_) => Ok(r), // uncertain
-                }
-            }
-        })();
-        let final_receipt = match &action_res {
-            Ok(r) => r.clone(),
-            Err(code) => {
-                let mut f = initial.clone();
-                f["status"] = json!("rejected");
-                f["error"] = json!(code);
-                f
-            }
-        };
-        if let Some(l) = self.agent_ledger.as_ref() {
-            if final_receipt != initial {
-                let _ = l.finish(&key, &json!({"digest": fingerprint, "receipt": final_receipt}));
+                    .map_err(|_| "ledger_unavailable")?;
             }
         }
-        match action_res {
-            Ok(r) => side2_proto::AgentRpcResult {
-                error: String::new(),
-                payload: r.to_string(),
-            },
-            Err(code) => mk_err(code),
+        match error {
+            Some(code) => Err(code.into()),
+            None => Ok(receipt),
         }
     }
 
@@ -3231,22 +3232,22 @@ impl DaemonServer {
                 &self.socket_path.to_string_lossy(),
             )?)
         };
-        let created_ms = wall_now_ms();
         self.adopt_holder(sid, obj);
+        self.record_terminal_live(sid);
+        self.note_terminal_activity(sid);
+        self.flush_terminal_timestamps(true);
+        let created_ms = self.session_timestamps[&sid].created_at_ms as u64;
         if !harness.is_empty() || !external_session_id.is_empty() {
-            let _ = self.with_holder_write(sid, |t| {
-                t.set_agent_identity(harness, external_session_id)
-            });
+            let _ =
+                self.with_holder_write(sid, |t| t.set_agent_identity(harness, external_session_id));
         }
         {
             let probe = self.probes.entry(sid).or_default();
             probe.launch_cwd = req.cwd.clone();
             probe.created_ms = created_ms;
+            probe.discovered_harness = harness.to_string();
+            probe.discovered_external_id = external_session_id.to_string();
         }
-        let mut ts = side2_core::TerminalTimestamps::default();
-        ts.touch(created_ms as i64);
-        self.session_timestamps.insert(sid, ts);
-        side2_core::save_terminal_timestamps(&self.state_dir, &self.session_timestamps);
         let ws_rev = self.store.workspace().workspace_rev;
         self.emit(
             Message::TerminalLifecycleEvent(TerminalLifecycleEvent {
@@ -3260,48 +3261,6 @@ impl DaemonServer {
         );
         self.publish_agent(sid, false);
         Ok(())
-    }
-
-    pub(crate) fn resolve_transcript_find(
-        &mut self,
-        req: &TranscriptFind,
-    ) -> Result<side2_proto::TranscriptPath, Problem> {
-        let mut q = req.clone();
-        if q.session_id.0 != 0 {
-            if let Some(st) = self.resolved_status(q.session_id) {
-                if q.harness.is_empty() {
-                    q.harness = st.harness;
-                }
-                if q.external_session_id.is_empty() {
-                    q.external_session_id = st.external_session_id;
-                }
-            }
-            if q.cwd.is_empty() {
-                if let Some(p) = self.probes.get(&q.session_id) {
-                    q.cwd = if !p.process.cwd.is_empty() {
-                        p.process.cwd.clone()
-                    } else {
-                        p.launch_cwd.clone()
-                    };
-                }
-            }
-        }
-        let min_mtime = if q.external_session_id.is_empty() {
-            self.probes
-                .get(&q.session_id)
-                .map(|p| p.created_ms.saturating_sub(5000))
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let found = find_transcript(&q, min_mtime);
-        if q.external_session_id.is_empty()
-            && !found.external_session_id.is_empty()
-            && self.transcript_conflicts(q.session_id, &found.harness, &found.external_session_id, &q.cwd)
-        {
-            return Ok(side2_proto::TranscriptPath::default());
-        }
-        Ok(found)
     }
 
     pub(crate) fn transcript_conflicts(

@@ -139,6 +139,11 @@ def run(binary, root):
     plain = ["--ws-v2-listen", f"{addr}:{port}"]
     extra = ["--ws-v2-tls-listen", f"{addr}:{secure}", "--ws-v2-tls-cert", cert]
 
+    for invalid in (["--ws-v2-idle-ping-ms", "99"], ["--ws-v2-idle-ping-ms=86400001"]):
+        result = subprocess.run([binary, "--socket", sock, "--state-dir", state, *invalid],
+                                env=env, capture_output=True, timeout=5)
+        assert result.returncode > 0 and b"ws-v2-idle-ping-ms" in result.stderr
+
     # A configuration error cannot turn the requested listener into HTTP.
     public_key = root / "permissive.key"
     public_key.write_bytes(key.read_bytes())
@@ -215,7 +220,8 @@ def run(binary, root):
         live.send_frame(10, b"")
         assert live.call("ping")["ok"]
         assert live.recv_frame(timeout=3) == (9, b"")
-        # A silent peer times out while a local operator stays connected.
+        # A nonmatching Pong must not clear the deadline.
+        live.send_frame(10, b"wrong")
         live.sock.settimeout(3)
         assert live.sock.recv(64) == b""
         assert admin.call("ping")["ok"]

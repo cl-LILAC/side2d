@@ -123,8 +123,9 @@ fn connect_tcp_with_timeout(
     cancel: Option<&AtomicBool>,
 ) -> Result<TcpStream, Problem> {
     check_cancelled(cancel)?;
-    let (host, port) = parse_host_port(addr)
-        .ok_or_else(|| Problem::invalid(format!("invalid mesh address (expected host:port): {addr}")))?;
+    let (host, port) = parse_host_port(addr).ok_or_else(|| {
+        Problem::invalid(format!("invalid mesh address (expected host:port): {addr}"))
+    })?;
     if host.is_empty() {
         return Err(Problem::invalid(format!("mesh address missing host: {addr}")));
     }
@@ -864,7 +865,10 @@ impl MeshServer {
                 Ok(pair) => pair,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(e) => {
+                    ep.accept_error(self.listener.as_raw_fd(), "mesh accept", e);
+                    break;
+                }
             };
             if self.conns.len() >= MAX_MESH_CLIENTS {
                 continue;
@@ -1014,7 +1018,9 @@ impl MeshServer {
                                 .tls
                                 .peer_certificates()
                                 .and_then(|certs| certs.first())
-                                .and_then(|cert| extract_ed25519_spki_from_cert_der(cert.as_ref()).ok());
+                                .and_then(|cert| {
+                                    extract_ed25519_spki_from_cert_der(cert.as_ref()).ok()
+                                });
                             let Some((fp, pub_pem)) = ok else {
                                 c.drop = true;
                                 return;

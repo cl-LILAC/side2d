@@ -17,7 +17,7 @@ def string(s):
     return u32(len(b))+b
 
 class Native:
-    def __init__(self,sock):
+    def __init__(self,sock,client_name="test"):
         import re
         proto=Path(__file__).resolve().parents[1]/"rust/crates/side2-proto/src/types.rs"
         block=proto.read_text().split("wire_messages! {",1)[1].split("}",1)[0]
@@ -27,7 +27,7 @@ class Native:
         self.sock.settimeout(4)
         self.sock.connect(str(sock))
         self.seq=0
-        self.call("Hello",struct.pack(">H",1)+string("test"),"Welcome")
+        self.call("Hello",struct.pack(">H",1)+string(client_name),"Welcome")
 
     def exact(self,n):
         data=b""

@@ -15,8 +15,8 @@ use sha1::{Digest, Sha1};
 use side2_proto::Problem;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-pub const MAX_WS_HEADER_BYTES: usize = 16 * 1024;
-pub const MAX_WS_FRAME_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_WS_HEADER_BYTES: usize = 8 * 1024;
+pub const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 pub const WS_OP_CONT: u8 = 0x0;
 pub const WS_OP_TEXT: u8 = 0x1;
@@ -38,6 +38,9 @@ pub fn parse_http_upgrade(buf: &[u8]) -> Result<Option<(HttpUpgradeRequest, usiz
         }
         return Ok(None);
     };
+    if end + 4 > MAX_WS_HEADER_BYTES {
+        return Err("HTTP header too large");
+    }
     let head = std::str::from_utf8(&buf[..end]).map_err(|_| "invalid UTF-8 in HTTP headers")?;
     let mut lines = head.split("\r\n");
     let req_line = lines.next().ok_or("missing request line")?;
@@ -126,7 +129,7 @@ pub struct WsFrame {
 
 /// Parse one client->server WebSocket frame from `buf`.
 /// Per RFC 6455, client frames MUST be masked; rejects unmasked frames.
-pub fn decode_ws_client_frame(buf: &mut Vec<u8>) -> Result<Option<WsFrame>, u16> {
+pub fn decode_ws_client_frame(buf: &[u8]) -> Result<Option<(WsFrame, usize)>, u16> {
     if buf.len() < 2 {
         return Ok(None);
     }
@@ -138,7 +141,7 @@ pub fn decode_ws_client_frame(buf: &mut Vec<u8>) -> Result<Option<WsFrame>, u16>
     let fin = (b0 & 0x80) != 0;
     let opcode = b0 & 0x0f;
     let masked = (b1 & 0x80) != 0;
-    if !masked {
+    if !masked || (opcode >= 8 && (!fin || b1 & 0x7f > 125)) {
         return Err(1002);
     }
     let mut off = 2usize;
@@ -149,6 +152,9 @@ pub fn decode_ws_client_frame(buf: &mut Vec<u8>) -> Result<Option<WsFrame>, u16>
                 return Ok(None);
             }
             let v = u16::from_be_bytes([buf[off], buf[off + 1]]) as usize;
+            if v < 126 {
+                return Err(1002);
+            }
             off += 2;
             v
         }
@@ -166,6 +172,9 @@ pub fn decode_ws_client_frame(buf: &mut Vec<u8>) -> Result<Option<WsFrame>, u16>
                 buf[off + 6],
                 buf[off + 7],
             ]);
+            if v < 65536 || v >> 63 != 0 {
+                return Err(1002);
+            }
             off += 8;
             if v > MAX_WS_FRAME_BYTES as u64 {
                 return Err(1009);
@@ -186,12 +195,14 @@ pub fn decode_ws_client_frame(buf: &mut Vec<u8>) -> Result<Option<WsFrame>, u16>
     for (i, b) in payload.iter_mut().enumerate() {
         *b ^= mask[i & 3];
     }
-    buf.drain(..off + plen);
-    Ok(Some(WsFrame {
-        fin,
-        opcode,
-        payload,
-    }))
+    Ok(Some((
+        WsFrame {
+            fin,
+            opcode,
+            payload,
+        },
+        off + plen,
+    )))
 }
 
 /// Build a strict TLS 1.3-only `rustls::ServerConfig` from PEM cert chain + private key.

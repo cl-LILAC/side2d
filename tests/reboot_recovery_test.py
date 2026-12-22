@@ -393,6 +393,11 @@ def setup_two_agent_sessions(exe: Path, ctl: Path, root: Path):
         raise
 
 
+def creation_times(state: Path):
+    return {int(sid): int(created) for sid, created, _ in
+            (line.split() for line in (state / "terminal_timestamps").read_text().splitlines())}
+
+
 def test_1_eager_staggered_recovery(exe: Path, ctl: Path):
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="s2r-e-") as td:
         root = Path(td)
@@ -406,6 +411,7 @@ def test_1_eager_staggered_recovery(exe: Path, ctl: Path):
         )
         holders_dir = state / "holders"
         try:
+            created = creation_times(state)
             # Simulate sudden reboot: kill daemon + holders + remove holder sockets
             simulate_reboot(proc, holders_dir)
             proc = None
@@ -486,6 +492,7 @@ def test_1_eager_staggered_recovery(exe: Path, ctl: Path):
                 assert tl["ok"], tl
                 by_sid = {int(t["session_id"]): t for t in tl["payload"]["terminals"]}
                 assert set(by_sid.keys()) == {sid1, sid2}, by_sid
+                assert {sid: row["created_at_ms"] for sid, row in by_sid.items()} == created
                 assert by_sid[sid1]["alive"] and by_sid[sid1]["harness"] == "claude"
                 assert by_sid[sid1]["external_session_id"] == "claude-ext-101"
                 assert by_sid[sid2]["alive"] and by_sid[sid2]["harness"] == "codex"
@@ -656,6 +663,7 @@ def test_4_live_holder_and_locked_socket_not_clobbered(exe: Path, ctl: Path):
             # Intentionally do NOT call listen() -> connect() fails with ECONNREFUSED,
             # while flock on .lock proves a live holder owns it!
             sock2_inode_before = os.lstat(sock2_path).st_ino
+            created = creation_times(state)
 
             env_rec = {
                 "SIDE2_REBOOT_RECOVERY": "eager",
@@ -684,6 +692,7 @@ def test_4_live_holder_and_locked_socket_not_clobbered(exe: Path, ctl: Path):
             st = json.loads(run_ctl(ctl, sock, "recover-sessions", "--status", "--json"))
             assert [int(h["session_id"]) for h in st["pending"]] == [sid2], st
             assert st["pending"][0]["kind"] == "holder"
+            assert creation_times(state) == created
             assert st["pending"][0]["error"]
             assert st["recovered"] == [], st
             assert not claude_log.exists(), "live holder 1 must not be respawned"
@@ -849,6 +858,7 @@ def test_6_delayed_holder(exe: Path, ctl: Path):
                     assert tab["ok"], tab
                 run_ctl(ctl, sock, "register-session", 71, "--harness", "codex",
                         "--external-id", "codex-ext-202", "--cwd", td)
+                created = creation_times(root / "state")[71]
                 stop_daemon(proc)
                 holder.send_signal(signal.SIGSTOP)
                 _, status = os.waitpid(holder.pid, os.WUNTRACED)
@@ -870,14 +880,22 @@ def test_6_delayed_holder(exe: Path, ctl: Path):
                     assert ws.call("workspace.recover_sessions", {"session_id": 71})["ok"]
                     # Keep the holder paused across a retry. The daemon must
                     # continue to serve unrelated clients during its handshake.
+                    def cpu_seconds():
+                        ticks = Path(f"/proc/{proc.pid}/stat").read_text().split()[13:15]
+                        return sum(map(int, ticks)) / os.sysconf("SC_CLK_TCK")
+                    cpu_before = cpu_seconds()
                     until = time.monotonic() + 0.9
                     while time.monotonic() < until:
                         assert ws.call("workspace.get", timeout=0.4)["ok"]
                         time.sleep(0.05)
+                    consumed = cpu_seconds() - cpu_before
+                    assert consumed < .35, f"busy-polling during holder handshake: {consumed:.2f}s CPU"
                     holder.send_signal(signal.SIGCONT)
                     terms = wait_until(listing)
                     assert len(terms) == 1 and int(terms[0]["session_id"]) == 71
                     assert terms[0]["alive"]
+                    assert terms[0]["created_at_ms"] == created
+                    assert terms[0]["external_session_id"] == "codex-ext-202"
                     assert holder.poll() is None and path.stat().st_ino == inode
                     st = recovery()
                     assert st["pending"] == [] and st["failed"] == [], st

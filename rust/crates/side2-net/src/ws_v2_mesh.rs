@@ -25,14 +25,13 @@ use side2_core::{
 use side2_crypto::{short_fingerprint, MeshInvite, PeerPinRecord};
 use side2_proto::{
     encode, encode_stream_s2f2_frame, valid_utf8, AgentRpc, AgentState, AgentStatusList, BufferId,
-    ClientNegotiate, ErrorCode, FleetPeerInfo, FleetPeerState, FleetPeerUpdated,
-    Generation, Hello, ImageFetch, ImageUpload, KeepSpec, Label, Message, Packet, PaneKind, Problem,
-    PromptV2Answer, RequestId, SessionId, SpaceCreate, SpaceDelete, SpaceId, SpaceSelect,
-    SpaceUpdate, SpaceUpdateIfRevision, SplitNode, TabAddShellIfRevision, TabClose,
-    TabCloseIfRevision, TabCreate, TabId, TabReorder, TabSelect, TabUpdate, TabUpdateIfRevision,
-    TerminalAttach, TerminalBlocksRead, TerminalClearFlags, TerminalClose, TerminalCreate,
-    TerminalDetach, TerminalInputBytes, TerminalKeyEvent, TerminalList, TerminalPaste,
-    TerminalRename, TerminalResize, TerminalScrollbackRead, TerminalSendSignal,
+    ClientNegotiate, ErrorCode, FleetPeerInfo, FleetPeerState, FleetPeerUpdated, Generation, Hello,
+    ImageFetch, ImageUpload, KeepSpec, Label, Message, Packet, PaneKind, Problem, PromptV2Answer,
+    RequestId, SessionId, SpaceCreate, SpaceDelete, SpaceId, SpaceSelect, SpaceUpdate,
+    SpaceUpdateIfRevision, SplitNode, TabAddShellIfRevision, TabCloseIfRevision, TabCreate, TabId,
+    TabReorder, TabSelect, TabUpdate, TabUpdateIfRevision, TerminalAttach, TerminalBlocksRead,
+    TerminalClearFlags, TerminalClose, TerminalCreate, TerminalDetach, TerminalInputBytes,
+    TerminalList, TerminalPaste, TerminalRename, TerminalScrollbackRead, TerminalSendSignal,
     TerminalSessionRegister, TranscriptFind, TranscriptTail, TranscriptUnwatch, TranscriptWatch,
     WireBytes, WorkspaceGet, LIFECYCLE_SERVER_REVISION, WIRE_CAP_AGENT_V1,
     WIRE_CAP_LIFECYCLE_EVENTS, WIRE_CAP_PROMPT_V2, WIRE_CAP_TAB_UPDATE_IF_REVISION,
@@ -51,12 +50,18 @@ use crate::unix_io::signal_eventfd;
 use crate::ws_v2::{
     build_prompt_v2_answer_from_ws, json_err_response, json_ok_response, json_prompt_result_v2,
     json_prompt_v2, json_space, json_tab, json_terminal_frame, json_terminal_summary,
-    json_workspace, map_problem_code, parse_signal_field, parse_strict_base64, parse_ws_key,
-    parse_ws_mods, serialize_ws_event, PendingRemoteAttach, PendingRemoteTranscript,
-    RemoteAttachedTerm,
+    json_workspace, map_problem_code, parse_signal_field, parse_strict_base64, serialize_ws_event,
+    PendingRemoteAttach, PendingRemoteTranscript, RemoteAttachedTerm,
 };
+use crate::ws_v2_dispatch::{lookup_param, parse_labels, tab_edit};
 
 pub(crate) enum PendingFleetRpc {
+    Mcp {
+        owner: u64,
+        rid: RequestId,
+        rpc_id: Value,
+        host: String,
+    },
     WsV2 {
         cfd: RawFd,
         client_id: u64,
@@ -257,23 +262,6 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
-}
-
-fn lookup_param<'a>(req: &'a Value, key: &str) -> Option<&'a Value> {
-    if let Some(v) = req.get(key) {
-        return Some(v);
-    }
-    if let Some(p) = req.get("payload").and_then(|v| v.as_object()) {
-        if let Some(v) = p.get(key) {
-            return Some(v);
-        }
-    }
-    if let Some(p) = req.get("params").and_then(|v| v.as_object()) {
-        if let Some(v) = p.get(key) {
-            return Some(v);
-        }
-    }
-    None
 }
 
 fn p_str(req: &Value, key: &str) -> Result<String, Problem> {
@@ -949,6 +937,7 @@ impl DaemonServer {
                             );
                             self.send_remote_frame_to_ws(cfd, client_id, peer_id, &attached, &frame);
                         } else {
+                            self.ws_v2.detach_remote_term(cfd, peer_id, pending.sid);
                             self.ws_v2.send_client_json_if_id(
                                 &self.ep,
                                 cfd,
@@ -959,7 +948,15 @@ impl DaemonServer {
                         return;
                     }
                 }
-                if let Some(att) = self.ws_v2.get_remote_attached(cfd, peer_id, frame.session_id) {
+                // A late reply from a cancelled attach must not become a push
+                // on the replacement stream.
+                if req_id_num != 0 {
+                    return;
+                }
+                if let Some(att) = self
+                    .ws_v2
+                    .get_remote_attached(cfd, peer_id, frame.session_id)
+                {
                     if att.snapshot_request == 0 {
                         self.send_remote_frame_to_ws(cfd, client_id, peer_id, &att, &frame);
                     }
@@ -969,6 +966,7 @@ impl DaemonServer {
                 if let Some((pending, _)) =
                     self.ws_v2.take_pending_remote_attach(cfd, peer_id, req_id_num)
                 {
+                    self.ws_v2.detach_remote_term(cfd, peer_id, pending.sid);
                     let code = map_problem_code(&Problem::new(err.code, err.message.clone()));
                     self.ws_v2.send_client_json_if_id(
                         &self.ep,
@@ -986,13 +984,16 @@ impl DaemonServer {
             | Message::PromptV2Opened(_)
             | Message::PromptV2Result(_) => {
                 let _ = peer_cookie;
-                if self
-                    .ws_v2
-                    .client_may_see_peer_event(cfd, client_id, &pkt.message, peer_id)
+                let Some((id, caller)) = self.ws_v2.client_info(cfd) else {
+                    return;
+                };
+                if id == client_id
+                    && crate::ws_v2::event_allowed(&caller, &pkt.message, peer_id, None)
                 {
-                    if let Some(ev) =
+                    if let Some(mut ev) =
                         serialize_ws_event(&pkt.message, 0, self.ws_v2.epoch, peer_id)
                     {
+                        crate::ws_v2::filter_event_workspace(&mut ev, &pkt.message, &caller);
                         self.ws_v2
                             .send_client_json_if_id(&self.ep, cfd, client_id, &ev);
                     }
@@ -1027,6 +1028,50 @@ impl DaemonServer {
 
     fn finish_fleet_rpc(&mut self, pending: PendingFleetRpc, reply: Result<Packet, Problem>) {
         match pending {
+            PendingFleetRpc::Mcp {
+                owner,
+                rid,
+                rpc_id,
+                host,
+            } => {
+                let Some(fd) = self.find_ipc_client_by_cookie(owner) else {
+                    return;
+                };
+                let parsed = reply.and_then(|packet| match packet.message {
+                    Message::McpResponse(m) => serde_json::from_str::<Value>(&m.json)
+                        .map_err(|_| Problem::io("invalid peer MCP response")),
+                    Message::ErrorResponse(e) => Err(Problem::new(e.code, e.message)),
+                    _ => Err(Problem::io("unexpected peer MCP response")),
+                });
+                let response = match parsed {
+                    Ok(mut doc) if doc.is_object() => {
+                        doc["id"] = rpc_id;
+                        if doc["result"]["structuredContent"].is_object() {
+                            let result = &mut doc["result"];
+                            result["structuredContent"]["host"] = json!(host);
+                            if result["content"][0]["type"] == "text" {
+                                result["content"][0]["text"] =
+                                    json!(result["structuredContent"].to_string());
+                            }
+                        }
+                        side2_proto::McpResponse {
+                            json: doc.to_string(),
+                        }
+                    }
+                    _ => crate::mcp::mcp_tool_error(
+                        &rpc_id,
+                        &parsed
+                            .err()
+                            .unwrap_or_else(|| Problem::io("invalid peer response")),
+                    ),
+                };
+                if let Ok(raw) = encode(&Packet {
+                    request_id: rid,
+                    message: Message::McpResponse(response),
+                }) {
+                    self.enqueue_to(fd, std::rc::Rc::new(raw));
+                }
+            }
             PendingFleetRpc::WsV2 {
                 cfd,
                 client_id,
@@ -1115,9 +1160,20 @@ impl DaemonServer {
                         v["host"] = json!(target_host);
                         Ok(v)
                     }
-                    ("space.delete" | "tab.close" | "terminal.input" | "terminal.key" | "terminal.paste" | "terminal.resize" | "terminal.close" | "terminal.signal" | "terminal.clear_flags" | "terminal.rename" | "terminal.register_session", Message::Ack(_)) => {
-                        Ok(extra.unwrap_or_else(|| json!({"ok": true, "host": target_host})))
-                    }
+                    (
+                        "space.delete"
+                        | "tab.close"
+                        | "terminal.input"
+                        | "terminal.key"
+                        | "terminal.paste"
+                        | "terminal.resize"
+                        | "terminal.close"
+                        | "terminal.signal"
+                        | "terminal.clear_flags"
+                        | "terminal.rename"
+                        | "terminal.register_session",
+                        Message::Ack(_),
+                    ) => Ok(extra.unwrap_or_else(|| json!({"ok": true, "host": target_host}))),
                     ("space.select", Message::WorkspaceState(_) | Message::Ack(_)) => {
                         Ok(extra.unwrap_or_else(|| json!({"ok": true, "host": target_host})))
                     }
@@ -1829,8 +1885,8 @@ impl DaemonServer {
             host: target_host.to_string(),
             scopes: caller.scopes,
             expires_at_ms: caller.expires_at_ms,
-            spaces: caller.allowed_space_ids.iter().copied().collect(),
-            sessions: caller.allowed_session_ids.iter().copied().collect(),
+            spaces: caller.allowed_space_ids.clone(),
+            sessions: caller.allowed_session_ids.clone(),
             request: req.to_string(),
         };
         let method = req
@@ -1930,22 +1986,19 @@ impl DaemonServer {
                 let has_rows = lookup_param(req, "rows").is_some_and(|v| !v.is_null());
                 let sizing_policy = p_str_def(req, "sizing_policy", "");
                 let want_resize = has_cols && has_rows && sizing_policy == "follow-active";
-                let (cols, rows) = if want_resize {
+                let resize = if want_resize {
                     if !has_scopes(caller, Scope::TERM_WRITE) {
                         return Err(Problem::invalid(
                             "permission_denied: missing scope [term:write] for resize in terminal.attach",
                         ));
                     }
-                    (
-                        p_u64(req, "cols")?.clamp(1, 1000) as u16,
-                        p_u64(req, "rows")?.clamp(1, 500) as u16,
-                    )
+                    Some(crate::ws_v2_dispatch::terminal_resize(req, sid)?)
                 } else {
-                    (0, 0)
+                    None
                 };
                 let pcookie = self.ensure_ws_peer_binding(cfd, client_id, target_host)?;
                 let att_rid = self.ws_v2.next_peer_req_id(cfd, target_host);
-                self.ws_v2.record_remote_attach(
+                let superseded = self.ws_v2.record_remote_attach(
                     cfd,
                     target_host,
                     sid,
@@ -1959,20 +2012,25 @@ impl DaemonServer {
                         deadline_ms: steady_now_ms().saturating_add(4000),
                         req_id: req_id.clone(),
                     },
-                );
-                if want_resize {
+                )?;
+                if let Some(old) = superseded {
+                    self.ws_v2.send_client_json(
+                        &self.ep,
+                        cfd,
+                        &json_err_response(
+                            &old.req_id,
+                            "cancelled",
+                            "superseded by another attach",
+                        ),
+                    );
+                }
+                if let Some(resize) = resize {
                     self.fleet.forward_from_client(
                         &self.ep,
                         pcookie,
                         Packet {
                             request_id: RequestId(0),
-                            message: Message::TerminalResize(TerminalResize {
-                                session_id: sid,
-                                cols,
-                                rows,
-                                cell_w_px: 0,
-                                cell_h_px: 0,
-                            }),
+                            message: Message::TerminalResize(resize),
                         },
                     );
                 }
@@ -2405,613 +2463,535 @@ impl DaemonServer {
         // Standard request-response RPCs via fleet.call_peer.
         let mut watch_peer = false;
         let mut audit_target = method.to_string();
-        let build: Result<(Message, Option<Value>), Problem> = (|| {
-            match method {
-                "workspace.get" => Ok((Message::WorkspaceGet(WorkspaceGet {}), None)),
-                "terminal.list" => {
-                    watch_peer = caller.auth_kind == "uds_peercred" && !caller.resource_scoped();
-                    if watch_peer {
-                        let _ = self.ensure_ws_peer_binding(cfd, client_id, target_host);
-                    }
-                    Ok((Message::TerminalList(TerminalList {}), None))
+        let build: Result<(Message, Option<Value>), Problem> = (|| match method {
+            "workspace.get" => Ok((Message::WorkspaceGet(WorkspaceGet {}), None)),
+            "terminal.list" => {
+                watch_peer = caller.auth_kind == "uds_peercred" && !caller.resource_scoped();
+                if watch_peer {
+                    let _ = self.ensure_ws_peer_binding(cfd, client_id, target_host);
                 }
-                "terminal.create" => {
-                    if !caller.allowed_session_ids.is_empty() {
-                        return Err(Problem::invalid(
-                            "permission_denied: session-constrained token cannot create terminals",
-                        ));
-                    }
-                    let cols = p_u64_def(req, "cols", 80).clamp(1, 1000) as u16;
-                    let rows = p_u64_def(req, "rows", 24).clamp(1, 500) as u16;
-                    let cwd = p_str_def(req, "cwd", "");
-                    let argv = lookup_param(req, "argv")
-                        .and_then(|v| v.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|el| el.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    audit_target = "terminal:new".into();
-                    Ok((
-                        Message::TerminalCreate(TerminalCreate {
-                            cols,
-                            rows,
-                            cwd,
-                            argv,
-                        }),
-                        None,
-                    ))
+                Ok((Message::TerminalList(TerminalList {}), None))
+            }
+            "terminal.create" => {
+                if !caller.allowed_session_ids.is_empty() {
+                    return Err(Problem::invalid(
+                        "permission_denied: session-constrained token cannot create terminals",
+                    ));
                 }
-                "terminal.input" => {
-                    let sid = SessionId(p_u64(req, "session_id")?);
-                    enforce_resource(caller, target_host, None, Some(sid.0))?;
-                    let data = crate::ws_v2_dispatch::terminal_input_data(req)?;
-                    audit_target = format!("session:{}", sid.0);
-                    Ok((
-                        Message::TerminalInputBytes(TerminalInputBytes {
-                            session_id: sid,
-                            bytes: WireBytes(data.into_bytes()),
-                        }),
-                        Some(json!({"session_id": sid.0.to_string(), "host": target_host, "ok": true})),
-                    ))
-                }
-                "terminal.key" => {
-                    let sid = SessionId(p_u64(req, "session_id")?);
-                    enforce_resource(caller, target_host, None, Some(sid.0))?;
-                    let action = p_u64_def(req, "action", 1) as u8;
-                    let mods = parse_ws_mods(lookup_param(req, "mods"))?;
-                    let mut utf8 = p_str_def(req, "utf8", "");
-                    let key = match lookup_param(req, "key") {
-                        None | Some(Value::Null) => 0u32,
-                        Some(v) if v.is_u64() => v.as_u64().unwrap() as u32,
-                        Some(Value::String(s)) => {
-                            if let Ok((k, u)) = parse_ws_key(s, (mods & 1) != 0) {
-                                if utf8.is_empty() {
-                                    utf8 = u;
-                                }
-                                k
-                            } else if let Ok(n) = s.parse::<u32>() {
-                                n
-                            } else {
-                                return Err(Problem::invalid(format!("unknown key: {s}")));
-                            }
-                        }
-                        _ => return Err(Problem::invalid("invalid key field")),
-                    };
-                    Ok((
-                        Message::TerminalKeyEvent(TerminalKeyEvent {
-                            session_id: sid,
-                            key,
-                            action,
-                            mods,
-                            utf8: WireBytes(utf8.into_bytes()),
-                        }),
-                        Some(json!({"session_id": sid.0.to_string(), "host": target_host, "ok": true})),
-                    ))
-                }
-                "terminal.paste" => {
-                    let sid = SessionId(p_u64(req, "session_id")?);
-                    enforce_resource(caller, target_host, None, Some(sid.0))?;
-                    let text = p_str(req, "text")?;
-                    Ok((
-                        Message::TerminalPaste(TerminalPaste {
-                            session_id: sid,
-                            utf8: WireBytes(text.into_bytes()),
-                        }),
-                        Some(json!({"session_id": sid.0.to_string(), "host": target_host, "ok": true})),
-                    ))
-                }
-                "terminal.resize" => {
-                    let sid = SessionId(p_u64(req, "session_id")?);
-                    enforce_resource(caller, target_host, None, Some(sid.0))?;
-                    let cols = p_u64(req, "cols")?.clamp(1, 1000) as u16;
-                    let rows = p_u64(req, "rows")?.clamp(1, 500) as u16;
-                    Ok((
-                        Message::TerminalResize(TerminalResize {
-                            session_id: sid,
-                            cols,
-                            rows,
-                            cell_w_px: p_u64_def(req, "cell_w_px", 0) as u16,
-                            cell_h_px: p_u64_def(req, "cell_h_px", 0) as u16,
-                        }),
-                        Some(json!({"session_id": sid.0.to_string(), "host": target_host, "cols": cols, "rows": rows})),
-                    ))
-                }
-                "terminal.close" => {
-                    let sid = SessionId(p_u64(req, "session_id")?);
-                    enforce_resource(caller, target_host, None, Some(sid.0))?;
-                    let sig = parse_signal_field(req, Some(libc::SIGHUP))?;
-                    Ok((
-                        Message::TerminalClose(TerminalClose {
-                            session_id: sid,
-                            signal: sig,
-                        }),
-                        Some(json!({"session_id": sid.0.to_string(), "host": target_host, "closed": true})),
-                    ))
-                }
-                "terminal.signal" => {
-                    let sid = SessionId(p_u64(req, "session_id")?);
-                    enforce_resource(caller, target_host, None, Some(sid.0))?;
-                    let sig = parse_signal_field(req, None)?;
-                    Ok((
-                        Message::TerminalSendSignal(TerminalSendSignal {
-                            session_id: sid,
-                            signal: sig,
-                        }),
-                        Some(json!({"session_id": sid.0.to_string(), "host": target_host, "signal": sig})),
-                    ))
-                }
-                "terminal.clear_flags" => {
-                    let sid = SessionId(p_u64(req, "session_id")?);
-                    enforce_resource(caller, target_host, None, Some(sid.0))?;
-                    Ok((
-                        Message::TerminalClearFlags(TerminalClearFlags { session_id: sid }),
-                        Some(json!({"session_id": sid.0.to_string(), "host": target_host, "ok": true})),
-                    ))
-                }
-                "terminal.rename" => {
-                    let sid = SessionId(p_u64(req, "session_id")?);
-                    enforce_resource(caller, target_host, None, Some(sid.0))?;
-                    let name = p_str(req, "name")?;
-                    Ok((
-                        Message::TerminalRename(TerminalRename {
-                            session_id: sid,
-                            name: name.clone(),
-                        }),
-                        Some(json!({"session_id": sid.0.to_string(), "host": target_host, "name": name})),
-                    ))
-                }
-                "terminal.scrollback" => {
-                    let sid = SessionId(p_u64(req, "session_id")?);
-                    enforce_resource(caller, target_host, None, Some(sid.0))?;
-                    let start_row = p_u64_def(req, "start_row", 0) as u32;
-                    Ok((
-                        Message::TerminalScrollbackRead(TerminalScrollbackRead {
-                            session_id: sid,
-                            start_row,
-                            max_rows: p_u64_def(req, "max_rows", 200) as u32,
-                        }),
-                        Some(json!(start_row)),
-                    ))
-                }
-                "terminal.blocks" => {
-                    let sid = SessionId(p_u64(req, "session_id")?);
-                    enforce_resource(caller, target_host, None, Some(sid.0))?;
-                    Ok((
-                        Message::TerminalBlocksRead(TerminalBlocksRead {
-                            session_id: sid,
-                            max_blocks: p_u64_def(req, "max_blocks", 16) as u32,
-                        }),
-                        None,
-                    ))
-                }
-                "terminal.register_session" => {
-                    let sid = SessionId(p_u64(req, "session_id")?);
-                    enforce_resource(caller, target_host, None, Some(sid.0))?;
-                    Ok((
-                        Message::TerminalSessionRegister(TerminalSessionRegister {
-                            session_id: sid,
-                            harness: p_str(req, "harness")?,
-                            external_session_id: p_str(req, "external_session_id")?,
-                            cwd: p_str_def(req, "cwd", ""),
-                        }),
-                        Some(json!({"session_id": sid.0.to_string(), "host": target_host, "ok": true})),
-                    ))
-                }
-                "space.create" => Ok((
-                    Message::SpaceCreate(SpaceCreate {
-                        name: p_str(req, "name")?,
-                        cwd: p_str_def(req, "cwd", ""),
-                        labels: Vec::new(),
-                        meta_json: p_str_def(req, "meta_json", ""),
+                let cols = p_u64_def(req, "cols", 80).clamp(1, 1000) as u16;
+                let rows = p_u64_def(req, "rows", 24).clamp(1, 500) as u16;
+                let cwd = p_str_def(req, "cwd", "");
+                let argv = lookup_param(req, "argv")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|el| el.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                audit_target = "terminal:new".into();
+                Ok((
+                    Message::TerminalCreate(TerminalCreate {
+                        cols,
+                        rows,
+                        cwd,
+                        argv,
                     }),
                     None,
-                )),
-                "space.rename" => {
-                    let sp_id = SpaceId(p_u64(req, "space_id")?);
-                    enforce_resource(caller, target_host, Some(sp_id.0), None)?;
-                    let name = p_str(req, "name")?;
-                    let ws = self
-                        .fleet
-                        .peer_workspace(target_host)
-                        .ok_or_else(|| Problem::missing("unknown fleet peer"))?;
-                    let existing = ws
-                        .spaces
-                        .iter()
-                        .find(|s| s.space_id == sp_id)
-                        .ok_or_else(|| Problem::missing("unknown space"))?;
-                    let upd = SpaceUpdate {
-                        space_id: sp_id,
-                        name,
-                        cwd: existing.cwd.clone(),
-                        active_tab_id: existing.active_tab_id,
-                        labels: existing.labels.clone(),
-                        meta_json: existing.meta_json.clone(),
-                    };
+                ))
+            }
+            "terminal.input" => {
+                let sid = SessionId(p_u64(req, "session_id")?);
+                enforce_resource(caller, target_host, None, Some(sid.0))?;
+                let data = crate::ws_v2_dispatch::terminal_input_data(req)?;
+                audit_target = format!("session:{}", sid.0);
+                Ok((
+                    Message::TerminalInputBytes(TerminalInputBytes {
+                        session_id: sid,
+                        bytes: WireBytes(data.into_bytes()),
+                    }),
+                    Some(json!({"session_id": sid.0.to_string(), "host": target_host, "ok": true})),
+                ))
+            }
+            "terminal.key" => {
+                let sid = SessionId(p_u64(req, "session_id")?);
+                enforce_resource(caller, target_host, None, Some(sid.0))?;
+                Ok((
+                    Message::TerminalKeyEvent(crate::ws_v2_dispatch::terminal_key(req, sid)?),
+                    Some(json!({"session_id": sid.0.to_string(), "host": target_host, "ok": true})),
+                ))
+            }
+            "terminal.paste" => {
+                let sid = SessionId(p_u64(req, "session_id")?);
+                enforce_resource(caller, target_host, None, Some(sid.0))?;
+                let text = crate::ws_v2_dispatch::terminal_paste(req)?;
+                Ok((
+                    Message::TerminalPaste(TerminalPaste {
+                        session_id: sid,
+                        utf8: WireBytes(text.into_bytes()),
+                    }),
+                    Some(json!({"session_id": sid.0.to_string(), "host": target_host, "ok": true})),
+                ))
+            }
+            "terminal.resize" => {
+                let sid = SessionId(p_u64(req, "session_id")?);
+                enforce_resource(caller, target_host, None, Some(sid.0))?;
+                let resize = crate::ws_v2_dispatch::terminal_resize(req, sid)?;
+                let (cols, rows) = (resize.cols, resize.rows);
+                Ok((
+                    Message::TerminalResize(resize),
+                    Some(
+                        json!({"session_id": sid.0.to_string(), "host": target_host, "cols": cols, "rows": rows}),
+                    ),
+                ))
+            }
+            "terminal.close" => {
+                let sid = SessionId(p_u64(req, "session_id")?);
+                enforce_resource(caller, target_host, None, Some(sid.0))?;
+                let sig = parse_signal_field(req, Some(0))?;
+                Ok((
+                    Message::TerminalClose(TerminalClose {
+                        session_id: sid,
+                        signal: sig,
+                    }),
+                    Some(
+                        json!({"session_id": sid.0.to_string(), "host": target_host, "closed": true}),
+                    ),
+                ))
+            }
+            "terminal.signal" => {
+                let sid = SessionId(p_u64(req, "session_id")?);
+                enforce_resource(caller, target_host, None, Some(sid.0))?;
+                let sig = parse_signal_field(req, None)?;
+                Ok((
+                    Message::TerminalSendSignal(TerminalSendSignal {
+                        session_id: sid,
+                        signal: sig,
+                    }),
+                    Some(
+                        json!({"session_id": sid.0.to_string(), "host": target_host, "signal": sig}),
+                    ),
+                ))
+            }
+            "terminal.clear_flags" => {
+                let sid = SessionId(p_u64(req, "session_id")?);
+                enforce_resource(caller, target_host, None, Some(sid.0))?;
+                Ok((
+                    Message::TerminalClearFlags(TerminalClearFlags { session_id: sid }),
+                    Some(json!({"session_id": sid.0.to_string(), "host": target_host, "ok": true})),
+                ))
+            }
+            "terminal.rename" => {
+                let sid = SessionId(p_u64(req, "session_id")?);
+                enforce_resource(caller, target_host, None, Some(sid.0))?;
+                let name = p_str(req, "name")?;
+                Ok((
+                    Message::TerminalRename(TerminalRename {
+                        session_id: sid,
+                        name: name.clone(),
+                    }),
+                    Some(
+                        json!({"session_id": sid.0.to_string(), "host": target_host, "name": name}),
+                    ),
+                ))
+            }
+            "terminal.scrollback" => {
+                let sid = SessionId(p_u64(req, "session_id")?);
+                enforce_resource(caller, target_host, None, Some(sid.0))?;
+                let start_row = p_u64_def(req, "start_row", 0) as u32;
+                Ok((
+                    Message::TerminalScrollbackRead(TerminalScrollbackRead {
+                        session_id: sid,
+                        start_row,
+                        max_rows: p_u64_def(req, "max_rows", 200) as u32,
+                    }),
+                    Some(json!(start_row)),
+                ))
+            }
+            "terminal.blocks" => {
+                let sid = SessionId(p_u64(req, "session_id")?);
+                enforce_resource(caller, target_host, None, Some(sid.0))?;
+                Ok((
+                    Message::TerminalBlocksRead(TerminalBlocksRead {
+                        session_id: sid,
+                        max_blocks: p_u64_def(req, "max_blocks", 16) as u32,
+                    }),
+                    None,
+                ))
+            }
+            "terminal.register_session" => {
+                let sid = SessionId(p_u64(req, "session_id")?);
+                enforce_resource(caller, target_host, None, Some(sid.0))?;
+                Ok((
+                    Message::TerminalSessionRegister(TerminalSessionRegister {
+                        session_id: sid,
+                        harness: p_str(req, "harness")?,
+                        external_session_id: p_str(req, "external_session_id")?,
+                        cwd: p_str_def(req, "cwd", ""),
+                    }),
+                    Some(json!({"session_id": sid.0.to_string(), "host": target_host, "ok": true})),
+                ))
+            }
+            "space.create" if !caller.allowed_space_ids.is_empty() => Err(Problem::invalid(
+                "permission_denied: space-constrained token cannot create spaces",
+            )),
+            "space.create" => Ok((
+                Message::SpaceCreate(SpaceCreate {
+                    name: p_str(req, "name")?,
+                    cwd: p_str_def(req, "cwd", ""),
+                    labels: parse_labels(req),
+                    meta_json: p_str_def(req, "meta_json", ""),
+                }),
+                None,
+            )),
+            "space.rename" => {
+                let sp_id = SpaceId(p_u64(req, "space_id")?);
+                enforce_resource(caller, target_host, Some(sp_id.0), None)?;
+                let name = p_str(req, "name")?;
+                let ws = self
+                    .fleet
+                    .peer_workspace(target_host)
+                    .ok_or_else(|| Problem::missing("unknown fleet peer"))?;
+                let existing = ws
+                    .spaces
+                    .iter()
+                    .find(|s| s.space_id == sp_id)
+                    .ok_or_else(|| Problem::missing("unknown space"))?;
+                let upd = SpaceUpdate {
+                    space_id: sp_id,
+                    name,
+                    cwd: existing.cwd.clone(),
+                    active_tab_id: existing.active_tab_id,
+                    labels: existing.labels.clone(),
+                    meta_json: existing.meta_json.clone(),
+                };
+                Ok((
+                    Message::SpaceUpdateIfRevision(SpaceUpdateIfRevision {
+                        workspace_rev: ws.workspace_rev,
+                        update: upd,
+                    }),
+                    None,
+                ))
+            }
+            "space.update" => {
+                let sp_id = SpaceId(p_u64(req, "space_id")?);
+                enforce_resource(caller, target_host, Some(sp_id.0), None)?;
+                let upd = SpaceUpdate {
+                    space_id: sp_id,
+                    name: p_str_def(req, "name", ""),
+                    cwd: p_str_def(req, "cwd", ""),
+                    active_tab_id: TabId(p_u64_def(req, "active_tab_id", 0)),
+                    labels: parse_labels(req),
+                    meta_json: p_str_def(req, "meta_json", ""),
+                };
+                if let Some(rev) = lookup_param(req, "workspace_rev")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                {
                     Ok((
                         Message::SpaceUpdateIfRevision(SpaceUpdateIfRevision {
-                            workspace_rev: ws.workspace_rev,
+                            workspace_rev: rev,
                             update: upd,
                         }),
                         None,
                     ))
+                } else {
+                    Ok((Message::SpaceUpdate(upd), None))
                 }
-                "space.update" => {
-                    let sp_id = SpaceId(p_u64(req, "space_id")?);
-                    enforce_resource(caller, target_host, Some(sp_id.0), None)?;
-                    let upd = SpaceUpdate {
-                        space_id: sp_id,
-                        name: p_str_def(req, "name", ""),
-                        cwd: p_str_def(req, "cwd", ""),
-                        active_tab_id: TabId(p_u64_def(req, "active_tab_id", 0)),
-                        labels: Vec::new(),
-                        meta_json: p_str_def(req, "meta_json", ""),
-                    };
-                    if let Some(rev) = lookup_param(req, "workspace_rev")
-                        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-                    {
-                        Ok((
-                            Message::SpaceUpdateIfRevision(SpaceUpdateIfRevision {
-                                workspace_rev: rev,
-                                update: upd,
-                            }),
-                            None,
-                        ))
-                    } else {
-                        Ok((Message::SpaceUpdate(upd), None))
-                    }
-                }
-                "space.delete" => {
-                    let sp_id = SpaceId(p_u64(req, "space_id")?);
-                    enforce_resource(caller, target_host, Some(sp_id.0), None)?;
-                    Ok((
-                        Message::SpaceDelete(SpaceDelete { space_id: sp_id }),
-                        Some(json!({"space_id": sp_id.0.to_string(), "host": target_host, "deleted": true})),
-                    ))
-                }
-                "space.select" => {
-                    let sp_id = SpaceId(p_u64(req, "space_id")?);
-                    enforce_resource(caller, target_host, Some(sp_id.0), None)?;
-                    Ok((
-                        Message::SpaceSelect(SpaceSelect { space_id: sp_id }),
-                        Some(json!({"space_id": sp_id.0.to_string(), "host": target_host, "selected": true})),
-                    ))
-                }
-                "tab.create" => {
-                    let sp_id = SpaceId(p_u64(req, "space_id")?);
-                    enforce_resource(caller, target_host, Some(sp_id.0), None)?;
-                    audit_target = format!("space:{}", sp_id.0);
-                    let title = p_str_def(req, "title", "Shell");
-                    let mut labels = Vec::new();
-                    if let Some(arr) = lookup_param(req, "labels").and_then(|v| v.as_array()) {
-                        for el in arr {
-                            if let Some(o) = el.as_object() {
-                                labels.push(Label {
-                                    key: o.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                    value: o.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                });
-                            }
-                        }
-                    }
-                    let mut nodes = Vec::new();
-                    if let Some(arr) = lookup_param(req, "nodes").and_then(|v| v.as_array()) {
-                        for el in arr {
-                            let Some(o) = el.as_object() else {
-                                continue;
-                            };
-                            let is_split = o.get("is_split").and_then(|v| v.as_bool()).unwrap_or(false);
-                            let kind = match o.get("kind").and_then(|v| v.as_str()) {
-                                Some("editor") => PaneKind::Editor,
-                                Some("custom") => PaneKind::Custom,
-                                _ => PaneKind::Terminal,
-                            };
-                            let sid = SessionId(
-                                o.get("session_id")
-                                    .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-                                    .unwrap_or(0),
-                            );
-                            if !is_split && kind == PaneKind::Terminal && sid.0 != 0 {
-                                enforce_resource(caller, target_host, Some(sp_id.0), Some(sid.0))?;
-                            }
-                            let bid = BufferId(
-                                o.get("buffer_id")
-                                    .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-                                    .unwrap_or(0),
-                            );
-                            nodes.push(SplitNode {
-                                is_split,
-                                vertical: o.get("vertical").and_then(|v| v.as_bool()).unwrap_or(false),
-                                ratio_milli: o.get("ratio_milli").and_then(|v| v.as_u64()).unwrap_or(500) as u32,
-                                first: o.get("first").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                                second: o.get("second").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                                kind,
-                                session_id: sid,
-                                buffer_id: bid,
-                                pane_name: o.get("pane_name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                keep: KeepSpec::default(),
+            }
+            "space.delete" => {
+                let sp_id = SpaceId(p_u64(req, "space_id")?);
+                enforce_resource(caller, target_host, Some(sp_id.0), None)?;
+                Ok((
+                    Message::SpaceDelete(SpaceDelete { space_id: sp_id }),
+                    Some(
+                        json!({"space_id": sp_id.0.to_string(), "host": target_host, "deleted": true}),
+                    ),
+                ))
+            }
+            "space.select" => {
+                let sp_id = SpaceId(p_u64(req, "space_id")?);
+                enforce_resource(caller, target_host, Some(sp_id.0), None)?;
+                Ok((
+                    Message::SpaceSelect(SpaceSelect { space_id: sp_id }),
+                    Some(
+                        json!({"space_id": sp_id.0.to_string(), "host": target_host, "selected": true}),
+                    ),
+                ))
+            }
+            "tab.create" => {
+                let sp_id = SpaceId(p_u64(req, "space_id")?);
+                enforce_resource(caller, target_host, Some(sp_id.0), None)?;
+                audit_target = format!("space:{}", sp_id.0);
+                let title = p_str_def(req, "title", "Shell");
+                let mut labels = Vec::new();
+                if let Some(arr) = lookup_param(req, "labels").and_then(|v| v.as_array()) {
+                    for el in arr {
+                        if let Some(o) = el.as_object() {
+                            labels.push(Label {
+                                key: o
+                                    .get("key")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                value: o
+                                    .get("value")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
                             });
                         }
                     }
-                    if nodes.is_empty() {
-                        let sid = SessionId(p_u64_def(req, "session_id", 0));
-                        if sid.0 != 0 {
+                }
+                let mut nodes = Vec::new();
+                if let Some(arr) = lookup_param(req, "nodes").and_then(|v| v.as_array()) {
+                    for el in arr {
+                        let Some(o) = el.as_object() else {
+                            continue;
+                        };
+                        let is_split = o.get("is_split").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let kind = match o.get("kind").and_then(|v| v.as_str()) {
+                            Some("editor") => PaneKind::Editor,
+                            Some("custom") => PaneKind::Custom,
+                            _ => PaneKind::Terminal,
+                        };
+                        let sid = SessionId(
+                            o.get("session_id")
+                                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                                .unwrap_or(0),
+                        );
+                        if !is_split && kind == PaneKind::Terminal && sid.0 != 0 {
                             enforce_resource(caller, target_host, Some(sp_id.0), Some(sid.0))?;
                         }
+                        let bid = BufferId(
+                            o.get("buffer_id")
+                                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                                .unwrap_or(0),
+                        );
                         nodes.push(SplitNode {
-                            is_split: false,
-                            vertical: false,
-                            ratio_milli: 500,
-                            first: 0,
-                            second: 0,
-                            kind: PaneKind::Terminal,
+                            is_split,
+                            vertical: o.get("vertical").and_then(|v| v.as_bool()).unwrap_or(false),
+                            ratio_milli: o
+                                .get("ratio_milli")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(500) as u32,
+                            first: o.get("first").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                            second: o.get("second").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                            kind,
                             session_id: sid,
-                            buffer_id: Default::default(),
-                            pane_name: p_str_def(req, "pane_name", ""),
+                            buffer_id: bid,
+                            pane_name: o
+                                .get("pane_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
                             keep: KeepSpec::default(),
                         });
                     }
-                    Ok((
-                        Message::TabCreate(TabCreate {
-                            space_id: sp_id,
-                            title,
-                            pinned: p_bool_def(req, "pinned", false),
-                            nodes,
-                            labels,
-                            meta_json: p_str_def(req, "meta_json", ""),
-                        }),
-                        None,
-                    ))
                 }
-                "tab.update" => {
-                    let tab_id = TabId(p_u64(req, "tab_id")?);
-                    let rev_opt = lookup_param(req, "workspace_rev")
-                        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
-                    let nodes_param = lookup_param(req, "nodes").and_then(|v| v.as_array());
-                    let existing_tab = self
-                        .fleet
-                        .peer_workspace(target_host)
-                        .and_then(|ws| ws.tabs.iter().find(|t| t.tab_id == tab_id))
-                        .cloned();
-                    let active_leaf = p_u64_def(
-                        req,
-                        "active_leaf",
-                        existing_tab.as_ref().map(|t| t.active_leaf as u64).unwrap_or(0),
-                    ) as u32;
-                    let nodes = if let Some(arr) = nodes_param {
-                        if arr.is_empty() || arr.len() > 64 || (active_leaf as usize) >= arr.len() {
-                            return Err(Problem::invalid("invalid flat tab"));
-                        }
-                        let mut flat_tab = existing_tab.clone();
-                        if let Some(ft) = flat_tab.as_mut() {
-                            flatten_tab_nodes(ft);
-                        }
-                        let mut out = Vec::with_capacity(arr.len());
-                        for el in arr {
-                            let Some(o) = el.as_object() else {
-                                return Err(Problem::invalid("invalid node"));
-                            };
-                            if let Some(orig_v) = o.get("origin") {
-                                let idx = orig_v
-                                    .as_u64()
-                                    .or_else(|| orig_v.as_str()?.parse::<u64>().ok())
-                                    .ok_or_else(|| Problem::invalid("invalid shell origin"))?
-                                    as usize;
-                                let ft = flat_tab
-                                    .as_ref()
-                                    .ok_or_else(|| Problem::missing("unknown tab"))?;
-                                let leaf = ft
-                                    .nodes
-                                    .get(idx)
-                                    .ok_or_else(|| Problem::invalid("invalid shell origin"))?;
-                                out.push(leaf.clone());
-                            } else {
-                                let kind_s = o.get("kind").and_then(|v| v.as_str()).unwrap_or("terminal");
-                                let kind = if kind_s == "editor" {
-                                    PaneKind::Editor
-                                } else {
-                                    PaneKind::Terminal
-                                };
-                                let sid = o
-                                    .get("session_id")
-                                    .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-                                    .unwrap_or(0);
-                                let bid = o
-                                    .get("buffer_id")
-                                    .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-                                    .unwrap_or(0);
-                                out.push(SplitNode {
-                                    is_split: false,
-                                    vertical: false,
-                                    ratio_milli: 500,
-                                    first: 0,
-                                    second: 0,
-                                    kind,
-                                    session_id: SessionId(sid),
-                                    buffer_id: side2_proto::BufferId(bid),
-                                    pane_name: o
-                                        .get("pane_name")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    keep: KeepSpec::default(),
-                                });
-                            }
-                        }
-                        out
-                    } else {
-                        existing_tab.as_ref().map(|t| t.nodes.clone()).unwrap_or_default()
-                    };
-                    let title = lookup_param(req, "title")
-                        .and_then(|v| v.as_str())
-                        .map(String::from)
-                        .or_else(|| existing_tab.as_ref().map(|t| t.title.clone()))
-                        .unwrap_or_default();
-                    let pinned = lookup_param(req, "pinned")
-                        .and_then(|v| v.as_bool())
-                        .or_else(|| existing_tab.as_ref().map(|t| t.pinned))
-                        .unwrap_or(false);
-                    let labels = existing_tab
-                        .as_ref()
-                        .map(|t| t.labels.clone())
-                        .unwrap_or_default();
-                    let meta_json = lookup_param(req, "meta_json")
-                        .and_then(|v| v.as_str())
-                        .map(String::from)
-                        .or_else(|| existing_tab.as_ref().map(|t| t.meta_json.clone()))
-                        .unwrap_or_default();
-                    let upd = TabUpdate {
-                        tab_id,
+                if nodes.is_empty() {
+                    let sid = SessionId(p_u64_def(req, "session_id", 0));
+                    if sid.0 != 0 {
+                        enforce_resource(caller, target_host, Some(sp_id.0), Some(sid.0))?;
+                    }
+                    nodes.push(SplitNode {
+                        is_split: false,
+                        vertical: false,
+                        ratio_milli: 500,
+                        first: 0,
+                        second: 0,
+                        kind: PaneKind::Terminal,
+                        session_id: sid,
+                        buffer_id: Default::default(),
+                        pane_name: p_str_def(req, "pane_name", ""),
+                        keep: KeepSpec::default(),
+                    });
+                }
+                Ok((
+                    Message::TabCreate(TabCreate {
+                        space_id: sp_id,
                         title,
-                        pinned,
-                        active_leaf,
+                        pinned: p_bool_def(req, "pinned", false),
                         nodes,
                         labels,
-                        meta_json,
-                    };
-                    if let Some(rev) = rev_opt {
-                        Ok((
-                            Message::TabUpdateIfRevision(TabUpdateIfRevision {
-                                workspace_rev: rev,
-                                update: upd,
-                            }),
-                            None,
-                        ))
-                    } else {
-                        Ok((Message::TabUpdate(upd), None))
-                    }
-                }
-                "agent.list" => {
-                    if caller.auth_kind != "uds_peercred" || caller.resource_scoped() {
-                        return Err(Problem::invalid(
-                            "permission_denied: local desktop required",
-                        ));
-                    }
-                    Ok((Message::AgentStatusList(AgentStatusList {}), None))
-                }
-                "tab.reorder" => {
-                    let sp_id = SpaceId(p_u64(req, "space_id")?);
-                    enforce_resource(caller, target_host, Some(sp_id.0), None)?;
-                    let order = lookup_param(req, "tab_order")
-                        .and_then(|v| v.as_array())
-                        .ok_or_else(|| Problem::invalid("missing tab_order"))?
-                        .iter()
-                        .filter_map(|v| {
-                            v.as_u64()
-                                .or_else(|| v.as_str()?.parse::<u64>().ok())
-                                .map(TabId)
-                        })
-                        .collect();
-                    Ok((
-                        Message::TabReorder(TabReorder {
-                            space_id: sp_id,
-                            tab_order: order,
-                        }),
-                        Some(json!({"space_id": sp_id.0.to_string(), "host": target_host, "ok": true})),
-                    ))
-                }
-                "tab.close" => {
-                    let tab_id = TabId(p_u64(req, "tab_id")?);
-                    if let Some(rev) = lookup_param(req, "workspace_rev")
-                        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-                    {
-                        Ok((
-                            Message::TabCloseIfRevision(TabCloseIfRevision {
-                                workspace_rev: rev,
-                                tab_id,
-                            }),
-                            Some(json!({"tab_id": tab_id.0.to_string(), "host": target_host, "closed": true})),
-                        ))
-                    } else {
-                        Ok((
-                            Message::TabClose(TabClose { tab_id }),
-                            Some(json!({"tab_id": tab_id.0.to_string(), "host": target_host, "closed": true})),
-                        ))
-                    }
-                }
-                "tab.select" => {
-                    let sp_id = SpaceId(p_u64(req, "space_id")?);
-                    let tab_id = TabId(p_u64(req, "tab_id")?);
-                    enforce_resource(caller, target_host, Some(sp_id.0), None)?;
-                    Ok((
-                        Message::TabSelect(TabSelect {
-                            space_id: sp_id,
-                            tab_id,
-                        }),
-                        Some(json!({"space_id": sp_id.0.to_string(), "tab_id": tab_id.0.to_string(), "host": target_host, "selected": true})),
-                    ))
-                }
-                "prompt.list" => Ok((Message::PromptsV2Read(side2_proto::PromptsV2Read {}), None)),
-                "prompt.answer" => {
-                    let ans: PromptV2Answer = build_prompt_v2_answer_from_ws(req)?;
-                    Ok((Message::PromptV2Answer(ans), None))
-                }
-                "image.upload" => {
-                    let obj = req
-                        .as_object()
-                        .ok_or_else(|| Problem::invalid("invalid image upload"))?;
-                    for key in obj.keys() {
-                        if !matches!(
-                            key.as_str(),
-                            "id" | "type" | "host" | "session_id" | "mime_type" | "data_base64"
-                        ) {
-                            return Err(Problem::invalid("unexpected image upload field"));
-                        }
-                    }
-                    let sid = SessionId(p_u64(req, "session_id")?);
-                    if sid.0 == 0 {
-                        return Err(Problem::invalid("expected a canonical image destination"));
-                    }
-                    enforce_resource(caller, target_host, None, Some(sid.0))?;
-                    if p_str(req, "mime_type")? != "image/png" {
-                        return Err(Problem::invalid("expected image/png"));
-                    }
-                    let b64 = p_str(req, "data_base64")?;
-                    let png = parse_strict_base64(&b64)?;
-                    audit_target = format!("session:{}", sid.0);
-                    Ok((
-                        Message::ImageUpload(ImageUpload {
-                            session_id: sid,
-                            png: WireBytes(png),
-                        }),
-                        None,
-                    ))
-                }
-                "image.fetch" => {
-                    let path = p_str(req, "path")?;
-                    let cwd = p_str_def(req, "cwd", "");
-                    let max_bytes = p_u64_def(req, "max_bytes", 10 * 1024 * 1024) as u32;
-                    Ok((
-                        Message::ImageFetch(ImageFetch {
-                            path,
-                            cwd,
-                            max_bytes,
-                        }),
-                        None,
-                    ))
-                }
-                "transcript.find" => Ok((
-                    Message::TranscriptFind(TranscriptFind {
-                        session_id: SessionId(p_u64_def(req, "session_id", 0)),
-                        harness: p_str_def(req, "harness", ""),
-                        cwd: p_str_def(req, "cwd", ""),
-                        external_session_id: p_str_def(req, "external_session_id", ""),
+                        meta_json: p_str_def(req, "meta_json", ""),
                     }),
                     None,
-                )),
-                "transcript.tail" => Ok((
-                    Message::TranscriptTail(TranscriptTail {
-                        path: p_str(req, "path")?,
-                        offset: p_u64_def(req, "offset", 0),
-                        max_bytes: p_u64_def(req, "max_bytes", 65536) as u32,
-                    }),
-                    None,
-                )),
-                _ => Err(Problem::new(
-                    ErrorCode::Version,
-                    format!("unsupported remote method: {method}"),
-                )),
+                ))
             }
+            "tab.update" => {
+                let ws = self
+                    .fleet
+                    .peer_workspace(target_host)
+                    .ok_or_else(|| Problem::missing("unknown fleet workspace"))?;
+                let update = tab_edit(req, ws)?;
+                Ok((
+                    Message::TabUpdateIfRevision(TabUpdateIfRevision {
+                        workspace_rev: ws.workspace_rev,
+                        update,
+                    }),
+                    None,
+                ))
+            }
+            "agent.list" => {
+                if caller.auth_kind != "uds_peercred" || caller.resource_scoped() {
+                    return Err(Problem::invalid(
+                        "permission_denied: local desktop required",
+                    ));
+                }
+                Ok((Message::AgentStatusList(AgentStatusList {}), None))
+            }
+            "tab.reorder" => {
+                let sp_id = SpaceId(p_u64(req, "space_id")?);
+                enforce_resource(caller, target_host, Some(sp_id.0), None)?;
+                let order = lookup_param(req, "tab_order")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| Problem::invalid("missing tab_order"))?
+                    .iter()
+                    .filter_map(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str()?.parse::<u64>().ok())
+                            .map(TabId)
+                    })
+                    .collect();
+                Ok((
+                    Message::TabReorder(TabReorder {
+                        space_id: sp_id,
+                        tab_order: order,
+                    }),
+                    Some(json!({"space_id": sp_id.0.to_string(), "host": target_host, "ok": true})),
+                ))
+            }
+            "tab.close" => {
+                let tab_id = TabId(p_u64(req, "tab_id")?);
+                let ws = self
+                    .fleet
+                    .peer_workspace(target_host)
+                    .ok_or_else(|| Problem::missing("unknown fleet workspace"))?;
+                let tab = ws
+                    .tabs
+                    .iter()
+                    .find(|t| t.tab_id == tab_id)
+                    .ok_or_else(|| Problem::missing("unknown tab"))?;
+                enforce_resource(caller, target_host, Some(tab.space_id.0), None)?;
+                let rev = if lookup_param(req, "workspace_rev").is_some() {
+                    p_u64(req, "workspace_rev")?
+                } else {
+                    ws.workspace_rev
+                };
+                if caller.resource_scoped() && rev != ws.workspace_rev {
+                    return Err(Problem::new(
+                        ErrorCode::RevisionConflict,
+                        "workspace changed",
+                    ));
+                }
+                Ok((
+                    Message::TabCloseIfRevision(TabCloseIfRevision {
+                        workspace_rev: rev,
+                        tab_id,
+                    }),
+                    Some(
+                        json!({"tab_id": tab_id.0.to_string(), "host": target_host, "closed": true}),
+                    ),
+                ))
+            }
+            "tab.select" => {
+                let sp_id = SpaceId(p_u64(req, "space_id")?);
+                let tab_id = TabId(p_u64(req, "tab_id")?);
+                enforce_resource(caller, target_host, Some(sp_id.0), None)?;
+                Ok((
+                    Message::TabSelect(TabSelect {
+                        space_id: sp_id,
+                        tab_id,
+                    }),
+                    Some(
+                        json!({"space_id": sp_id.0.to_string(), "tab_id": tab_id.0.to_string(), "host": target_host, "selected": true}),
+                    ),
+                ))
+            }
+            "prompt.list" => Ok((Message::PromptsV2Read(side2_proto::PromptsV2Read {}), None)),
+            "prompt.answer" => {
+                let ans: PromptV2Answer = build_prompt_v2_answer_from_ws(req)?;
+                if caller.resource_scoped() {
+                    let prompt = self
+                        .fleet
+                        .peer_prompts_v2(target_host)
+                        .into_iter()
+                        .find(|p| {
+                            p.prompt_id == ans.prompt_id && p.prompt_epoch == ans.prompt_epoch
+                        })
+                        .filter(|p| p.session_id.0 != 0)
+                        .ok_or_else(|| {
+                            Problem::invalid("permission_denied: unknown peer prompt owner")
+                        })?;
+                    enforce_resource(caller, target_host, None, Some(prompt.session_id.0))?;
+                }
+                Ok((Message::PromptV2Answer(ans), None))
+            }
+            "image.upload" => {
+                let obj = req
+                    .as_object()
+                    .ok_or_else(|| Problem::invalid("invalid image upload"))?;
+                for key in obj.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "id" | "type" | "host" | "session_id" | "mime_type" | "data_base64"
+                    ) {
+                        return Err(Problem::invalid("unexpected image upload field"));
+                    }
+                }
+                let sid = SessionId(p_u64(req, "session_id")?);
+                if sid.0 == 0 {
+                    return Err(Problem::invalid("expected a canonical image destination"));
+                }
+                enforce_resource(caller, target_host, None, Some(sid.0))?;
+                if p_str(req, "mime_type")? != "image/png" {
+                    return Err(Problem::invalid("expected image/png"));
+                }
+                let b64 = p_str(req, "data_base64")?;
+                let png = parse_strict_base64(&b64)?;
+                audit_target = format!("session:{}", sid.0);
+                Ok((
+                    Message::ImageUpload(ImageUpload {
+                        session_id: sid,
+                        png: WireBytes(png),
+                    }),
+                    None,
+                ))
+            }
+            "image.fetch" => {
+                let path = p_str(req, "path")?;
+                let cwd = p_str_def(req, "cwd", "");
+                let max_bytes = p_u64_def(req, "max_bytes", 10 * 1024 * 1024) as u32;
+                Ok((
+                    Message::ImageFetch(ImageFetch {
+                        path,
+                        cwd,
+                        max_bytes,
+                    }),
+                    None,
+                ))
+            }
+            "transcript.find" => Ok((
+                Message::TranscriptFind(TranscriptFind {
+                    session_id: SessionId(p_u64_def(req, "session_id", 0)),
+                    harness: p_str_def(req, "harness", ""),
+                    cwd: p_str_def(req, "cwd", ""),
+                    external_session_id: p_str_def(req, "external_session_id", ""),
+                }),
+                None,
+            )),
+            "transcript.tail" => Ok((
+                Message::TranscriptTail(TranscriptTail {
+                    path: p_str(req, "path")?,
+                    offset: p_u64_def(req, "offset", 0),
+                    max_bytes: p_u64_def(req, "max_bytes", 65536) as u32,
+                }),
+                None,
+            )),
+            _ => Err(Problem::new(
+                ErrorCode::Version,
+                format!("unsupported remote method: {method}"),
+            )),
         })();
 
         let (msg, extra) = match build {
@@ -3173,7 +3153,9 @@ impl DaemonServer {
                     .and_then(|v| v.as_array())
                     .map(|a| {
                         a.iter()
-                            .filter_map(|el| el.as_str().filter(|s| !s.is_empty()).map(String::from))
+                            .filter_map(|el| {
+                                el.as_str().filter(|s| !s.is_empty()).map(String::from)
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -3738,11 +3720,14 @@ impl DaemonServer {
         let cancel_worker = cancel.clone();
         let (tx, rx) = mpsc::channel();
         let wakeup = self.wakeup_efd_raw();
-        thread::spawn(move || {
-            let res = work(cancel_worker);
-            let _ = tx.send(res);
-            signal_eventfd(wakeup);
-        });
+        thread::Builder::new()
+            .name("mesh-io".into())
+            .spawn(move || {
+                let res = work(cancel_worker);
+                let _ = tx.send(res);
+                signal_eventfd(wakeup);
+            })
+            .map_err(|e| Problem::io(format!("mesh worker: {e}")))?;
         self.mesh_call = Some(MeshAsyncCall {
             cfd,
             client_id,

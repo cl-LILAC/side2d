@@ -14,8 +14,8 @@ use rustix::event::epoll;
 use side2_core::{direct_agent, lock_file, private_directory, probe_foreground_agent, self_exe_path};
 use side2_proto::{
     decode, encode, payload_size, Ack, AgentReport, AgentState, AgentStatusUpdate, AgentSubmit,
-    DaemonId, ErrorCode, ErrorResponse, Generation, Message, Packet, Problem, RequestId,
-    ScrollbackRows, ServerCapabilities, SessionId, TerminalAttach, TerminalBlocks,
+    AgentTurnReport, DaemonId, ErrorCode, ErrorResponse, Generation, Message, Packet, Problem,
+    RequestId, ScrollbackRows, ServerCapabilities, SessionId, TerminalAttach, TerminalBlocks,
     TerminalBlocksRead, TerminalClose, TerminalCreate, TerminalExited, TerminalFrame,
     TerminalInputBytes, TerminalKeyEvent, TerminalList, TerminalListing, TerminalPaste,
     TerminalResize, TerminalScrollbackRead, TerminalSessionRegister, TerminalSignal,
@@ -444,14 +444,12 @@ impl HolderServer {
                     self.arm_pty();
                     Message::Ack(Ack {})
                 }),
-            Message::TerminalKeyEvent(m) => self
-                .term
-                .key(&m)
-                .and_then(|_| self.term.flush())
-                .map(|_| {
+            Message::TerminalKeyEvent(m) => {
+                self.term.key(&m).and_then(|_| self.term.flush()).map(|_| {
                     self.arm_pty();
                     Message::Ack(Ack {})
-                }),
+                })
+            }
             Message::TerminalPaste(m) => self
                 .term
                 .paste(&m.utf8.0)
@@ -638,7 +636,7 @@ impl HolderServer {
     }
 
     fn accept_client(&mut self) {
-        let Some(s) = accept_unix_nonblock(self.listener.as_raw_fd()) else {
+        let Some(s) = accept_unix_nonblock(&self.ep, self.listener.as_raw_fd(), "holder") else {
             return;
         };
         self.drop_client();
@@ -910,21 +908,60 @@ pub fn run_holder_main(args: &[String]) -> i32 {
 pub struct PumpResult {
     pub frame_updated: bool,
     pub agent_updated: bool,
-    pub agent_updates: Vec<AgentStatusUpdate>,
+    pub agent_updates: Vec<(AgentStatusUpdate, Option<Box<AgentTurnReport>>)>,
     pub eof: bool,
     pub signals: Vec<TerminalSignal>,
     pub exited: Option<TerminalExited>,
-    pub rpc_replies: Vec<(RawFd, RequestId, Option<u64>, Message)>,
+    pub(crate) rpc_replies: Vec<(ReplyTo, Message)>,
+}
+
+// Pair asynchronous replies with their original connection. Descriptors can
+// be recycled while a holder is busy or its socket is reconnecting.
+#[derive(Debug, Clone)]
+pub(crate) enum ReplyTo {
+    Ipc {
+        fd: RawFd,
+        cookie: u64,
+        rid: RequestId,
+    },
+    McpEdit(Box<crate::mcp_edits::PendingEdit>),
+    McpRead {
+        fd: RawFd,
+        key: u64,
+    },
+    LookupCwd {
+        fd: RawFd,
+        cookie: u64,
+        rid: RequestId,
+        query: Box<side2_proto::TranscriptFind>,
+    },
+    WebSocket(WsReply),
+    Agent(Box<crate::ws_v2_dispatch::PendingAgent>),
 }
 
 #[derive(Debug, Clone)]
-pub struct PendingRpc {
-    pub due_ms: u64,
-    pub retry_on_io: bool,
-    pub req: Message,
-    pub client_fd: RawFd,
-    pub client_req_id: RequestId,
-    pub mcp_read_key: Option<u64>,
+pub(crate) struct WsReply {
+    pub fd: RawFd,
+    pub client_id: u64,
+    pub id: serde_json::Value,
+    pub op: WsDeferredOp,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WsDeferredOp {
+    Create,
+    Resize,
+    Attach { binary_frames: bool, stream_id: u64 },
+    Scrollback { start_row: u32 },
+    ImageUpload,
+    ImageFetch,
+}
+
+struct PendingRpc {
+    due_ms: u64,
+    retry_on_io: bool,
+    req: Message,
+    reply: ReplyTo,
 }
 
 pub struct HeldTerminal {
@@ -1305,7 +1342,6 @@ impl HeldTerminal {
         if !local.is_render_held(now_ms) && local.render_hold_deadline_ms() == 0 {
             if let Ok(Some(frame)) = local.capture(false) {
                 self.summary = local.summary.clone();
-                self.screen = local.current_screen().clone();
                 res.frame_updated = true;
                 let _ = frame;
             }
@@ -1488,14 +1524,12 @@ impl HeldTerminal {
         self.enqueue_frame(encoded)
     }
 
-    pub fn start_rpc(
+    pub(crate) fn start_rpc(
         &mut self,
         req: Message,
         due_ms: u64,
         retry_on_io: bool,
-        client_fd: RawFd,
-        client_req_id: RequestId,
-        mcp_read_key: Option<u64>,
+        reply: ReplyTo,
     ) -> Result<(), Problem> {
         if self.conn.is_none() {
             return Err(Problem::io("holder disconnected"));
@@ -1518,9 +1552,15 @@ impl HeldTerminal {
         }
         let rid = RequestId(self.next_req);
         self.next_req += 1;
+        // Legacy holders understand AgentReport. Keep the round metadata
+        // locally until the holder acknowledges this exact status change.
+        let wire = match &req {
+            Message::AgentTurnReport(turn) => Message::AgentReport(turn.report.clone()),
+            other => other.clone(),
+        };
         let encoded = encode(&Packet {
             request_id: rid,
-            message: req.clone(),
+            message: wire,
         })?;
         self.pending_rpcs.insert(
             rid.0,
@@ -1528,9 +1568,7 @@ impl HeldTerminal {
                 due_ms,
                 retry_on_io,
                 req,
-                client_fd,
-                client_req_id,
-                mcp_read_key,
+                reply,
             },
         );
         match self.enqueue_frame(encoded) {
@@ -1547,19 +1585,59 @@ impl HeldTerminal {
         }
     }
 
-    pub fn fail_pending_rpcs(
+    pub fn forget_client(&mut self, fd: RawFd) {
+        // The IPC descriptor can be reused as soon as its socket closes.
+        // Discard late replies and never replay reads for a departed client.
+        self.pending_rpcs.retain(|_, pending| match &pending.reply {
+            ReplyTo::Ipc { fd: owner, .. } => {
+                *owner != fd || matches!(pending.req, Message::AgentTurnReport(_))
+            }
+            ReplyTo::McpRead { fd: owner, .. } | ReplyTo::LookupCwd { fd: owner, .. } => {
+                *owner != fd
+            }
+            // The agent receipt must still be committed after a disconnect.
+            ReplyTo::WebSocket(_) | ReplyTo::Agent(_) | ReplyTo::McpEdit(_) => true,
+        });
+    }
+
+    pub(crate) fn forget_web_clients(&mut self, ids: &[u64]) {
+        self.pending_rpcs.retain(|_, pending| {
+            !matches!(
+                &pending.reply, ReplyTo::WebSocket(ws) if ids.contains(&ws.client_id)
+            )
+        });
+    }
+
+    pub(crate) fn cancel_pending_attach(&mut self, client_id: u64) -> Option<serde_json::Value> {
+        let rid = self
+            .pending_rpcs
+            .iter()
+            .find_map(|(&rid, pending)| match &pending.reply {
+                ReplyTo::WebSocket(ws)
+                    if ws.client_id == client_id
+                        && matches!(ws.op, WsDeferredOp::Attach { .. }) =>
+                {
+                    Some(rid)
+                }
+                _ => None,
+            })?;
+        match self.pending_rpcs.remove(&rid)?.reply {
+            ReplyTo::WebSocket(ws) => Some(ws.id),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) fn fail_pending_rpcs(
         &mut self,
         code: ErrorCode,
         msg: &str,
-    ) -> Vec<(RawFd, RequestId, Option<u64>, Message)> {
+    ) -> Vec<(ReplyTo, Message)> {
         let doomed = std::mem::take(&mut self.pending_rpcs);
         doomed
             .into_values()
             .map(|p| {
                 (
-                    p.client_fd,
-                    p.client_req_id,
-                    p.mcp_read_key,
+                    p.reply,
                     Message::ErrorResponse(ErrorResponse {
                         code,
                         message: msg.to_string(),
@@ -1569,7 +1647,7 @@ impl HeldTerminal {
             .collect()
     }
 
-    pub fn expire_rpcs(&mut self, now_ms: u64) -> Vec<(RawFd, RequestId, Option<u64>, Message)> {
+    pub(crate) fn expire_rpcs(&mut self, now_ms: u64) -> Vec<(ReplyTo, Message)> {
         let expired_ids: Vec<u64> = self
             .pending_rpcs
             .iter()
@@ -1580,9 +1658,7 @@ impl HeldTerminal {
         for id in expired_ids {
             if let Some(p) = self.pending_rpcs.remove(&id) {
                 out.push((
-                    p.client_fd,
-                    p.client_req_id,
-                    p.mcp_read_key,
+                    p.reply,
                     Message::ErrorResponse(ErrorResponse {
                         code: ErrorCode::Io,
                         message: "holder rpc timeout".into(),
@@ -1593,10 +1669,7 @@ impl HeldTerminal {
         out
     }
 
-    pub fn replay_pending_rpcs(
-        &mut self,
-        now_ms: u64,
-    ) -> Vec<(RawFd, RequestId, Option<u64>, Message)> {
+    pub(crate) fn replay_pending_rpcs(&mut self, now_ms: u64) -> Vec<(ReplyTo, Message)> {
         if self.pending_rpcs.is_empty() {
             return Vec::new();
         }
@@ -1605,9 +1678,7 @@ impl HeldTerminal {
         for (_, mut p) in old {
             if p.due_ms <= now_ms {
                 immediate.push((
-                    p.client_fd,
-                    p.client_req_id,
-                    p.mcp_read_key,
+                    p.reply,
                     Message::ErrorResponse(ErrorResponse {
                         code: ErrorCode::Io,
                         message: "holder rpc timeout".into(),
@@ -1617,9 +1688,7 @@ impl HeldTerminal {
             }
             if !p.retry_on_io || self.conn.is_none() {
                 immediate.push((
-                    p.client_fd,
-                    p.client_req_id,
-                    p.mcp_read_key,
+                    p.reply,
                     Message::ErrorResponse(ErrorResponse {
                         code: ErrorCode::Io,
                         message: "holder disconnected".into(),
@@ -1636,9 +1705,7 @@ impl HeldTerminal {
                 Ok(b) => b,
                 Err(e) => {
                     immediate.push((
-                        p.client_fd,
-                        p.client_req_id,
-                        p.mcp_read_key,
+                        p.reply,
                         Message::ErrorResponse(ErrorResponse {
                             code: e.code,
                             message: e.message,
@@ -1652,9 +1719,7 @@ impl HeldTerminal {
             if let Err(e) = self.enqueue_frame(encoded) {
                 if let Some(failed) = self.pending_rpcs.remove(&rid.0) {
                     immediate.push((
-                        failed.client_fd,
-                        failed.client_req_id,
-                        failed.mcp_read_key,
+                        failed.reply,
                         Message::ErrorResponse(ErrorResponse {
                             code: e.code,
                             message: e.message,
@@ -1709,7 +1774,6 @@ impl HeldTerminal {
             local.resize(req)?;
             let changed = local.capture(true)?.is_some();
             self.summary = local.summary.clone();
-            self.screen = local.current_screen().clone();
             return Ok(changed);
         }
         if req.cols == 0
@@ -1798,17 +1862,6 @@ impl HeldTerminal {
         Ok(())
     }
 
-    pub fn submit_held_agent(&mut self, req: &AgentSubmit) -> Result<(), Problem> {
-        if self.local.is_some() {
-            return self.submit_local_agent(req);
-        }
-        match self.sync_rpc(Message::AgentSubmit(req.clone()), steady_now_ms() + 2500)? {
-            Message::Ack(_) => Ok(()),
-            Message::ErrorResponse(e) => Err(Problem::new(e.code, e.message)),
-            _ => Err(Problem::io("unexpected agent submit reply")),
-        }
-    }
-
     pub fn close_holder(&mut self) {
         if self.local.is_some() {
             return;
@@ -1869,6 +1922,19 @@ impl HeldTerminal {
                     self.agent_status = st.clone();
                     res.agent_updated = true;
                 }
+                if let Message::AgentTurnReport(ref turn) = p.req {
+                    if side2_vt::matches_report(st, &turn.report) {
+                        // The holder can push the same transition just before
+                        // replying. Annotate it once, preserving OSC order.
+                        if res.agent_updates.last().is_some_and(|(prev, annotation)| {
+                            annotation.is_none() && side2_vt::matches_report(prev, &turn.report)
+                        }) {
+                            res.agent_updates.pop();
+                        }
+                        res.agent_updates
+                            .push((st.clone(), Some(Box::new(turn.clone()))));
+                    }
+                }
             }
             if matches!(pkt.message, Message::Ack(_)) {
                 if let Message::TerminalResize(ref r) = p.req {
@@ -1876,8 +1942,7 @@ impl HeldTerminal {
                     self.summary.rows = r.rows;
                 }
             }
-            res.rpc_replies
-                .push((p.client_fd, p.client_req_id, p.mcp_read_key, pkt.message));
+            res.rpc_replies.push((p.reply, pkt.message));
         }
     }
 
@@ -1916,7 +1981,7 @@ impl HeldTerminal {
                 if st != self.agent_status {
                     self.agent_status = st.clone();
                     res.agent_updated = true;
-                    res.agent_updates.push(st);
+                    res.agent_updates.push((st, None));
                 }
             }
             Message::TerminalExited(ex) => {
@@ -1977,7 +2042,6 @@ impl HeldTerminal {
             if total > 0 || eof {
                 if let Ok(Some(_)) = local.capture(eof) {
                     self.summary = local.summary.clone();
-                    self.screen = local.current_screen().clone();
                     res.frame_updated = true;
                 }
                 res.signals = local.take_signals();
@@ -1987,10 +2051,12 @@ impl HeldTerminal {
                     self.agent_status = local.current_agent_status().clone();
                     res.agent_updated = true;
                     for u in osc {
-                        res.agent_updates.push(u);
+                        res.agent_updates.push((u, None));
                     }
-                    if changed && res.agent_updates.last() != Some(&self.agent_status) {
-                        res.agent_updates.push(self.agent_status.clone());
+                    if changed
+                        && res.agent_updates.last().map(|(s, _)| s) != Some(&self.agent_status)
+                    {
+                        res.agent_updates.push((self.agent_status.clone(), None));
                     }
                 }
             }

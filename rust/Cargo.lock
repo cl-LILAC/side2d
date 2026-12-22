@@ -752,6 +752,7 @@ dependencies = [
  "side2-crypto",
  "side2-proto",
  "subtle",
+ "time",
 ]
 
 [[package]]

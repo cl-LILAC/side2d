@@ -36,6 +36,16 @@ pub fn activity_source(a: &AgentStatusUpdate) -> &str {
     a.source.strip_suffix(QUESTION_SUFFIX).unwrap_or(&a.source)
 }
 
+pub fn matches_report(status: &AgentStatusUpdate, report: &AgentReport) -> bool {
+    status.session_id == report.session_id
+        && status.state == report.state
+        && status.seq == report.seq
+        && (report.harness.is_empty() || status.harness == report.harness)
+        && (report.external_session_id.is_empty()
+            || status.external_session_id == report.external_session_id)
+        && (report.source.is_empty() || report.source == activity_source(status))
+}
+
 pub fn mark_question_pending(a: &mut AgentStatusUpdate) {
     if a.state == AgentState::Exited || a.state == AgentState::Blocked {
         return;

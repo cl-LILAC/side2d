@@ -1,4 +1,7 @@
-"""Measure one identical reviewed edit on both paths, excluding fixture setup."""
+"""Historical editor benchmark for archive/cpp-daemon.
+
+For the headless Rust daemon use terminal_benchmark.py.
+"""
 import struct
 import subprocess
 import sys

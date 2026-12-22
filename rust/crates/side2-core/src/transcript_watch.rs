@@ -402,9 +402,61 @@ fn read_first_json_line(fd: RawFd) -> Option<serde_json::Value> {
     serde_json::from_slice(&line).ok()
 }
 
-/// Find the best matching transcript file for `(harness, external_session_id, cwd)`.
+/// Process identity for a Codex client whose app server owns the rollout file.
+#[derive(Default)]
+pub struct CodexOrigin {
+    pub start_ms: u64,
+    pub owned: BTreeSet<String>,
+    pub competing: Vec<u64>,
+}
+
+fn in_launch_window(start: u64, timestamp: u64) -> bool {
+    start != 0 && (start.saturating_sub(1000)..=start.saturating_add(15_000)).contains(&timestamp)
+}
+
+impl CodexOrigin {
+    pub fn matches(&self, timestamp: u64) -> bool {
+        in_launch_window(self.start_ms, timestamp)
+    }
+
+    pub fn unambiguous(&self, timestamp: u64) -> bool {
+        self.matches(timestamp)
+            && !self
+                .competing
+                .iter()
+                .any(|&start| in_launch_window(start, timestamp))
+    }
+}
+
+fn utc_millis(value: &serde_json::Value) -> Option<u64> {
+    let timestamp = time::OffsetDateTime::parse(
+        value.as_str()?,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
+    (timestamp.unix_timestamp_nanos() / 1_000_000)
+        .try_into()
+        .ok()
+}
+
+#[derive(Default)]
+pub struct TranscriptMatch {
+    pub path: TranscriptPath,
+    pub timestamp_ms: Option<u64>,
+}
+
+/// Find the best matching transcript file for (harness, external session ID, cwd).
 pub fn find_transcript(req: &TranscriptFind, earliest_ms: u64) -> TranscriptPath {
     let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    find_transcript_until(req, earliest_ms, None, || Instant::now() >= deadline).path
+}
+
+pub fn find_transcript_until(
+    req: &TranscriptFind,
+    earliest_ms: u64,
+    origin: Option<&CodexOrigin>,
+    expired: impl Fn() -> bool,
+) -> TranscriptMatch {
     let h = req.harness.as_str();
     let id = req.external_session_id.as_str();
     let cwd = workspace_path(&req.cwd);
@@ -412,10 +464,10 @@ pub fn find_transcript(req: &TranscriptFind, earliest_ms: u64) -> TranscriptPath
         || (id.is_empty() && cwd.is_empty())
         || !matches!(h, "claude" | "codex" | "agy")
     {
-        return TranscriptPath::default();
+        return TranscriptMatch::default();
     }
     let Ok(home) = daemon_home() else {
-        return TranscriptPath::default();
+        return TranscriptMatch::default();
     };
 
     let mut candidates: Vec<(SystemTime, PathBuf, String)> = Vec::new();
@@ -430,7 +482,13 @@ pub fn find_transcript(req: &TranscriptFind, earliest_ms: u64) -> TranscriptPath
     if h == "claude" {
         let project_key = |s: &str| -> String {
             s.bytes()
-                .map(|b| if b.is_ascii_alphanumeric() { b as char } else { '-' })
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() {
+                        b as char
+                    } else {
+                        '-'
+                    }
+                })
                 .collect()
         };
         let key = project_key(&cwd);
@@ -441,8 +499,8 @@ pub fn find_transcript(req: &TranscriptFind, earliest_ms: u64) -> TranscriptPath
         };
         if let Ok(rd) = fs::read_dir(home.join(CLAUDE_ROOT)) {
             for ent in rd.flatten() {
-                if Instant::now() >= deadline {
-                    break;
+                if expired() {
+                    return TranscriptMatch::default();
                 }
                 let p = ent.path();
                 if !id.is_empty() {
@@ -452,6 +510,9 @@ pub fn find_transcript(req: &TranscriptFind, earliest_ms: u64) -> TranscriptPath
                     if fname == key || fname == alias {
                         if let Ok(prd) = fs::read_dir(&p) {
                             for fe in prd.flatten() {
+                                if expired() {
+                                    return TranscriptMatch::default();
+                                }
                                 let fp = fe.path();
                                 if fp.extension().and_then(|s| s.to_str()) == Some("jsonl") {
                                     let stem = fp
@@ -471,8 +532,14 @@ pub fn find_transcript(req: &TranscriptFind, earliest_ms: u64) -> TranscriptPath
         for digits in [4usize, 2, 2] {
             let mut next = Vec::new();
             for d in &dirs {
+                if expired() {
+                    return TranscriptMatch::default();
+                }
                 if let Ok(rd) = fs::read_dir(d) {
                     for ent in rd.flatten() {
+                        if expired() {
+                            return TranscriptMatch::default();
+                        }
                         let name = ent.file_name().to_string_lossy().into_owned();
                         if name.len() == digits && name.bytes().all(|b| b.is_ascii_digit()) {
                             next.push(ent.path());
@@ -484,11 +551,14 @@ pub fn find_transcript(req: &TranscriptFind, earliest_ms: u64) -> TranscriptPath
         }
         let stamp_end = "rollout-YYYY-MM-DDTHH-MM-SS".len();
         for day in dirs {
-            if Instant::now() >= deadline {
-                break;
+            if expired() {
+                return TranscriptMatch::default();
             }
             if let Ok(rd) = fs::read_dir(&day) {
                 for ent in rd.flatten() {
+                    if expired() {
+                        return TranscriptMatch::default();
+                    }
                     let fp = ent.path();
                     if fp.extension().and_then(|s| s.to_str()) != Some("jsonl") {
                         continue;
@@ -544,6 +614,9 @@ pub fn find_transcript(req: &TranscriptFind, earliest_ms: u64) -> TranscriptPath
             }
             let mut seen = BTreeSet::new();
             for line in content.lines() {
+                if expired() {
+                    return TranscriptMatch::default();
+                }
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
                     let cid = v
                         .get("conversationId")
@@ -569,9 +642,11 @@ pub fn find_transcript(req: &TranscriptFind, earliest_ms: u64) -> TranscriptPath
 
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
+    let mut matched_start = TranscriptMatch::default();
+    let mut fallback = None;
     for (_, cand_path, mut cand_id) in candidates {
-        if Instant::now() >= deadline {
-            break;
+        if expired() {
+            return TranscriptMatch::default();
         }
         let Ok((real, file)) = open_transcript_or_history(&home, &cand_path, false) else {
             continue;
@@ -600,6 +675,38 @@ pub fn find_transcript(req: &TranscriptFind, earliest_ms: u64) -> TranscriptPath
                             cid == id
                         };
                         if ok {
+                            if let Some(origin) = origin.filter(|_| id.is_empty()) {
+                                if origin.owned.contains(&cid) || !single_name(&cid) {
+                                    continue;
+                                }
+                                let timestamp = payload
+                                    .get("timestamp")
+                                    .and_then(utc_millis)
+                                    .or_else(|| meta.get("timestamp").and_then(utc_millis));
+                                if let Some(ts) = timestamp {
+                                    if !origin.matches(ts) {
+                                        continue;
+                                    }
+                                    // Never resolve an ambiguous process or multiple matching files by mtime.
+                                    if matched_start.timestamp_ms.is_some()
+                                        || origin
+                                            .competing
+                                            .iter()
+                                            .any(|&start| in_launch_window(start, ts))
+                                    {
+                                        return TranscriptMatch::default();
+                                    }
+                                    matched_start = TranscriptMatch {
+                                        path: TranscriptPath {
+                                            path: real.to_string_lossy().into_owned(),
+                                            harness: h.to_string(),
+                                            external_session_id: cid,
+                                        },
+                                        timestamp_ms: Some(ts),
+                                    };
+                                    continue;
+                                }
+                            }
                             matched = cid;
                         }
                     }
@@ -610,13 +717,29 @@ pub fn find_transcript(req: &TranscriptFind, earliest_ms: u64) -> TranscriptPath
             }
             cand_id = matched;
         }
-        return TranscriptPath {
+        let path = TranscriptPath {
             path: real.to_string_lossy().into_owned(),
             harness: h.to_string(),
             external_session_id: cand_id,
         };
+        if origin.is_none() {
+            return TranscriptMatch {
+                path,
+                timestamp_ms: None,
+            };
+        }
+        // Legacy rollouts can lack timestamps. Keep the newest one only
+        // as a fallback after checking all candidates for a unique match.
+        fallback.get_or_insert(path);
     }
-    TranscriptPath::default()
+    if matched_start.timestamp_ms.is_some() {
+        matched_start
+    } else {
+        TranscriptMatch {
+            path: fallback.unwrap_or_default(),
+            timestamp_ms: None,
+        }
+    }
 }
 
 // ---------- Linux inotify TranscriptWatcher ----------

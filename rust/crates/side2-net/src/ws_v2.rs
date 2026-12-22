@@ -36,7 +36,12 @@ use crate::ws_framing::{
 
 pub const WS_V2_TRANSCRIPT_COOKIE: u64 = 1u64 << 62;
 const WS_V2_PEER_COOKIE_BASE: u64 = 1u64 << 61;
-const WS_CLIENT_TX_LIMIT: usize = 16 * 1024 * 1024;
+const WS_CLIENT_TX_LIMIT: usize = 8 * 1024 * 1024;
+const MAX_CLIENTS: usize = 64;
+const RESERVED_LOCAL_CLIENTS: usize = 4;
+const UPGRADE_TIMEOUT_MS: u64 = 5000;
+const SEND_TIMEOUT_MS: u64 = 30_000;
+const PONG_TIMEOUT_MS: u64 = 30_000;
 const WS_EVENT_RING_CAP: usize = 512;
 
 #[derive(Debug, Clone)]
@@ -144,13 +149,17 @@ struct WsClient {
     tx_off: usize,
     tx_bytes: usize,
     attached: BTreeMap<SessionId, AttachedTerm>,
+    pending_frames: BTreeSet<SessionId>,
     peer_bindings: BTreeMap<String, WsPeerBinding>,
+    upgrade_deadline_ms: u64,
+    send_deadline_ms: u64,
     last_activity_ms: u64,
     ping_sent_ms: Option<u64>,
 }
 
 impl WsClient {
     fn new(fd: OwnedFd, id: u64, is_unix: bool, tls: Option<rustls::ServerConnection>) -> Self {
+        let now = steady_now_ms();
         Self {
             fd,
             id,
@@ -167,10 +176,23 @@ impl WsClient {
             tx_off: 0,
             tx_bytes: 0,
             attached: BTreeMap::new(),
+            pending_frames: BTreeSet::new(),
             peer_bindings: BTreeMap::new(),
-            last_activity_ms: steady_now_ms(),
+            upgrade_deadline_ms: now + UPGRADE_TIMEOUT_MS,
+            send_deadline_ms: 0,
+            last_activity_ms: now,
             ping_sent_ms: None,
         }
+    }
+
+    fn idle_deadline_ms(&self, interval: u64) -> Option<u64> {
+        if self.is_unix || self.closing || self.drop_flag || interval == 0 {
+            return None;
+        }
+        Some(match self.ping_sent_ms {
+            Some(sent) => sent + interval.min(PONG_TIMEOUT_MS),
+            None => self.last_activity_ms + interval,
+        })
     }
 
     fn queue_raw_bytes(&mut self, data: Vec<u8>) {
@@ -180,6 +202,10 @@ impl WsClient {
         if data.len() > WS_CLIENT_TX_LIMIT.saturating_sub(self.tx_bytes) {
             self.drop_flag = true;
             return;
+        }
+        // Only a successful send can extend an existing deadline.
+        if self.tx_queue.is_empty() {
+            self.send_deadline_ms = steady_now_ms() + SEND_TIMEOUT_MS;
         }
         self.tx_bytes += data.len();
         self.tx_queue.push_back(data);
@@ -217,10 +243,9 @@ impl WsClient {
         };
         let mut out = Vec::new();
         while tls.wants_write() {
-            let mut chunk = Vec::new();
-            match tls.write_tls(&mut chunk) {
+            match tls.write_tls(&mut out) {
                 Ok(0) => break,
-                Ok(_) => out.extend_from_slice(&chunk),
+                Ok(_) => continue,
                 Err(_) => {
                     self.drop_flag = true;
                     return;
@@ -255,7 +280,10 @@ impl WsClient {
     fn pump_read(&mut self) -> bool {
         let raw_fd = self.fd.as_raw_fd();
         let mut buf = [0u8; 32768];
-        loop {
+        // Level-triggered epoll will return for the next batch. Give other
+        // clients a turn, and parse before buffering more than one batch.
+        let mut budget = 256 * 1024;
+        while budget > 0 {
             let n = unsafe {
                 libc::recv(raw_fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len(), 0)
             };
@@ -274,6 +302,7 @@ impl WsClient {
                 self.drop_flag = true;
                 return false;
             }
+            budget -= n;
             let slice = &buf[..n as usize];
             if let Some(tls) = &mut self.tls {
                 let mut cur = slice;
@@ -308,7 +337,6 @@ impl WsClient {
             } else {
                 self.plain_rx.extend_from_slice(slice);
             }
-            self.last_activity_ms = steady_now_ms();
         }
         true
     }
@@ -340,6 +368,7 @@ impl WsClient {
                 self.drop_flag = true;
                 return;
             }
+            self.send_deadline_ms = steady_now_ms() + SEND_TIMEOUT_MS;
             self.tx_off += n as usize;
             self.tx_bytes = self.tx_bytes.saturating_sub(n as usize);
             if self.tx_off >= front.len() {
@@ -447,7 +476,7 @@ fn find_installed_wss_certs() -> Result<Option<(PathBuf, PathBuf)>, Problem> {
     Ok(None)
 }
 
-fn accept_tcp_nonblock(listener_fd: RawFd) -> Option<OwnedFd> {
+fn accept_tcp_nonblock(ep: &Epoll, listener_fd: RawFd) -> Option<OwnedFd> {
     let fd = unsafe {
         libc::accept4(
             listener_fd,
@@ -457,6 +486,7 @@ fn accept_tcp_nonblock(listener_fd: RawFd) -> Option<OwnedFd> {
         )
     };
     if fd < 0 {
+        ep.accept_error(listener_fd, "websocket", io::Error::last_os_error());
         None
     } else {
         Some(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -622,60 +652,47 @@ impl WsV2State {
     }
 
     pub fn accept_if_listener(&mut self, ep: &Epoll, fd: RawFd) -> bool {
-        if self.unix_listener.as_ref().is_some_and(|l| l.as_raw_fd() == fd) {
-            while let Some(sock) = accept_unix_nonblock(fd) {
-                let cfd = sock.as_raw_fd();
-                if ep
-                    .add(cfd, epoll::EventFlags::IN | epoll::EventFlags::RDHUP)
-                    .is_ok()
-                {
-                    let cid = self.next_client_id;
-                    self.next_client_id += 1;
-                    self.clients.insert(cfd, WsClient::new(sock, cid, true, None));
-                }
+        let local = self.unix_listener.as_ref().is_some_and(|l| l.as_raw_fd() == fd);
+        let tls_cfg = if local {
+            None
+        } else if self.tcp_listener.as_ref().is_some_and(|l| l.as_raw_fd() == fd) {
+            self.tcp_tls_cfg.as_ref()
+        } else if self.tls_listener.as_ref().is_some_and(|l| l.as_raw_fd() == fd) {
+            let Some(cfg) = self.tls_cfg.as_ref() else {
+                return true;
+            };
+            Some(cfg)
+        } else {
+            return false;
+        };
+        let capacity = if local { MAX_CLIENTS } else { MAX_CLIENTS - RESERVED_LOCAL_CLIENTS };
+        // Bound work per event, including rejected sockets. Count handshakes
+        // against capacity before allocating per-client TLS buffers.
+        for _ in 0..MAX_CLIENTS {
+            let accepted = if local {
+                accept_unix_nonblock(ep, fd, "websocket")
+            } else {
+                accept_tcp_nonblock(ep, fd)
+            };
+            let Some(sock) = accepted else { break };
+            if self.clients.len() >= capacity {
+                continue;
             }
-            return true;
-        }
-        if self.tcp_listener.as_ref().is_some_and(|l| l.as_raw_fd() == fd) {
-            while let Some(sock) = accept_tcp_nonblock(fd) {
-                let cfd = sock.as_raw_fd();
-                let tls = self
-                    .tcp_tls_cfg
-                    .as_ref()
-                    .and_then(|cfg| rustls::ServerConnection::new(cfg.clone()).ok());
-                if ep
-                    .add(cfd, epoll::EventFlags::IN | epoll::EventFlags::RDHUP)
-                    .is_ok()
-                {
-                    let cid = self.next_client_id;
-                    self.next_client_id += 1;
-                    self.clients.insert(cfd, WsClient::new(sock, cid, false, tls));
-                }
+            let tls = match tls_cfg {
+                Some(cfg) => match rustls::ServerConnection::new(cfg.clone()) {
+                    Ok(conn) => Some(conn),
+                    Err(_) => continue,
+                },
+                None => None,
+            };
+            let cfd = sock.as_raw_fd();
+            if ep.add(cfd, epoll::EventFlags::IN | epoll::EventFlags::RDHUP).is_ok() {
+                let cid = self.next_client_id;
+                self.next_client_id += 1;
+                self.clients.insert(cfd, WsClient::new(sock, cid, local, tls));
             }
-            return true;
         }
-        if self.tls_listener.as_ref().is_some_and(|l| l.as_raw_fd() == fd) {
-            while let Some(sock) = accept_tcp_nonblock(fd) {
-                let cfd = sock.as_raw_fd();
-                let tls = self
-                    .tls_cfg
-                    .as_ref()
-                    .and_then(|cfg| rustls::ServerConnection::new(cfg.clone()).ok());
-                if tls.is_none() {
-                    continue;
-                }
-                if ep
-                    .add(cfd, epoll::EventFlags::IN | epoll::EventFlags::RDHUP)
-                    .is_ok()
-                {
-                    let cid = self.next_client_id;
-                    self.next_client_id += 1;
-                    self.clients.insert(cfd, WsClient::new(sock, cid, false, tls));
-                }
-            }
-            return true;
-        }
-        false
+        true
     }
 
     pub fn revoke_token(&mut self, ep: &Epoll, token_id: &str) {
@@ -694,19 +711,18 @@ impl WsV2State {
     }
 
     pub fn next_timeout_ms(&self, now_ms: u64) -> u64 {
-        if self.idle_ping_ms == 0 {
-            return 500;
-        }
         let mut soonest = now_ms + 500;
         for c in self.clients.values() {
-            if !c.upgraded || c.closing || c.drop_flag || c.caller.auth_kind == "uds_peercred" {
+            if !c.upgraded {
+                soonest = soonest.min(c.upgrade_deadline_ms);
                 continue;
             }
-            let dl = match c.ping_sent_ms {
-                Some(sent) => sent + self.idle_ping_ms,
-                None => c.last_activity_ms + self.idle_ping_ms,
-            };
-            soonest = soonest.min(dl);
+            if !c.tx_queue.is_empty() {
+                soonest = soonest.min(c.send_deadline_ms);
+            }
+            if let Some(deadline) = c.idle_deadline_ms(self.idle_ping_ms) {
+                soonest = soonest.min(deadline);
+            }
         }
         soonest.saturating_sub(now_ms)
     }
@@ -721,9 +737,13 @@ impl WsV2State {
                     continue;
                 }
                 if !c.upgraded {
-                    if now_ms >= c.last_activity_ms.saturating_add(5_000) {
+                    if now_ms >= c.upgrade_deadline_ms {
                         c.drop_flag = true;
                     }
+                    continue;
+                }
+                if !c.tx_queue.is_empty() && now_ms >= c.send_deadline_ms {
+                    c.drop_flag = true;
                     continue;
                 }
                 if c.caller.expires_at_ms > 0 && wall >= c.caller.expires_at_ms {
@@ -742,10 +762,12 @@ impl WsV2State {
                         .collect();
                     for k in due {
                         if let Some(p) = pb.pending_attaches.remove(&k) {
-                            if let Some(att) = pb.attached.get_mut(&p.sid) {
-                                if att.snapshot_request == k {
-                                    att.snapshot_request = 0;
-                                }
+                            if pb
+                                .attached
+                                .get(&p.sid)
+                                .is_some_and(|a| a.snapshot_request == k)
+                            {
+                                pb.attached.remove(&p.sid);
                             }
                             expired_attaches.push(p);
                         }
@@ -784,18 +806,15 @@ impl WsV2State {
                     ));
                     changed = true;
                 }
-                if self.idle_ping_ms > 0 && !c.closing && c.caller.auth_kind != "uds_peercred" {
-                    if let Some(sent) = c.ping_sent_ms {
-                        if now_ms >= sent + self.idle_ping_ms {
-                            c.drop_flag = true;
-                            changed = true;
-                        }
-                    } else if now_ms >= c.last_activity_ms + self.idle_ping_ms {
+                if c.idle_deadline_ms(self.idle_ping_ms).is_some_and(|dl| now_ms >= dl) {
+                    if c.ping_sent_ms.is_some() {
+                        c.drop_flag = true;
+                    } else {
                         let ping = encode_ws_frame(WS_OP_PING, &[]);
                         c.queue_plain_bytes(&ping);
                         c.ping_sent_ms = Some(now_ms);
-                        changed = true;
                     }
+                    changed = true;
                 }
             }
             if changed {
@@ -844,22 +863,6 @@ impl WsV2State {
         self.clients
             .get(&fd)
             .is_some_and(|c| c.id == client_id && c.upgraded && !c.closing && !c.drop_flag)
-    }
-
-    pub fn client_may_see_peer_event(
-        &self,
-        fd: RawFd,
-        client_id: u64,
-        msg: &Message,
-        peer_id: &str,
-    ) -> bool {
-        self.clients.get(&fd).is_some_and(|c| {
-            c.id == client_id
-                && c.upgraded
-                && !c.closing
-                && !c.drop_flag
-                && client_may_see_event(&c.caller, msg, peer_id)
-        })
     }
 
     pub fn send_client_json_if_id(&mut self, ep: &Epoll, fd: RawFd, client_id: u64, v: &Value) {
@@ -926,16 +929,23 @@ impl WsV2State {
         sid: SessionId,
         att: RemoteAttachedTerm,
         pending: PendingRemoteAttach,
-    ) {
-        if let Some(pb) = self
+    ) -> Result<Option<PendingRemoteAttach>, Problem> {
+        let pb = self
             .clients
             .get_mut(&fd)
             .and_then(|c| c.peer_bindings.get_mut(peer_id))
-        {
-            let rid = att.snapshot_request;
-            pb.attached.insert(sid, att);
-            pb.pending_attaches.insert(rid, pending);
+            .ok_or_else(|| Problem::io("peer binding closed"))?;
+        let old = pb
+            .attached
+            .get(&sid)
+            .map(|a| a.snapshot_request)
+            .and_then(|rid| pb.pending_attaches.remove(&rid));
+        if pb.pending_attaches.len() >= 64 {
+            return Err(Problem::limit("too many pending terminal attachments"));
         }
+        pb.pending_attaches.insert(att.snapshot_request, pending);
+        pb.attached.insert(sid, att);
+        Ok(old)
     }
 
     pub fn take_pending_remote_attach(
@@ -1423,6 +1433,8 @@ impl WsV2State {
         seq: u64,
         msg: &Message,
         local_host: &str,
+        ws: &WorkspaceState,
+        mcp: &crate::mcp::McpState,
         timestamps: Option<&BTreeMap<SessionId, TerminalTimestamps>>,
     ) {
         let mut ev = match serialize_ws_event(msg, seq, self.epoch, local_host) {
@@ -1454,10 +1466,16 @@ impl WsV2State {
                 if !c.upgraded || c.closing || c.drop_flag {
                     continue;
                 }
-                if !client_may_see_event(&c.caller, msg, local_host) {
+                if !event_allowed(&c.caller, msg, local_host, Some((ws, mcp))) {
                     continue;
                 }
-                c.send_json(&ev);
+                if c.caller.resource_scoped() && matches!(msg, Message::WorkspaceStateUpdated(_)) {
+                    let mut filtered = ev.clone();
+                    filter_event_workspace(&mut filtered, msg, &c.caller);
+                    c.send_json(&filtered);
+                } else {
+                    c.send_json(&ev);
+                }
                 sent = true;
             }
             if sent {
@@ -1466,49 +1484,76 @@ impl WsV2State {
         }
     }
 
-    pub fn broadcast_terminal_frame(
+    pub fn mark_terminal_dirty(&mut self, sid: SessionId) {
+        for c in self.clients.values_mut() {
+            if c.attached.contains_key(&sid) {
+                c.pending_frames.insert(sid);
+            }
+        }
+    }
+
+    // Coalesce until the socket can drain again. The PTY ring returns the
+    // latest version of each dirty row, or a snapshot after a gap or resize.
+    pub fn flush_terminal_frames(
         &mut self,
         ep: &Epoll,
-        sid: SessionId,
-        frame: &TerminalFrame,
+        terminals: &BTreeMap<SessionId, crate::holder::HeldTerminal>,
         local_host: &str,
+        ws: &WorkspaceState,
     ) {
-        let gen = frame.generation;
-        let fds: Vec<RawFd> = self.clients.keys().copied().collect();
-        for fd in fds {
+        let mut armed = Vec::new();
+        for (&fd, c) in &mut self.clients {
+            if c.pending_frames.is_empty() || !c.upgraded || c.closing || c.drop_flag {
+                continue;
+            }
             let mut sent = false;
-            if let Some(c) = self.clients.get_mut(&fd) {
-                if !c.upgraded || c.closing || c.drop_flag {
-                    continue;
-                }
+            while c.tx_bytes < WS_CLIENT_TX_LIMIT / 2 && !c.drop_flag {
+                let Some(sid) = c.pending_frames.pop_first() else {
+                    break;
+                };
                 let Some(att) = c.attached.get_mut(&sid) else {
                     continue;
                 };
-                if att.last_sent == gen {
+                if c.caller.resource_scoped()
+                    && !allows_session(&c.caller, sid.0, find_session_space_id(ws, sid))
+                {
+                    c.attached.remove(&sid);
                     continue;
                 }
-                att.last_sent = gen;
+                let Some(term) = terminals.get(&sid) else {
+                    continue;
+                };
+                if att.last_sent == term.summary.generation {
+                    continue;
+                }
+                let frame = term.attach(att.last_sent);
                 if att.binary_frames {
-                    if let Ok(blob) = encode_stream_frame(frame, att.stream_id) {
-                        c.send_binary(&blob);
+                    let Ok(blob) = encode_stream_frame(&frame, att.stream_id) else {
+                        c.send_close(1011, "terminal encoding failed");
                         sent = true;
-                    }
+                        break;
+                    };
+                    att.last_sent = frame.generation;
+                    c.send_binary(&blob);
                 } else {
-                    let ev = json!({
+                    att.last_sent = frame.generation;
+                    c.send_json(&json!({
                         "type": "event",
                         "event": "terminal.frame",
                         "cursor": self.cursor.to_string(),
                         "epoch": self.epoch.to_string(),
                         "host": local_host,
-                        "payload": json_terminal_frame(frame),
-                    });
-                    c.send_json(&ev);
-                    sent = true;
+                        "payload": json_terminal_frame(&frame),
+                    }));
                 }
+                sent = true;
             }
             if sent {
-                self.arm_client(ep, fd);
+                armed.push(fd);
             }
+        }
+        for fd in armed {
+            self.arm_client(ep, fd);
         }
     }
 
@@ -1656,7 +1701,8 @@ impl WsV2State {
                 alive = c.pump_read();
                 if alive {
                     if !c.upgraded {
-                        needs_upgrade = true;
+                        needs_upgrade = c.plain_rx.len() > crate::ws_framing::MAX_WS_HEADER_BYTES
+                            || c.plain_rx.windows(4).any(|w| w == b"\r\n\r\n");
                     } else {
                         texts = drain_client_frames(c);
                     }
@@ -1683,6 +1729,10 @@ impl WsV2State {
         let Some(c) = self.clients.get_mut(&fd) else {
             return Vec::new();
         };
+        if steady_now_ms() >= c.upgrade_deadline_ms {
+            c.drop_flag = true;
+            return Vec::new();
+        }
         let parsed = match parse_http_upgrade(&c.plain_rx) {
             Ok(Some(res)) => res,
             Ok(None) => return Vec::new(),
@@ -1707,17 +1757,17 @@ impl WsV2State {
 
         let has_auth_hdr = req.headers.contains_key("authorization");
         let caller = if has_auth_hdr || !c.is_unix {
-            let bearer = req
-                .headers
-                .get("authorization")
-                .and_then(|v| {
-                    let trimmed = v.trim();
-                    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-                        Some(trimmed[7..].trim())
-                    } else {
-                        None
-                    }
-                });
+            let bearer = req.headers.get("authorization").and_then(|v| {
+                let trimmed = v.trim();
+                if trimmed
+                    .get(..7)
+                    .is_some_and(|v| v.eq_ignore_ascii_case("bearer "))
+                {
+                    Some(trimmed[7..].trim())
+                } else {
+                    None
+                }
+            });
             match bearer.and_then(|tok| auth.verify_token(tok, wall_now_ms(), true)) {
                 Some(ctx) if !ctx.v1_only => ctx,
                 _ => {
@@ -1811,6 +1861,7 @@ impl WsV2State {
         stream_id: u64,
     ) {
         if let Some(c) = self.clients.get_mut(&fd) {
+            c.pending_frames.remove(&sid);
             c.attached.insert(
                 sid,
                 AttachedTerm {
@@ -1824,12 +1875,14 @@ impl WsV2State {
 
     pub fn detach_client_terminal(&mut self, fd: RawFd, sid: SessionId) {
         if let Some(c) = self.clients.get_mut(&fd) {
+            c.pending_frames.remove(&sid);
             c.attached.remove(&sid);
         }
     }
 
     pub fn remove_terminal_from_all(&mut self, sid: SessionId) {
         for c in self.clients.values_mut() {
+            c.pending_frames.remove(&sid);
             c.attached.remove(&sid);
         }
     }
@@ -1939,6 +1992,14 @@ pub fn json_labels(labels: &[Label]) -> Value {
     )
 }
 
+fn pane_kind_name(kind: PaneKind) -> &'static str {
+    match kind {
+        PaneKind::Terminal => "terminal",
+        PaneKind::Editor => "editor",
+        PaneKind::Custom => "custom",
+    }
+}
+
 pub fn json_split_node(n: &SplitNode) -> Value {
     json!({
         "is_split": n.is_split,
@@ -1946,7 +2007,7 @@ pub fn json_split_node(n: &SplitNode) -> Value {
         "ratio_milli": n.ratio_milli,
         "first": n.first,
         "second": n.second,
-        "kind": if n.kind == PaneKind::Terminal { "terminal" } else { "editor" },
+        "kind": pane_kind_name(n.kind),
         "session_id": n.session_id.0.to_string(),
         "buffer_id": n.buffer_id.0.to_string(),
         "pane_name": n.pane_name,
@@ -1986,7 +2047,7 @@ pub fn json_tab(t: &TabState) -> Value {
         shells.push(json!({
             "session_id": n.session_id.0.to_string(),
             "pane_name": n.pane_name,
-            "kind": if n.kind == PaneKind::Terminal { "terminal" } else { "editor" },
+            "kind": pane_kind_name(n.kind),
             "buffer_id": n.buffer_id.0.to_string(),
             "keep": json_keep(&n.keep),
         }));
@@ -2088,10 +2149,11 @@ pub fn json_prompt_v2(p: &PromptV2Opened) -> Value {
     })
 }
 
-pub fn filter_workspace_for_caller(
-    ws: &WorkspaceState,
-    caller: &CallerContext,
-) -> WorkspaceState {
+pub(crate) fn visible_shell(caller: &CallerContext, space: SpaceId, node: &SplitNode) -> bool {
+    node.kind != PaneKind::Terminal || allows_session(caller, node.session_id.0, Some(space.0))
+}
+
+pub fn filter_workspace_for_caller(ws: &WorkspaceState, caller: &CallerContext) -> WorkspaceState {
     if caller.allowed_space_ids.is_empty() && caller.allowed_session_ids.is_empty() {
         return ws.clone();
     }
@@ -2113,23 +2175,33 @@ pub fn filter_workspace_for_caller(
         if !kept_spaces.contains(&tab.space_id.0) {
             continue;
         }
+        let mut filtered = tab.clone();
         if !caller.allowed_session_ids.is_empty() {
-            let mut has_term = false;
-            let mut has_allowed = false;
-            for n in &tab.nodes {
-                if !n.is_split && n.kind == PaneKind::Terminal && n.session_id.0 != 0 {
-                    has_term = true;
-                    if allows_session(caller, n.session_id.0, Some(tab.space_id.0)) {
-                        has_allowed = true;
-                    }
-                }
+            flatten_tab_nodes(&mut filtered);
+            // Keep the position of the active leaf even when several nodes
+            // refer to the same session (or are nonterminal panes).
+            let active = filtered.active_leaf as usize;
+            let mut visible_active = 0;
+            if filtered
+                .nodes
+                .get(active)
+                .is_some_and(|n| visible_shell(caller, tab.space_id, n))
+            {
+                visible_active = filtered.nodes[..active]
+                    .iter()
+                    .filter(|n| visible_shell(caller, tab.space_id, n))
+                    .count() as u32;
             }
-            if has_term && !has_allowed {
+            filtered
+                .nodes
+                .retain(|n| visible_shell(caller, tab.space_id, n));
+            if filtered.nodes.is_empty() {
                 continue;
             }
+            filtered.active_leaf = visible_active;
         }
         kept_tabs.insert(tab.tab_id.0);
-        out.tabs.push(tab.clone());
+        out.tabs.push(filtered);
     }
     for sp in &mut out.spaces {
         sp.tab_order.retain(|tid| kept_tabs.contains(&tid.0));
@@ -2211,9 +2283,11 @@ pub fn json_terminal_frame(frame: &TerminalFrame) -> Value {
 
 fn drain_client_frames(c: &mut WsClient) -> Vec<String> {
     let mut texts = Vec::new();
+    let mut consumed = 0;
     while !c.drop_flag && !c.closing {
-        match decode_ws_client_frame(&mut c.plain_rx) {
-            Ok(Some(frame)) => {
+        match decode_ws_client_frame(&c.plain_rx[consumed..]) {
+            Ok(Some((frame, size))) => {
+                consumed += size;
                 c.last_activity_ms = steady_now_ms();
                 match frame.opcode {
                     WS_OP_PING => {
@@ -2221,12 +2295,25 @@ fn drain_client_frames(c: &mut WsClient) -> Vec<String> {
                         c.queue_plain_bytes(&pong);
                     }
                     WS_OP_PONG => {
-                        c.ping_sent_ms = None;
+                        if frame.payload.is_empty() {
+                            c.ping_sent_ms = None;
+                        }
                     }
                     WS_OP_CLOSE => {
-                        let close = encode_ws_close(1000, "");
-                        c.queue_plain_bytes(&close);
-                        c.closing = true;
+                        if frame.payload.len() == 1 {
+                            c.send_close(1002, "invalid close payload");
+                        } else if frame.payload.len() >= 2 {
+                            let code = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
+                            if !matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999) {
+                                c.send_close(1002, "invalid close code");
+                            } else if std::str::from_utf8(&frame.payload[2..]).is_err() {
+                                c.send_close(1007, "invalid close reason");
+                            } else {
+                                c.send_close(code, "");
+                            }
+                        } else {
+                            c.send_close(1000, "");
+                        }
                         break;
                     }
                     WS_OP_TEXT => {
@@ -2246,6 +2333,10 @@ fn drain_client_frames(c: &mut WsClient) -> Vec<String> {
                         }
                     }
                     WS_OP_BINARY => {
+                        if c.frag_opcode.is_some() {
+                            c.send_close(1002, "unexpected fragment");
+                            break;
+                        }
                         if !frame.fin {
                             c.frag_opcode = Some(WS_OP_BINARY);
                             c.frag_buf = frame.payload;
@@ -2253,6 +2344,12 @@ fn drain_client_frames(c: &mut WsClient) -> Vec<String> {
                     }
                     WS_OP_CONT => {
                         if let Some(op) = c.frag_opcode {
+                            if frame.payload.len()
+                                > crate::ws_framing::MAX_WS_FRAME_BYTES - c.frag_buf.len()
+                            {
+                                c.send_close(1009, "message too large");
+                                break;
+                            }
                             c.frag_buf.extend_from_slice(&frame.payload);
                             if frame.fin {
                                 let full = std::mem::take(&mut c.frag_buf);
@@ -2284,6 +2381,7 @@ fn drain_client_frames(c: &mut WsClient) -> Vec<String> {
             }
         }
     }
+    c.plain_rx.drain(..consumed);
     texts
 }
 
@@ -2379,20 +2477,56 @@ pub fn serialize_ws_event(msg: &Message, seq: u64, epoch: u64, host: &str) -> Op
     }))
 }
 
-fn client_may_see_event(caller: &CallerContext, msg: &Message, local_host: &str) -> bool {
+pub(crate) fn filter_event_workspace(env: &mut Value, msg: &Message, caller: &CallerContext) {
+    if let Message::WorkspaceStateUpdated(w) = msg {
+        if caller.resource_scoped() {
+            env["payload"] = json_workspace(&filter_workspace_for_caller(&w.state, caller));
+        }
+    }
+}
+
+// A peer's session IDs and prompt IDs belong to the peer. Never look them
+// up in the gateway's store, even if the numeric IDs happen to match.
+pub(crate) fn event_allowed(
+    caller: &CallerContext,
+    msg: &Message,
+    host: &str,
+    local: Option<(&WorkspaceState, &crate::mcp::McpState)>,
+) -> bool {
     if let Message::FleetPeerUpdated(fp) = msg {
         return has_scopes(caller, Scope::FLEET_READ) && allows_host(caller, &fp.peer.id);
     }
-    if !allows_host(caller, local_host) {
+    if !allows_host(caller, host) {
         return false;
     }
+    let visible = |sid: SessionId| {
+        !caller.resource_scoped()
+            || (sid.0 != 0
+                && allows_session(
+                    caller,
+                    sid.0,
+                    local.and_then(|(ws, _)| find_session_space_id(ws, sid)),
+                ))
+    };
     match msg {
         Message::WorkspaceStateUpdated(_) => has_scopes(caller, Scope::WORKSPACE_READ),
-        Message::TerminalStatusUpdate(_)
-        | Message::TerminalLifecycleEvent(_)
-        | Message::AgentStatusUpdate(_) => has_scopes(caller, Scope::TERM_META),
-        Message::PromptV2Opened(_) | Message::PromptV2Result(_) => {
+        Message::TerminalStatusUpdate(t) => {
+            has_scopes(caller, Scope::TERM_META) && visible(t.session_id)
+        }
+        Message::TerminalLifecycleEvent(t) => {
+            has_scopes(caller, Scope::TERM_META) && visible(t.session_id)
+        }
+        Message::AgentStatusUpdate(t) => {
+            has_scopes(caller, Scope::TERM_META) && visible(t.session_id)
+        }
+        Message::PromptV2Opened(p) => {
+            has_scopes(caller, Scope::PROMPT_READ) && visible(p.session_id)
+        }
+        Message::PromptV2Result(r) => {
             has_scopes(caller, Scope::PROMPT_READ)
+                && visible(local.map_or(SessionId(0), |(_, mcp)| {
+                    mcp.prompt_session(r.prompt_id, r.prompt_epoch)
+                }))
         }
         _ => false,
     }
@@ -2437,14 +2571,16 @@ pub fn parse_opt_u64_field(req: &Value, key: &str) -> Result<Option<u64>, Proble
 }
 
 pub fn parse_signal_field(req: &Value, default_sig: Option<i32>) -> Result<i32, Problem> {
-    let Some(v) = req.get("signal") else {
+    let Some(v) = crate::ws_v2_dispatch::lookup_param(req, "signal") else {
         return default_sig.ok_or_else(|| Problem::invalid("missing signal"));
     };
     if v.is_null() {
         return default_sig.ok_or_else(|| Problem::invalid("missing signal"));
     }
     if let Some(n) = v.as_i64() {
-        if n > 0 && n < 64 {
+        // Workbench uses zero to request the default SIGHUP on close.
+        // terminal.signal always requires an actual signal.
+        if (n == 0 && default_sig == Some(0)) || (1..=64).contains(&n) {
             return Ok(n as i32);
         }
         return Err(Problem::invalid("invalid signal number"));
@@ -2752,7 +2888,11 @@ pub fn build_prompt_v2_answer_from_ws(req: &Value) -> Result<PromptV2Answer, Pro
             let selected_indices: Vec<i32> = item
                 .get("selected_indices")
                 .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_i64().map(|v| v as i32)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_i64().map(|v| v as i32))
+                        .collect()
+                })
                 .unwrap_or_default();
             let custom_text = item
                 .get("custom_text")
@@ -2781,7 +2921,11 @@ pub fn build_prompt_v2_answer_from_ws(req: &Value) -> Result<PromptV2Answer, Pro
         .unwrap_or(-1);
     let selected_indices: Vec<i32> = get_field("selected_indices")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_i64().map(|v| v as i32)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_i64().map(|v| v as i32))
+                .collect()
+        })
         .unwrap_or_default();
     let custom_text = get_field("custom_text")
         .and_then(|v| v.as_str())
@@ -2881,6 +3025,7 @@ pub fn build_welcome_json(
         "type": "welcome",
         "protocol": "side2.v2",
         "desktop": caller.auth_kind == "uds_peercred",
+        "buffer_review": false,
         "peer_id": local_id,
         "daemon_id": daemon_id.to_string(),
         "boot_id": boot_id,
