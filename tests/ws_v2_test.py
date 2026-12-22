@@ -1588,6 +1588,106 @@ def test_agent_indicators(exe: str, root: Path):
             expect("idle", "hook")
 
 
+def test_nanocoder(exe: str, root: Path, held: bool):
+    """Simulate a Node package launcher and a shell using only inert local PTYs."""
+    with ExitStack() as stack:
+        proc, ipc, path = start_daemon(exe, root, {"PATH": str(root)},
+                                       extra_args=["--holders"] if held else [])
+        stack.callback(stop_daemon, proc)
+        ws = stack.enter_context(closing(UnixWsClient(path)))
+        assert ws.recv_json()["type"] == "welcome"
+
+        def call(op, **params):
+            r = ws.call(op, params)
+            assert r["ok"], (op, r)
+            return r["payload"]
+
+        missing = ws.call("terminal.create", {"argv": ["nanocoder"], "cwd": str(root)})
+        assert not missing["ok"] and "nanocoder" in str(missing["error"]), missing
+        node = root / "node"
+        shutil.copy("/bin/sh", node)
+        script = root / "node_modules/@nanocollective/nanocoder/dist/cli.js"
+        script.parent.mkdir(parents=True)
+        # The fake Node is sh. No external npm, command file, or provider is run.
+        script.write_text(r"""
+        show() { printf '\033[2J\033[H'; printf '%s\n' "$@"; }
+        prompt() { show 'Allow once' '╭────────────╮' '│ > Ask anything... │' "$@" '╰────────────╯' '▶ normal mode on'; }
+        prompt
+        while read -r action; do
+            case "$action" in
+              work) prompt '│ ⠋ Press Esc to cancel · ctrl-o expand │' ;;
+              wait) show '╭────╮' '│ Yes, execute │' '│ No, cancel execution │' '│ Press Escape to cancel │' '╰────╯' ;;
+              ask) show '╭────╮' '│ Alpha │' '│ ↑/↓ to move · Enter to select · Esc to │' '│ cancel │' '╰────╯' ;;
+              ready) prompt ;;
+              quit) exit 0 ;;
+            esac
+        done
+        """)
+        (root / "nanocoder").symlink_to(script)
+        shutil.copy(script, root / "cli.js")
+        sid = call("terminal.create", cwd=str(root), cols=84, rows=26,
+                   argv=["/bin/sh", "-c", "node cli.js; node nanocoder --resume short; exec /bin/cat"])["session_id"]
+        stack.callback(ws.call, "terminal.close", {"session_id": sid, "signal": "SIGKILL"})
+
+        def send(action):
+            call("terminal.input", session_id=sid, data=action + "\n")
+
+        def expect(state, harness="nanocoder", question=False):
+            until = time.monotonic() + 4
+            while time.monotonic() < until:
+                row = next(r for r in call("terminal.list")["terminals"] if r["session_id"] == sid)
+                meta = next(r for r in call("agent.snapshot")["sessions"] if r["session_id"] == sid)
+                if ((row["harness"], row["agent_state"], row["question_pending"]) ==
+                        (harness, state, question) and (meta["harness"] or "") == harness
+                        and meta["state"] == state):
+                    assert not row["external_session_id"] and not meta["can_message"]
+                    assert not call("prompt.list")["prompts"]
+                    return meta
+                time.sleep(.05)
+            raise AssertionError((state, row, meta))
+
+        # The exact same screen in an unrelated cli.js cannot select this harness.
+        time.sleep(.45)
+        assert not call("terminal.list")["terminals"][0]["harness"]
+        send("quit")
+        expect("idle")
+        # An instantaneous reply need never draw a spinner. The hook must
+        # create a distinct, bounded round even on a completely static PTY.
+        def report():
+            return subprocess.check_output(
+                [exe, "ctl", "--socket", ipc, "report-agent", sid, "--state", "working",
+                 "--source", "hook", "--harness", "nanocoder"], text=True, timeout=5)
+
+        fast = set()
+        for _ in range(2):
+            assert report().startswith("working")
+            done = expect("idle")
+            assert done["round_state"] == "ended"
+            fast.add(done["round_id"])
+        assert len(fast) == 2
+        # An explicit operator status (no harness argument) takes precedence.
+        for state, expected in (("blocked", "blocked"), ("unknown", "idle")):
+            subprocess.check_call(
+                [exe, "ctl", "--socket", ipc, "report-agent", sid, "--state", state,
+                 "--source", "report"], stdout=subprocess.DEVNULL, timeout=5)
+            expect(expected)
+        send("work")
+        first = expect("working")["round_id"]
+        assert first not in fast
+        report()
+        send("wait")
+        assert expect("blocked")["needs_input"]
+        send("ask")
+        assert expect("blocked", question=True)["round_id"] == first
+        send("ready")
+        done = expect("idle")
+        assert done["round_state"] == "ended" and done["outcome"] is None
+        send("work")
+        assert expect("working")["round_id"] != first
+        send("quit")
+        assert expect("unknown", harness="")["round_id"] is None
+
+
 def test_fleet_metadata_before_attach(exe: str, root: Path):
     """A desktop monitoring a peer must see turns before opening any pane."""
     with ExitStack() as stack:
@@ -2809,6 +2909,8 @@ def main():
         test_owner_revision(exe, root / "older", legacy=True)
         test_forked_peer_fd_reuse(exe, root / "reuse")
         test_agent_indicators(exe, root / "indicators")
+        test_nanocoder(exe, root / "nd", False)
+        test_nanocoder(exe, root / "nh", True)
         test_fleet_metadata_before_attach(exe, root / "meta")
         test_fleet_remote_attach_and_streaming(exe, root / "fleet_remote")
         test_prompt_v2(exe, root / "prompt_v2")

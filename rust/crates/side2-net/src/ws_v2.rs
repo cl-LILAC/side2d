@@ -25,7 +25,7 @@ use side2_proto::{
     PromptV2Opened, SessionId, SpaceId, SpaceState, SplitNode, TabId, TabState, TerminalFrame,
     TerminalLifecycleKind, TerminalSummary, TranscriptUpdate, WorkspaceState, WIRE_CAP_AGENT_V1,
 };
-use side2_vt::{steady_now_ms, wall_now_ms};
+use side2_vt::{activity_source, question_pending, steady_now_ms, wall_now_ms};
 
 use crate::unix_io::{accept_unix_nonblock, bind_unix_listener, set_nonblock, Epoll};
 use crate::ws_framing::{
@@ -1974,14 +1974,6 @@ pub fn agent_state_str(s: AgentState) -> &'static str {
         AgentState::Blocked => "blocked",
         AgentState::Exited => "exited",
     }
-}
-
-fn question_pending(a: &AgentStatusUpdate) -> bool {
-    a.source.ends_with("+question") || a.source == "screen:question"
-}
-
-fn activity_source(a: &AgentStatusUpdate) -> &str {
-    a.source.strip_suffix("+question").unwrap_or(&a.source)
 }
 
 pub fn json_keep(k: &KeepSpec) -> Value {

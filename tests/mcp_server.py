@@ -88,6 +88,15 @@ def workspace_options(daemon):
                 assert {s["session_id"] for s in tool("list_terminals")["terminals"] if s["alive"]} == {
                     sp["session_id"], a["session_id"], b["session_id"], c["session_id"]}
                 assert not m.tool("side2_terminal_send", session_id=a["session_id"], text="alive\n")["isError"]
+                before = tool("list_spaces")["spaces"]
+                assert m.tool("side2_create_space", name="missing", template="nanocoder")["isError"]
+                assert tool("list_spaces")["spaces"] == before
+                (Path(tmp) / "nanocoder").symlink_to("/bin/cat")
+                nc = tool("create_space", name="nano", template="nanocoder", cwd="~/project")
+                assert nc["title"] == "Nanocoder"
+                keep = saved()["tabs"][0]["nodes"][0]["keep"]
+                assert keep["argv"] == ["nanocoder"] and keep["harness"] == "nanocoder"
+                assert not keep.get("external_session_id")
 
 
 def remote_detach(daemon, peer, *, compatible):

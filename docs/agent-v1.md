@@ -130,6 +130,10 @@ user with no set-ID or group/other write bits. Use an absolute working
 directory and 1–128 positive decimal space IDs. The API exposes no path,
 command, argument, environment or policy editor.
 
+[Nanocoder](nanocoder.md) is observable in an ordinary terminal with
+`can_message: false`. It has no managed launch profile. Adding a Nanocoder
+entry to the policy would invalidate the entire profile list.
+
 - Give an observer only `agent:observe`. Add `fleet:route` for remote methods.
   When restricting numeric resources on a remote credential, bind it to
   exactly one explicit host. The target enforces space and session filters.

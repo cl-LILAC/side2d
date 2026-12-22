@@ -29,7 +29,7 @@ pub fn parse_agent_state(s: &str) -> Option<AgentState> {
 }
 
 pub fn question_pending(a: &AgentStatusUpdate) -> bool {
-    a.source.ends_with(QUESTION_SUFFIX)
+    a.source.ends_with(QUESTION_SUFFIX) || a.source == "screen:question"
 }
 
 pub fn activity_source(a: &AgentStatusUpdate) -> &str {
@@ -351,29 +351,29 @@ pub fn visible_agent_harness(lines: &[String]) -> String {
     }
 }
 
-pub fn frame_plain_lines(frame: &TerminalFrame) -> Vec<String> {
-    let mut lines = Vec::with_capacity(frame.changed.len());
-    for row in &frame.changed {
-        let mut line = String::with_capacity(row.cells.len());
-        for cell in &row.cells {
-            if cell.grapheme.is_empty() {
-                line.push(' ');
-            } else {
-                for &cp in &cell.grapheme {
-                    if cp != 0 {
-                        if let Some(ch) = char::from_u32(cp) {
-                            line.push(ch);
-                        }
+pub(crate) fn plain_row(row: &side2_proto::Row) -> String {
+    let mut line = String::with_capacity(row.cells.len());
+    for cell in &row.cells {
+        if cell.grapheme.is_empty() {
+            line.push(' ');
+        } else {
+            for &cp in &cell.grapheme {
+                if cp != 0 {
+                    if let Some(ch) = char::from_u32(cp) {
+                        line.push(ch);
                     }
                 }
             }
         }
-        while line.ends_with(' ') {
-            line.pop();
-        }
-        lines.push(line);
     }
-    lines
+    while line.ends_with(' ') {
+        line.pop();
+    }
+    line
+}
+
+pub fn frame_plain_lines(frame: &TerminalFrame) -> Vec<String> {
+    frame.changed.iter().map(plain_row).collect()
 }
 
 pub fn parse_osc7501_payload(sid: SessionId, raw: &str) -> Option<AgentReport> {
@@ -591,7 +591,7 @@ impl AgentStatusTracker {
             self.alive = alive;
             self.harness = harness.to_owned();
             self.external_session_id = ext_id.to_owned();
-            self.registered = true;
+            self.registered = !harness.is_empty();
         }
         self.recompute();
     }

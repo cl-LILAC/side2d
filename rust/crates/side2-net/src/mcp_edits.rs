@@ -153,6 +153,7 @@ fn shell_spec(args: &Value, cwd: String) -> Result<(KeepSpec, String), Problem> 
             "claude" => ("claude", "Claude"),
             "codex" => ("codex", "Codex"),
             "agy" => ("agy", "Antigravity"),
+            "nanocoder" => ("nanocoder", "Nanocoder"),
             _ => return Err(Problem::invalid("unknown terminal template")),
         };
         keep.template_name = name.to_owned();

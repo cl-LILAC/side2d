@@ -1,5 +1,7 @@
 //! `side2ctl` CLI subcommand dispatcher (`tools/side2ctl.cpp`).
 
+mod nanocoder;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
@@ -50,8 +52,8 @@ fn usage_text() -> &'static str {
   send [--safe] [--force] <session_id> <text> | interrupt <session_id>\n\
   report-agent <session_id|env> --state <working|idle|blocked|unknown|exited> [--source S] [--detail D] [--harness H] [--external-id ID | --external-id-from-hook] [--seq N] [--round-id ID [--outcome completed|failed|cancelled]]\n\
   wait <session_id> [--timeout SEC]\n\
-  hook-install <claude|codex|agy> [--dry-run] [--config-path PATH]\n\
-  mcp-install <claude|codex|agy> [--profile NAME] [--dry-run] [--config-path PATH]\n\
+  hook-install <claude|codex|agy|nanocoder> [--dry-run] [--config-path PATH]\n\
+  mcp-install <claude|codex|agy|nanocoder> [--profile NAME] [--dry-run] [--config-path PATH]\n\
   register-session <session_id> --harness <name> --external-id <id> [--cwd DIR]\n\
   doctor [--json] [--ws-socket PATH]\n\
   recover-sessions [--status] [--session <id>] [--json]\n\
@@ -478,6 +480,9 @@ fn install_mcp_config(
     if !profile.is_empty() {
         validate_mcp_profile(&profile)?;
     }
+    if harness == "nanocoder" {
+        return nanocoder::install(dry_run, config_path, Some(&profile));
+    }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     let local_bin = format!("{home}/.local/bin/side2ctl");
     let bin = if Path::new(&local_bin).exists() {
@@ -571,7 +576,7 @@ fn install_mcp_config(
             "agy" => format!("{home}/.gemini/config/mcp_config.json"),
             _ => {
                 return Err(Problem::invalid(format!(
-                    "unknown harness (expected claude|codex|agy): {harness}"
+                    "unknown harness (expected claude|codex|agy|nanocoder): {harness}"
                 )))
             }
         }
@@ -613,6 +618,9 @@ fn install_harness_hooks(
     dry_run: bool,
     config_path: String,
 ) -> Result<i32, Problem> {
+    if harness == "nanocoder" {
+        return nanocoder::install(dry_run, config_path, None);
+    }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     let cfg_path = if config_path.is_empty() {
         match harness {
@@ -621,7 +629,7 @@ fn install_harness_hooks(
             "agy" => format!("{home}/.gemini/config/hooks.json"),
             _ => {
                 return Err(Problem::invalid(format!(
-                    "unknown harness (expected claude|codex|agy): {harness}"
+                    "unknown harness (expected claude|codex|agy|nanocoder): {harness}"
                 )))
             }
         }
@@ -999,7 +1007,7 @@ fn run_ctl_inner(args: &[String]) -> Result<i32, Problem> {
     match cmd.as_str() {
         "hook-install" => {
             if i >= args.len() {
-                return Err(Problem::invalid("hook-install requires <claude|codex|agy>"));
+                return Err(Problem::invalid("hook-install requires <claude|codex|agy|nanocoder>"));
             }
             let harness = args[i].clone();
             i += 1;
@@ -1021,7 +1029,7 @@ fn run_ctl_inner(args: &[String]) -> Result<i32, Problem> {
         }
         "mcp-install" => {
             if i >= args.len() {
-                return Err(Problem::invalid("mcp-install requires <claude|codex|agy>"));
+                return Err(Problem::invalid("mcp-install requires <claude|codex|agy|nanocoder>"));
             }
             let harness = args[i].clone();
             i += 1;

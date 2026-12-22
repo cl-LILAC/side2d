@@ -475,7 +475,8 @@ impl AgentDirectory {
         let harness = clean_label(&a.harness);
         let needs_replace = {
             let s = self.sessions.get(&id).unwrap();
-            (!s.harness.is_empty() && !harness.is_empty() && s.harness != harness)
+            (s.harness == "nanocoder" && harness.is_empty() && a.state == AgentState::Unknown)
+                || (!s.harness.is_empty() && !harness.is_empty() && s.harness != harness)
                 || (!s.external.is_empty()
                     && !a.external_session_id.is_empty()
                     && s.external != a.external_session_id)

@@ -51,7 +51,7 @@ use side2_proto::{
 };
 use side2_vt::{
     empty_agent_prompt, frame_plain_lines, question_pending, steady_now_ms, visible_agent_harness,
-    wall_now_ms, Terminal,
+    wall_now_ms, NanocoderScreen, Terminal,
 };
 
 use crate::activity_srv::ActivityServer;
@@ -316,6 +316,9 @@ pub(crate) struct AgentProbeState {
     pub(crate) direct: bool,
     pub(crate) screen_harness: String,
     screen_generation: Option<Generation>,
+    // Classify once per rendered frame, including screens from older PTY holders.
+    nanocoder_screen: Option<(Generation, NanocoderScreen)>,
+    nanocoder_working_until: u64,
     pub(crate) discovered_harness: String,
     pub(crate) discovered_external_id: String,
     pub(crate) next_probe_ms: u64,
@@ -323,11 +326,42 @@ pub(crate) struct AgentProbeState {
 }
 
 impl AgentProbeState {
+    fn nanocoder_hook(report: &side2_proto::AgentReport) -> bool {
+        report.source == "hook"
+            && report.harness == "nanocoder"
+            && report.external_session_id.is_empty()
+            && report.seq == 0
+            && matches!(
+                report.state,
+                AgentState::Working | AgentState::Idle | AgentState::Unknown
+            )
+    }
+
     // A missing process is not an exit signal. A shell, an editor or a
     // temporary /proc failure can all hide a still-running agent.
     fn observe_agent(&mut self, status: &AgentStatusUpdate, owned: bool) -> bool {
         let current = &self.process;
         if current.harness.is_empty() || current.start_time_ms == 0 {
+            // A Nanocoder session does not have a durable chat association.
+            // Drop it on a confirmed return to the shell, not on a failed
+            // /proc lookup or while a foreground tool borrows the terminal.
+            // A reattached pre-upgrade holder may also have the old
+            // session-end hook latched after Nanocoder has already gone.
+            let nanocoder_gone = match &self.last_agent {
+                Some(old) => old.harness == "nanocoder" && old.has_exited(),
+                None => self.epoch == 0 && status.harness == "nanocoder" && status.source == "hook",
+            };
+            if current.pid > 0 && current.harness.is_empty() && nanocoder_gone {
+                self.last_agent = None;
+                self.epoch += 1;
+                self.screen_harness.clear();
+                self.discovered_harness.clear();
+                self.discovered_external_id.clear();
+                self.nanocoder_screen = None;
+                self.nanocoder_working_until = 0;
+                self.previous_state = AgentState::Unknown;
+                return true;
+            }
             return false;
         }
         let restarted = self.last_agent.as_ref().is_some_and(|old| {
@@ -336,6 +370,10 @@ impl AgentProbeState {
                 || old.harness != current.harness
         });
         self.last_agent = Some(current.clone());
+        if restarted {
+            self.nanocoder_screen = None;
+            self.nanocoder_working_until = 0;
+        }
         let (harness, external) = if self.epoch != 0 || status.harness.is_empty() {
             (&self.discovered_harness, &self.discovered_external_id)
         } else {
@@ -348,11 +386,11 @@ impl AgentProbeState {
             &current.external_session_id
         };
         let changed = restarted
-            || (!harness.is_empty() && *harness != current.harness)
+            || ((self.epoch != 0 || !harness.is_empty()) && *harness != current.harness)
             || (conflict && (self.epoch == 0 || !external.is_empty()))
             || (!id.is_empty() && id != external && (self.epoch != 0 || !external.is_empty()));
         if !changed {
-            if !id.is_empty() && self.epoch == 0 {
+            if (!id.is_empty() || current.harness == "nanocoder") && self.epoch == 0 {
                 self.discovered_harness.clone_from(&current.harness);
                 self.discovered_external_id = id.to_owned();
             }
@@ -1130,7 +1168,9 @@ impl DaemonServer {
                 local_pid
             };
             let proc_info = probe_foreground_agent(if is_held { None } else { master_fd }, root);
-            probe.direct = proc_info.pid == root && direct_agent(root, &proc_info.harness);
+            probe.direct = proc_info.harness != "nanocoder"
+                && proc_info.pid == root
+                && direct_agent(root, &proc_info.harness);
             probe.process = proc_info;
             let id = probe.process.external_session_id.clone();
             // Do not recursively resolve other terminals while probing. Include
@@ -1172,10 +1212,45 @@ impl DaemonServer {
             }
         }
         let probe = self.probes.get_mut(&sid)?;
+        if alive && probe.process.harness == "nanocoder" {
+            // Do this after resolving the process, centrally for both local
+            // and held terminals. Existing holders may still report sticky
+            // working hooks or a generic question from historical text.
+            if ag.harness.is_empty() {
+                ag.harness = "nanocoder".into();
+            } else if ag.harness != "nanocoder" {
+                ag = AgentStatusUpdate {
+                    session_id: sid,
+                    harness: "nanocoder".into(),
+                    source: "process".into(),
+                    ..Default::default()
+                };
+            }
+            // Even an older holder's hook key is not a conversation ID.
+            ag.external_session_id.clear();
+            let activity = match probe.nanocoder_screen {
+                Some((seen, activity)) if seen == generation => activity,
+                _ => {
+                    let activity =
+                        NanocoderScreen::read(self.terminals.get(&sid)?.current_screen());
+                    probe.nanocoder_screen = Some((generation, activity));
+                    activity
+                }
+            };
+            if !matches!(activity, NanocoderScreen::Ready | NanocoderScreen::Unknown) {
+                // A visible spinner or dialog has taken over from the hint.
+                probe.nanocoder_working_until = 0;
+            }
+            activity.apply(&mut ag, now < probe.nanocoder_working_until);
+            return Some(ag);
+        }
         // Holder replies may already be in flight, including from older holders.
         if probe.epoch != 0 {
             if ag.harness != probe.discovered_harness
                 || ag.external_session_id != probe.discovered_external_id
+                // On return to the shell the last TUI may still be on
+                // screen, including old approvals detected by the holder.
+                || (probe.discovered_harness.is_empty() && ag.source.starts_with("screen:"))
             {
                 ag.harness.clone_from(&probe.discovered_harness);
                 ag.external_session_id
@@ -1284,6 +1359,7 @@ impl DaemonServer {
             };
             let ok = alive
                 && !ag.harness.is_empty()
+                && ag.harness != "nanocoder"
                 && ag.external_session_id.is_empty()
                 && !c.is_empty()
                 && now >= p.next_lookup_ms;
@@ -1321,7 +1397,8 @@ impl DaemonServer {
         probe.previous_state = ag.state;
         let new_attention = old_attention || newly_blocked;
         let direct = probe.direct;
-        let switched = probe.epoch != 0;
+        let switched =
+            probe.epoch != 0 && (!ag.harness.is_empty() || probe.published_harness == "nanocoder");
         let proc_harness = probe.process.harness.clone();
 
         let status_changed = !probe.has_published
@@ -1349,7 +1426,9 @@ impl DaemonServer {
             );
         }
 
-        if !ag.harness.is_empty() && (!ag.external_session_id.is_empty() || switched) {
+        // An empty identity after leaving Nanocoder must also clear any
+        // harness kept on the pane (used as a fallback by older clients).
+        if switched || (!ag.harness.is_empty() && !ag.external_session_id.is_empty()) {
             let reg = TerminalSessionRegister {
                 session_id: sid,
                 harness: ag.harness.clone(),
@@ -2806,6 +2885,7 @@ impl DaemonServer {
         let res = ht.drain_pushes();
         if let Some(probe) = self.probes.get_mut(&sid) {
             probe.screen_generation = None;
+            probe.nanocoder_screen = None;
             probe.next_probe_ms = 0;
         }
         self.terminals.insert(sid, ht);
@@ -3472,6 +3552,9 @@ impl DaemonServer {
             Message::TerminalResize(m) => (m.session_id, msg.clone(), true),
             Message::TerminalScrollbackRead(m) => (m.session_id, msg.clone(), true),
             Message::TerminalBlocksRead(m) => (m.session_id, msg.clone(), true),
+            // The daemon consumes these short-lived hints directly, even
+            // when the terminal belongs to a holder running an older build.
+            Message::AgentReport(m) if AgentProbeState::nanocoder_hook(m) => return Ok(false),
             Message::AgentReport(m) => {
                 let ReplyTo::Ipc { fd, .. } = &reply else {
                     return Ok(false);
@@ -3546,6 +3629,17 @@ impl DaemonServer {
         Ok(true)
     }
 
+    fn check_terminal_command(req: &TerminalCreate) -> Result<(), Problem> {
+        // A missing starter would otherwise create a pane that immediately
+        // exits with 127. Check on the destination, including Fleet launches.
+        if req.argv == ["nanocoder"] && !side2_core::is_executable_command("nanocoder") {
+            return Err(Problem::missing(
+                "nanocoder is missing from this host's side2d PATH",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn create_terminal(
         &mut self,
         req: &TerminalCreate,
@@ -3554,6 +3648,7 @@ impl DaemonServer {
         if self.terminals.len() + self.late_holders.len() + self.launching >= 128 {
             return Err(Problem::limit("terminal limit reached"));
         }
+        Self::check_terminal_command(req)?;
         let sid = SessionId(self.store.allocate_session_id()?);
         let obj = if self.use_holders {
             HeldTerminal::spawn_held(sid, req, self.id, &self.socket_path, &self.holders_dir())?
@@ -3627,6 +3722,7 @@ impl DaemonServer {
         {
             return Err(Problem::limit("terminal launch limit reached"));
         }
+        Self::check_terminal_command(req)?;
         let sid = SessionId(self.store.allocate_session_id()?);
         let cwd = req.cwd.clone();
         let tx = self.launch_tx.clone();
@@ -4038,6 +4134,33 @@ impl DaemonServer {
             Message::TerminalSessionRegister(m) => {
                 self.register_agent(&m)?;
                 Message::Ack(Ack {})
+            }
+            Message::AgentReport(m) if AgentProbeState::nanocoder_hook(&m) => {
+                // Nanocoder 1.32.0 has no end-of-turn hook. A fast reply
+                // can finish between screen samples. Start an observed
+                // round now, then let the current PTY settle it. Never
+                // latch a hook or attach a chat id to the holder.
+                let sid = m.session_id;
+                if let Some(probe) = self.probes.get_mut(&sid) {
+                    probe.next_probe_ms = 0;
+                }
+                let status = self
+                    .resolved_status(sid)
+                    .ok_or_else(|| Problem::missing("unknown terminal"))?;
+                if let Some(probe) = self
+                    .probes
+                    .get_mut(&sid)
+                    .filter(|p| p.process.harness == "nanocoder")
+                {
+                    probe.nanocoder_working_until = if m.state == AgentState::Working {
+                        steady_now_ms() + 150
+                    } else {
+                        0
+                    };
+                    Message::AgentStatusUpdate(self.publish_agent(sid, true).unwrap_or(status))
+                } else {
+                    Message::AgentStatusUpdate(status)
+                }
             }
             Message::AgentReport(mut m) => {
                 let target = self.resolve_hook_report_target(&caller, &m);
@@ -5533,6 +5656,47 @@ mod prompt_routing_tests {
 #[cfg(test)]
 mod foreground_tests {
     use super::*;
+
+    #[test]
+    fn nanocoder_reattached_stale_hook() {
+        let mut probe = AgentProbeState::default();
+        let status = AgentStatusUpdate {
+            source: "hook".into(),
+            harness: "nanocoder".into(),
+            state: AgentState::Idle,
+            ..Default::default()
+        };
+        assert!(!probe.observe_agent(&status, false));
+        probe.process.pid = 1;
+        assert!(probe.observe_agent(&status, false));
+        assert!(!probe.observe_agent(&status, false));
+    }
+
+    #[test]
+    fn nanocoder_shell_then_another_agent_without_a_resume_id() {
+        let mut probe = AgentProbeState::default();
+        let mut status = AgentStatusUpdate::default();
+        probe.process = ForegroundAgent {
+            harness: "nanocoder".into(),
+            pid: i32::MAX,
+            start_time_ms: 1,
+            ..Default::default()
+        };
+        assert!(!probe.observe_agent(&status, false));
+        assert_eq!(probe.discovered_harness, "nanocoder");
+        status.harness = "nanocoder".into();
+        probe.process = ForegroundAgent::default();
+        assert!(!probe.observe_agent(&status, false)); // Inconclusive /proc sample.
+        probe.process.pid = 1;
+        assert!(probe.observe_agent(&status, false));
+        assert!(probe.discovered_harness.is_empty());
+        assert!(!probe.observe_agent(&status, false));
+        probe.process.harness = "agy".into();
+        probe.process.start_time_ms = 10;
+        assert!(probe.observe_agent(&status, false));
+        assert_eq!(probe.discovered_harness, "agy");
+        assert!(!probe.observe_agent(&status, false));
+    }
 
     #[test]
     fn temporary_command_then_reused_pid_and_resume() {

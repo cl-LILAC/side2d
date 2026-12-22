@@ -168,6 +168,20 @@ pub fn session_id_from_fd_path(harness: &str, mut target_path: &str) -> String {
 }
 
 impl ForegroundAgent {
+    /// A tool borrowing the foreground does not imply that its parent
+    /// exited. Treat unreadable /proc data as inconclusive and detect PID reuse.
+    pub fn has_exited(&self) -> bool {
+        if self.pid <= 0 || self.start_time_ms == 0 {
+            return false;
+        }
+        let start = process_start_time_ms(self.pid);
+        if start != 0 {
+            return start != self.start_time_ms;
+        }
+        fs::metadata(format!("/proc/{}", self.pid))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }
+
     fn observe_id(&mut self, id: &str) {
         if self.ambiguous || id.is_empty() {
             return;
@@ -200,6 +214,33 @@ impl ForegroundAgent {
     }
 }
 
+// The npm launcher is a symlink to a scoped package's Node entry point.
+// Resolve only plausible launchers, never arbitrary process arguments. This
+// is identification for display, not authorization for direct_agent().
+fn nanocoder_process(pid: libc::pid_t, args: &[&str]) -> bool {
+    let name = |s: &str, file: &str| s.rsplit('/').next() == Some(file);
+    if name(args[0], "nanocoder") {
+        return fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|p| p.ends_with("nanocoder"));
+    }
+    let Some(script) = args.get(1) else {
+        return false;
+    };
+    if !["node", "nodejs", "bun"].iter().any(|n| name(args[0], n))
+        || !(name(script, "nanocoder")
+            || (name(script, "cli.js") && !script.contains("/@anthropic-ai/claude-code/")))
+    {
+        return false;
+    }
+    let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    if !["node", "nodejs", "bun"].iter().any(|n| exe.ends_with(n)) {
+        return false;
+    }
+    let script = Path::new(&format!("/proc/{pid}/cwd")).join(script);
+    fs::canonicalize(script).is_ok_and(|p| p.ends_with("@nanocollective/nanocoder/dist/cli.js"))
+}
+
 fn command_identity(pid: libc::pid_t) -> Option<ForegroundAgent> {
     let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let args: Vec<&str> = raw
@@ -212,6 +253,17 @@ fn command_identity(pid: libc::pid_t) -> Option<ForegroundAgent> {
     }
     fn basename(p: &str) -> &str {
         p.rsplit('/').next().unwrap_or(p)
+    }
+    if nanocoder_process(pid, &args) {
+        // Do not infer recovery identity from the hook key or a --resume
+        // argument. The active saved conversation can change within this PTY.
+        return Some(ForegroundAgent {
+            harness: "nanocoder".into(),
+            cwd: process_cwd(pid),
+            pid,
+            start_time_ms: process_start_time_ms(pid),
+            ..Default::default()
+        });
     }
     let mut name = basename(args[0]);
     let mut cmd_idx = 0usize;
@@ -424,4 +476,24 @@ pub fn holder_pty_child(holder_fd: RawFd) -> libc::pid_t {
         }
     }
     -1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreground_liveness_requires_positive_evidence() {
+        let pid = std::process::id() as i32;
+        let mut agent = ForegroundAgent {
+            pid,
+            start_time_ms: process_start_time_ms(pid),
+            ..Default::default()
+        };
+        assert!(!agent.has_exited());
+        agent.start_time_ms += 1;
+        assert!(agent.has_exited());
+        agent.start_time_ms = 0;
+        assert!(!agent.has_exited());
+    }
 }

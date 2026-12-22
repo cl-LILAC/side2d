@@ -408,7 +408,9 @@ of subsequent keyboard input on the same session during that interval.
 
 A new space, tab or shell accepts one of `template`, `command` and `argv`.
 The default template opens a shell. The other terminal templates are
-`claude`, `codex` and `agy`. Use `template: "none"` with
+`claude`, `codex`, `agy` and [`nanocoder`](nanocoder.md). The Nanocoder starter
+runs `argv: ["nanocoder"]` and checks the destination daemon's PATH. Keep
+metadata alone cannot resume a Nanocoder conversation. Use `template: "none"` with
 `side2_create_space` for an empty space. Templates default to `keep: true`.
 Explicit commands and argument lists default to `keep: false`. The keep
 setting controls saved launch details for recovery.

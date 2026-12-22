@@ -719,7 +719,7 @@ pub fn mcp_tools_list() -> Value {
                 "name": {"type": "string"},
                 "title": {"type": "string"},
                 "cwd": {"type": "string"},
-                "template": {"enum": ["none", "shell", "claude", "codex", "agy"], "type": "string"},
+                "template": {"enum": ["none", "shell", "claude", "codex", "agy", "nanocoder"], "type": "string"},
                 "command": {"type": "string"},
                 "argv": {"type": "array", "items": {"type": "string"}},
                 "keep": {"type": "boolean"},

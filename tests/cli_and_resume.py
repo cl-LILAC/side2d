@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,116 @@ def wait_sock(sock):
     raise RuntimeError("daemon socket did not accept connections")
 
 
+def nanocoder_install(ctl, root):
+    # Exercise the actual installers without contacting a daemon, provider,
+    # user configuration, or anything inherited from an enclosing SIDE2 PTY.
+    home = root / "private home 'quoted'"
+    config = home / "custom"
+    config.mkdir(parents=True)
+    alias = home / ".local/bin/side2ctl"
+    alias.parent.mkdir(parents=True)
+    alias.symlink_to(ctl.resolve())
+    env = dict(HOME=str(home), PATH="/usr/bin:/bin", NANOCODER_CONFIG_DIR=str(config),
+               XDG_CONFIG_HOME=str(root / "xdg"), XDG_RUNTIME_DIR=str(root / "run"))
+    secret = "private_fixture_do_not_log"
+
+    def install(kind, *args, fail=False, **overrides):
+        r = subprocess.run([alias, kind + "-install", "nanocoder", *args], cwd=root,
+                           env={**env, **overrides}, text=True, capture_output=True, timeout=5)
+        assert secret not in r.stdout + r.stderr
+        assert bool(r.returncode) == fail, r
+        return r
+
+    cfg = config / "agents.config.json"
+    mcp = config / ".mcp.json"
+    events = {"session-start": "idle", "session-end": "idle",
+              "user-prompt-submit": "working", "pre-tool-use": "working"}
+    custom = {"name": "custom", "command": secret}
+    hooks = {}
+    for event, state in events.items():
+        old = ('[ -n "${SIDE2_SESSION_ID:-}" ] && (side2ctl --socket "${SIDE2_SOCKET:-}" '
+               'report-agent "$SIDE2_SESSION_ID" --state ' + state +
+               ' --source hook --harness nanocoder >/dev/null 2>&1 || true)')
+        hooks[event] = [custom, {"name": "side2-" + event, "command": old, "timeout": 4567}]
+    cfg.write_text(json.dumps({"nanocoder": {"hooks": hooks, "providers": [secret]}}))
+    (root / cfg.name).write_text(cfg.read_text())
+    before = cfg.read_bytes()
+    dry = install("hook", "--dry-run")
+    assert "replace" in dry.stderr and "4567" in dry.stdout and before == cfg.read_bytes()
+    assert "xdg/nanocoder" in install("hook", "--dry-run", NANOCODER_CONFIG_DIR="").stdout
+    install("hook")
+    ns = json.loads(cfg.read_text())["nanocoder"]
+    assert ns["providers"] == [secret] and ns.keys() == {"hooks", "providers"}
+    assert ns["hooks"].keys() == events.keys()
+    for event in events:
+        first, ours = ns["hooks"][event]
+        assert first == custom and ours["timeout"] == 4567
+        cmd = ours["command"]
+        assert "--harness nanocoder" in cmd and "--external-id" not in cmd
+        for extra in ({}, {"SIDE2_SESSION_ID": "1"},
+                      {"SIDE2_SESSION_ID": "1", "SIDE2_SOCKET": str(root / "missing.sock")}):
+            subprocess.run(["/bin/sh", "-c", cmd], env={**env, **extra}, check=True, timeout=4)
+
+    # An IPC connection can succeed with a stopped daemon. Even that case
+    # must return success before Nanocoder's own hook budget expires.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stalled:
+        path = str(root / "stalled.sock")
+        stalled.bind(path)
+        stalled.listen()
+        cmd = ns["hooks"]["user-prompt-submit"][1]["command"]
+        subprocess.run(["/bin/sh", "-c", cmd], check=True, timeout=2.5,
+                       env={**env, "SIDE2_SESSION_ID": "1", "SIDE2_SOCKET": path})
+        stalled.settimeout(.5)
+        conn, _ = stalled.accept()
+        conn.close()
+
+    old = dict(command="side2ctl", args=["mcp"], timeout=4321, enabled=False,
+               alwaysAllow=["existing"], env={"TOKEN": secret})
+    mcp.write_text(json.dumps({"mcpServers": {"other": custom, "side2": old}}))
+    (root / mcp.name).write_text(mcp.read_text())
+    warnings = install("mcp", "--dry-run", NANOCODER_MCPSERVERS=secret).stderr
+    assert all(note in warnings for note in ("60 seconds", "disabled", "project", "environment"))
+    install("mcp", SIDE2_SESSION_ID="123456", SIDE2_SOCKET="/never/save")
+    servers = json.loads(mcp.read_text())["mcpServers"]
+    assert servers["other"] == custom
+    assert servers["side2"] == {**old, "transport": "stdio", "command": str(alias),
+                                "env": {"TOKEN": secret, "XDG_RUNTIME_DIR": env["XDG_RUNTIME_DIR"]},
+                                "toolTimeout": 86400000}
+    for kind, f in (("hook", cfg), ("mcp", mcp)):
+        before = f.stat()
+        install(kind)
+        assert f.stat().st_ino == before.st_ino and f.stat().st_mtime_ns == before.st_mtime_ns
+    install("mcp", "--profile", "different", fail=True)
+    startup = ns["hooks"]["session-start"][1]
+    startup["timeout"] = 500
+    cfg.write_text(json.dumps({"nanocoder": ns}))
+    before = cfg.read_bytes()
+    assert "timeout" in install("hook", fail=True).stderr and cfg.read_bytes() == before
+    startup["timeout"] = 4567
+    startup["command"] = secret
+    for kind, f, data in (
+        ("hook", cfg, {"nanocoder": ns}),
+        ("mcp", mcp, {"mcpServers": {"side2": {**old, "command": "foreign"}}}),
+        ("mcp", mcp, {"mcpServers": {"side2": {**old, "env": {"SIDE2_SESSION_ID": "23"}}}}),
+    ):
+        f.write_text(json.dumps(data))
+        before = f.read_bytes()
+        install(kind, "--dry-run", fail=True)
+        install(kind, fail=True)
+        assert f.read_bytes() == before
+    cfg.write_text('{"nanocoder":{},"nanocoder":{}}')
+    install("hook", fail=True)
+    # A new global config should be private and avoid changing execution mode.
+    explicit = root / "new-home" / "agents.config.json"
+    install("hook", "--config-path", explicit)
+    assert explicit.stat().st_mode & 0o777 == 0o600
+    assert json.loads(explicit.read_text())["nanocoder"].keys() == {"hooks"}
+    explicit.unlink()
+    explicit.symlink_to(cfg)
+    install("hook", "--config-path", explicit, fail=True)
+    assert explicit.is_symlink()
+
+
 def main(daemon_path):
     daemon = Path(daemon_path).resolve()
     ctl = daemon.with_name("side2ctl")
@@ -45,6 +156,7 @@ def main(daemon_path):
         proc = subprocess.Popen([str(daemon), "--socket", str(sock), "--state-dir", str(state)], cwd=tmp, env=env)
         try:
             wait_sock(sock)
+            nanocoder_install(ctl, tmp)
             # 1. Space CRUD
             sp1 = int(run_ctl(ctl, sock, "space", "new", "alpha", "--cwd", str(tmp)))
             sp2 = int(run_ctl(ctl, sock, "space", "new", "beta", "--cwd", "/tmp"))
@@ -85,7 +197,7 @@ def main(daemon_path):
             previous = os.umask(0o022)
             try:
                 for cmd in ("mcp-install", "hook-install"):
-                    for harness in ("claude", "agy", "codex"):
+                    for harness in ("claude", "agy", "codex", "nanocoder"):
                         cfg = tmp / (cmd + "-" + harness)
                         args = (cmd, harness, "--config-path", cfg)
                         run_ctl(ctl, sock, *args)

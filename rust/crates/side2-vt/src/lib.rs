@@ -2,10 +2,12 @@
 //! `Terminal` owner, and unified `AgentStatusTracker`.
 
 pub mod agent_status;
+mod nanocoder;
 pub mod pty;
 mod screen;
 
 pub use agent_status::*;
+pub use nanocoder::NanocoderScreen;
 pub use pty::{steady_now_ms, wall_now_ms, Terminal, SYNC_HOLD_TIMEOUT_MS};
 pub use screen::TerminalScreen;
 
