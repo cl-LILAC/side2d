@@ -1,7 +1,8 @@
 # side2.v2 client contract
 
-The server implements the protocol in [ws_v2.cpp](../daemon/ws_v2.cpp).
-[ops.cpp](../daemon/ops.cpp) defines the method scope and replay classification.
+The [gateway](../rust/crates/side2-net/src/ws_v2.rs) handles the connection.
+[Dispatch](../rust/crates/side2-net/src/ws_v2_dispatch.rs) implements the methods.
+[Operations](../rust/crates/side2-core/src/ops.rs) defines method scopes and replay rules.
 See [desktop operations](desktop-v2.md) for the local desktop extensions.
 
 ## Connection and envelopes
@@ -22,15 +23,15 @@ and [RFC 9525](https://www.rfc-editor.org/rfc/rfc9525.html).
 
 ## TLS deployment
 
-To secure both TCP protocols on their existing ports, install a private
+To enable TLS on the configured TCP listeners, install a private
 directory `$XDG_CONFIG_HOME/side2/wss` (default `~/.config/side2/wss`)
 owned by the service user, mode `0700`. Put the PEM chain in
 `chain.pem` and the private service key in `key.pem`, mode `0600`.
 Stage the directory on the same filesystem, verify the SANs, chain,
 matching key and expiry, then rename it into place and restart the
-daemon and any v1 bridge. Neither service creates new listeners from this
-directory alone. With this directory present both services require TLS
-on all configured TCP ports, including loopback. Explicit certificate
+daemon. This directory alone does not open any ports. With the identity
+present the daemon requires TLS on all configured WebSocket TCP ports,
+including loopback. Explicit certificate
 paths override the installed pair. An incomplete pair stops startup.
 Supply clients with the **public** issuer certificate separately. Do
 not distribute the issuer's key or a server's key to clients.
@@ -82,11 +83,10 @@ restart. It reports the running v2 listeners, optional store failures,
 recovery counts, active token lifetime counts (including v1-only
 credentials), and active and total mesh pins. A null field means unknown.
 A zero next expiry means no active token has a scheduled expiry. The
-v1 process check covers local bridges using the same executable and
-reports explicit compatibility flags. It cannot attest another binary
-or prove that a port negotiated TLS. Check the bridge startup address
-and verify the chain and each configured DNS or IP identity on both
-ports from the clients' routes. Confirm plaintext is rejected and a
+Rust daemon has retired the v1 phone bridge. Legacy metadata in the
+report cannot establish whether an older binary is running or a port
+negotiated TLS. Verify the chain and each configured DNS or IP identity
+from the clients' routes. Confirm plaintext is rejected and a
 missing bearer receives HTTP 401 inside TLS before using a credential.
 
 The hub is trusted to authorize forwarded requests. Session IDs are
@@ -124,6 +124,10 @@ For each connected authorized host request workspace.get, terminal.list
 and prompt.list. Apply the three snapshots independently in any reply order.
 Key entities by peer and ID. Drop outstanding requests when a connection
 ends. Preserve drafts, reattach visible terminals and fetch fresh snapshots.
+
+The optional `buffer_review` boolean is false on the headless Rust daemon.
+The desktop flag still grants workspace operations on the local Unix socket.
+Older desktop builds may omit `buffer_review` and implement the editor APIs.
 
 On the local Unix socket, a desktop using same-user peer credentials starts
 receiving authorized events for a remote host when it requests that host's
@@ -203,18 +207,13 @@ indices. Desktop methods require local peer credentials at the hub.
 | transcript.unsubscribe | subscription_id, session_id or path | removed count |
 | image.fetch | path, cwd?, max_bytes? | path, mime_type, data_base64, mtime_ms |
 | image.upload | session_id, mime_type, data_base64 | host, session_id, path, mime_type, size_bytes |
-| buffer.list | — | buffers[] |
-| buffer.open | path | buffer snapshot |
-| buffer.get | buffer_id | buffer snapshot |
-| buffer.highlights | buffer_id | highlight spans |
-| buffer.proposals | buffer_id | proposal listing |
-| buffer.annotations | buffer_id | annotations |
-| buffer.diagnostics | buffer_id | diagnostics |
-| buffer.resolve | buffer_id, proposal_id, index, accept | applied |
+| buffer.list | — | buffers[] (empty on headless builds) |
+| buffer.highlights, buffer.proposals, buffer.annotations, buffer.diagnostics | buffer_id | empty items[] on headless builds |
+| buffer.open, buffer.get, buffer.resolve | legacy editor requests | unavailable when buffer_review is false |
 | fleet.status | — | local, hosts[] |
-| fleet.peer.upsert | peer_id, ssh, label?, auto_connect? | applied |
-| fleet.peer.remove | peer_id | applied |
-| fleet.peer.reconnect | peer_id | applied |
+| fleet.peer.upsert | peer_id, ssh, label?, auto_connect? | peer description |
+| fleet.peer.remove | peer_id | id, removed |
+| fleet.peer.reconnect | peer_id | id, reconnecting |
 | token.issue | label, scopes, spaces[]?, space_ids[]?, session_ids[]?, hosts[]?, ttl_ms?, v1_only? | token metadata and one-time secret |
 | token.list | — | token metadata |
 | token.revoke | token_id | revocation status |
@@ -279,8 +278,8 @@ the host, session, file size, type and generated path before adding the
 path to an editable prompt. Only send the prompt on explicit user action.
 A timeout can leave a temporary file. Never replay uploads automatically.
 
-Build the daemon with libpng 1.6 and zlib development files. The static
-builder includes both archives and checks the resulting runtime dependencies.
+The Rust workspace pins the PNG decoder in Cargo.lock. The static
+builder checks the resulting runtime dependencies.
 
 ## Events and attachment lifetime
 
@@ -351,11 +350,11 @@ The owner checks the workspace revision on tab.update, tab.rename and
 tab.select_shell using WireCapTabUpdateIfRevision (bit 8). Space renames,
 shell additions and conditional last-shell closes use WireCapWorkspaceEdits
 (bit 10). The owner checks before spawning an additional shell. A stale
-request starts no process. The hub, CLI, console and bridge report an error
+request starts no process. The hub and CLI report an error
 if a required capability is missing. Legacy IPC TabUpdate remains unchanged.
 
 On one session, the delayed Enter for an MCP submission precedes subsequent
-CLI, key, paste and bridge input. The daemon accepts up to 256 deferred items
+CLI, key, paste and WebSocket input. The daemon accepts up to 256 deferred items
 and 4 MiB per session. Queued input is discarded if the terminal exits.
 An acknowledgement confirms acceptance by the daemon, with no guarantee
 that a process acted on the input.
@@ -384,7 +383,41 @@ rechecks session identity before binding a path. A changed session can
 produce `not_found` and a subsequent subscription can resolve its new identity.
 
 MCP terminal reads share one 2.5-second deadline across the holder queries.
-Workspace context snapshots editor state before asking the file worker for
-Git status. File search and Git status share a four-request queue. These
-limits cover the named operations. Compound workspace writes and reboot
-recovery still serialize some shell launches on the daemon loop.
+Headless MCP workspace context includes an empty editor view and up to
+8192 bytes of Git status from the daemon working directory. At most four
+status processes run at once, each with a 500 ms budget. Compound workspace
+writes and reboot recovery still serialize some launches on the daemon loop.
+
+Use `host` on fleet-aware MCP tools to select a configured peer by ID or
+unambiguous label. Remote calls require the routing scope and the tool's
+own scopes. They are never retried automatically. A terminal send receipt
+acknowledges queuing input. With `submit`, a nonempty body that lacks a
+final CR gets a separate Enter after 60 ms. The daemon preserves the order
+of subsequent keyboard input on the same session during that interval.
+
+### MCP workspace operations
+
+A new space, tab or shell accepts one of `template`, `command` and `argv`.
+The default template opens a shell. The other terminal templates are
+`claude`, `codex` and `agy`. Use `template: "none"` with
+`side2_create_space` for an empty space. Templates default to `keep: true`.
+Explicit commands and argument lists default to `keep: false`. The keep
+setting controls saved launch details for recovery.
+
+`side2_add_shell` makes the appended shell active within the target tab.
+`side2_split_pane` is a flat shell alias that preserves the active shell
+unless `focus` is true. Both accept a tab or terminal ID, and default to
+the caller's tab when the caller has a bound terminal. A true `focus`
+selects the target space and tab.
+
+Closing a tab or pane terminates its terminals by default. To remove only
+the workspace entry, send `terminate_terminals: false` to `side2_close_tab`
+or `terminate_terminal: false` to `side2_close_pane`. The detached sessions
+remain available by ID. Hubs check the negotiated MCP workspace capability
+(bit 16) before routing these options to a peer. Upgrade the hub and owner
+before relying on detach. Earlier Rust owners could silently terminate the
+process.
+
+The headless server advertises the empty buffer list for discovery. A stale
+client calling an editor operation receives an error. Opening an editor pane
+never starts a shell as a fallback.

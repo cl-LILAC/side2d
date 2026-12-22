@@ -1,5 +1,8 @@
 # side2 Phone Protocol v1
 
+> Historical reference for the retired phone bridge. The Rust daemon and
+> SIDE2 Remote use the [side2.v2 client contract](side2-v2.md).
+
 A small JSON-over-WebSocket protocol for driving a side2 desktop from a phone:
 see which agents need attention, answer `side2_ask_user` questions, watch and
 type into terminals, and read agent transcripts.
