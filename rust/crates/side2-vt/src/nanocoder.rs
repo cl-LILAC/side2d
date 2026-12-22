@@ -41,6 +41,31 @@ fn inside(line: &str) -> Option<&str> {
     Some(line.strip_prefix('│')?.strip_suffix('│')?.trim())
 }
 
+// Architect uses a single heavy left border, with no rounded box.
+// Its heading and file list can scroll off. Match the current controls
+// together, including the distinct revision editor below the file list.
+fn architect_review(tail: &[String]) -> bool {
+    let mut footer = String::new();
+    let rows = tail
+        .iter()
+        .take(14)
+        .take_while(|row| row.trim_start().starts_with('┃'))
+        .count();
+    for row in tail[..rows].iter().rev() {
+        let text = row.trim_start().trim_start_matches('┃').trim();
+        if !text.is_empty() {
+            if !footer.is_empty() {
+                footer.push(' ');
+            }
+            footer.push_str(text);
+        }
+    }
+    (footer.contains("Revert & Revise")
+        && footer.ends_with("↑/↓ to move · Enter to select · Esc to keep"))
+        || (footer.contains("Press Enter to submit, Escape to go back")
+            && footer.ends_with("Restore the files and ask the model to revise its changes"))
+}
+
 impl NanocoderScreen {
     pub fn read(frame: &TerminalFrame) -> Self {
         if !frame.is_full_snapshot {
@@ -95,6 +120,9 @@ impl NanocoderScreen {
         if has_mode && tail.iter().take(4).any(|s| busy(s.trim())) {
             return Self::Working;
         }
+        if architect_review(tail) {
+            return Self::Review;
+        }
         let Some(bottom) = tail
             .iter()
             .take(4)
@@ -143,10 +171,8 @@ impl NanocoderScreen {
             || footer.ends_with("Press Enter to submit, Escape to go back")
         {
             Self::Question
-        } else if (footer.ends_with("↑/↓ to move · Enter to select · Esc to request changes")
-            && footer.contains("Yes, execute this plan"))
-            || (footer.ends_with("↑/↓ to move · Enter to select · Esc to keep")
-                && footer.contains("Revert & Revise"))
+        } else if footer.ends_with("↑/↓ to move · Enter to select · Esc to request changes")
+            && footer.contains("Yes, execute this plan")
         {
             Self::Review
         } else if footer.ends_with("Press Escape to cancel")
@@ -256,6 +282,24 @@ mod tests {
         assert_eq!(review, NanocoderScreen::Review);
         review.apply(&mut update, true);
         assert_eq!(update.state, AgentState::Blocked);
+    }
+
+    #[test]
+    fn architect_menu_and_revision_editor_need_current_controls() {
+        let menu = "   ┃ > Keep\n   ┃ Revert\n   ┃ Revert & Revise\n   ┃\n   ┃ Keep all changes made during this Architect turn\n   ┃ ↑/↓ to move · Enter to select · Esc\n   ┃ to keep\n   ┃";
+        let revise = "┃ > draft\n┃ Press Enter to submit, Escape to go back\n┃ Restore the files and ask the model\n┃ to revise its changes\n┃";
+        for text in [menu, revise] {
+            assert_eq!(classify(text), NanocoderScreen::Review);
+            assert_eq!(classify(&format!("{text}\n$")), NanocoderScreen::Unknown);
+            assert_eq!(
+                classify(&format!("{text}\n╭────╮\n│ > │\n╰────╯\n◈ architect")),
+                NanocoderScreen::Ready
+            );
+        }
+        assert_eq!(
+            classify("┃ ↑/↓ to move · Enter to select · Esc to keep"),
+            NanocoderScreen::Unknown
+        );
     }
 
     #[test]

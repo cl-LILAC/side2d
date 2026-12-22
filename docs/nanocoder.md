@@ -68,7 +68,7 @@ layout can show Unknown.
 | Idle | The input box and mode line are visible. A draft can already be present. |
 | Working | A spinner or a brief prompt or tool hook signals activity. Wait for the next state. |
 | Blocked with a SIDE2 card | Answer the matching live card in Mission Control or Agent Inbox. |
-| Blocked without a card | Open Term to handle folder trust, a tool approval, plan review or a native question. |
+| Blocked without a card | Open Term to handle folder trust, a tool approval, Plan or Architect review, or a native question. |
 | Unknown | Inspect the PTY. The evidence is incomplete. Returning to a live shell clears Nanocoder's identity. |
 
 A native question sets `question_pending` without creating an answerable
