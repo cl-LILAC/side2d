@@ -11,6 +11,7 @@ pub struct ForegroundAgent {
     pub external_session_id: String,
     pub cwd: String,
     pub pid: libc::pid_t,
+    pub ambiguous: bool,
     pub start_time_ms: u64,
 }
 
@@ -166,31 +167,37 @@ pub fn session_id_from_fd_path(harness: &str, mut target_path: &str) -> String {
     }
 }
 
-fn open_fd_session_id(pid: libc::pid_t, harness: &str) -> String {
-    let Ok(rd) = fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return String::new();
-    };
-    let mut fallback = String::new();
-    for (seen, ent) in rd.flatten().enumerate() {
-        if seen >= 256 {
-            break;
+impl ForegroundAgent {
+    fn observe_id(&mut self, id: &str) {
+        if self.ambiguous || id.is_empty() {
+            return;
         }
-        let Ok(target) = fs::read_link(ent.path()) else {
-            continue;
-        };
-        let ts = target.to_string_lossy();
-        let id = session_id_from_fd_path(harness, &ts);
-        if id.is_empty() {
-            continue;
-        }
-        if ts.ends_with(".lock") || ts.ends_with(".jsonl") {
-            return id;
-        }
-        if fallback.is_empty() {
-            fallback = id;
+        if self.external_session_id.is_empty() {
+            self.external_session_id.push_str(id);
+        } else if self.external_session_id != id {
+            self.external_session_id.clear();
+            self.ambiguous = true;
         }
     }
-    fallback
+
+    fn inspect_fds(&mut self) {
+        let Ok(rd) = fs::read_dir(format!("/proc/{}/fd", self.pid)) else {
+            return;
+        };
+        for (seen, ent) in rd.flatten().enumerate() {
+            if seen >= 256 {
+                self.external_session_id.clear();
+                self.ambiguous = true;
+                break;
+            }
+            if let Ok(target) = fs::read_link(ent.path()) {
+                let path = target.to_string_lossy();
+                if !path.ends_with(" (deleted)") {
+                    self.observe_id(&session_id_from_fd_path(&self.harness, &path));
+                }
+            }
+        }
+    }
 }
 
 fn command_identity(pid: libc::pid_t) -> Option<ForegroundAgent> {
@@ -244,7 +251,11 @@ fn command_identity(pid: libc::pid_t) -> Option<ForegroundAgent> {
         owned_name.as_str()
     };
 
+    if harness == "codex" && args.get(cmd_idx + 1) == Some(&"app-server") {
+        return None;
+    }
     let mut found = ForegroundAgent {
+        ambiguous: false,
         harness: harness.to_string(),
         external_session_id: String::new(),
         cwd: process_cwd(pid),
@@ -271,14 +282,11 @@ fn command_identity(pid: libc::pid_t) -> Option<ForegroundAgent> {
             ""
         };
         if valid_session_id(id) {
-            found.external_session_id = id.to_string();
-            break;
+            found.observe_id(id);
         }
         i += 1;
     }
-    if found.external_session_id.is_empty() {
-        found.external_session_id = open_fd_session_id(pid, &found.harness);
-    }
+    found.inspect_fds();
     Some(found)
 }
 
@@ -297,7 +305,8 @@ pub fn probe_foreground_agent(master_fd: Option<RawFd>, root_pid: libc::pid_t) -
                 if tp.foreground > 0 && !candidate_pids.contains(&tp.foreground) {
                     candidate_pids.push(tp.foreground);
                 }
-                if tp.group > 0 && !candidate_pids.contains(&tp.group) {
+                if tp.group == tp.foreground && tp.group > 0 && !candidate_pids.contains(&tp.group)
+                {
                     candidate_pids.push(tp.group);
                 }
                 // Scan children of root_pid in the same tty/session if foreground group leader isn't the agent
@@ -307,6 +316,7 @@ pub fn probe_foreground_agent(master_fd: Option<RawFd>, root_pid: libc::pid_t) -
                             if let Some(ctp) = read_tty_proc(cpid) {
                                 if ctp.tty == tp.tty
                                     && ctp.session == tp.session
+                                    && ctp.group == tp.foreground
                                     && !candidate_pids.contains(&cpid)
                                 {
                                     candidate_pids.push(cpid);
@@ -315,7 +325,7 @@ pub fn probe_foreground_agent(master_fd: Option<RawFd>, root_pid: libc::pid_t) -
                         }
                     }
                 }
-                if !candidate_pids.contains(&root_pid) {
+                if tp.group == tp.foreground && !candidate_pids.contains(&root_pid) {
                     candidate_pids.push(root_pid);
                 }
             }

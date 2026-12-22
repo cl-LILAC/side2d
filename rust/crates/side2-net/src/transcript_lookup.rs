@@ -32,6 +32,7 @@ pub(crate) enum LookupClient {
 }
 
 struct Identity {
+    epoch: u64,
     created: u64,
     alive: bool,
     harness: String,
@@ -136,6 +137,7 @@ impl DaemonServer {
             &probe.process.cwd
         };
         Some(Identity {
+            epoch: probe.epoch,
             created: probe.created_ms,
             alive: self.terminals.get(&sid)?.summary.alive,
             harness: status.harness,
@@ -271,6 +273,18 @@ impl DaemonServer {
         let mut observed_cwd = String::new();
         let mut origin = None;
         if let Some(current) = &identity {
+            if let Some(p) = self.probes.get(&sid).filter(|p| p.epoch != 0) {
+                // A directory match alone cannot identify a replacement agent.
+                if (!query.harness.is_empty() && query.harness != current.harness)
+                    || (!query.external_session_id.is_empty()
+                        && query.external_session_id != current.external)
+                    || (current.external.is_empty() && (p.process.ambiguous || current.start == 0))
+                {
+                    return Err(Problem::missing(
+                        "waiting for verified foreground conversation",
+                    ));
+                }
+            }
             if query.harness.is_empty() {
                 query.harness.clone_from(&current.harness);
             }
@@ -364,6 +378,7 @@ impl DaemonServer {
         };
         let path = found.path;
         if path.path.is_empty()
+            || before.epoch != now.epoch
             || before.created != now.created
             || before.alive != now.alive
             || before.start != now.start
@@ -393,6 +408,11 @@ impl DaemonServer {
                 probe
                     .discovered_external_id
                     .clone_from(&path.external_session_id);
+                if probe.epoch != 0 {
+                    if let Some(t) = self.terminals.get_mut(&sid) {
+                        let _ = t.set_agent_identity(&path.harness, &path.external_session_id);
+                    }
+                }
                 self.publish_agent(sid, false);
             }
         }

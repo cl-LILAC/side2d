@@ -1385,6 +1385,18 @@ impl WsV2State {
         (count, unwatches)
     }
 
+    pub(crate) fn retire_session_transcripts(&mut self, sid: u64) -> Vec<String> {
+        let ids: Vec<_> = self
+            .transcript_subs
+            .iter()
+            .filter(|(_, sub)| sub.peer.is_empty() && sub.session_id == sid)
+            .map(|(&id, _)| id)
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| self.remove_transcript_sub(id))
+            .collect()
+    }
+
     pub fn unsubscribe_client_transcripts(
         &mut self,
         client_id: u64,

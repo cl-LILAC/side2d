@@ -310,6 +310,9 @@ pub(crate) struct AgentProbeState {
     pub(crate) launch_cwd: String,
     pub(crate) created_ms: u64,
     pub(crate) process: ForegroundAgent,
+    // Keep the last recognized agent across shell prompts and foreground tools.
+    last_agent: Option<ForegroundAgent>,
+    pub(crate) epoch: u64,
     pub(crate) direct: bool,
     pub(crate) screen_harness: String,
     screen_generation: Option<Generation>,
@@ -317,6 +320,52 @@ pub(crate) struct AgentProbeState {
     pub(crate) discovered_external_id: String,
     pub(crate) next_probe_ms: u64,
     pub(crate) next_lookup_ms: u64,
+}
+
+impl AgentProbeState {
+    // A missing process is not an exit signal. A shell, an editor or a
+    // temporary /proc failure can all hide a still-running agent.
+    fn observe_agent(&mut self, status: &AgentStatusUpdate, owned: bool) -> bool {
+        let current = &self.process;
+        if current.harness.is_empty() || current.start_time_ms == 0 {
+            return false;
+        }
+        let restarted = self.last_agent.as_ref().is_some_and(|old| {
+            old.pid != current.pid
+                || old.start_time_ms != current.start_time_ms
+                || old.harness != current.harness
+        });
+        self.last_agent = Some(current.clone());
+        let (harness, external) = if self.epoch != 0 || status.harness.is_empty() {
+            (&self.discovered_harness, &self.discovered_external_id)
+        } else {
+            (&status.harness, &status.external_session_id)
+        };
+        let conflict = owned || current.ambiguous;
+        let id = if conflict {
+            ""
+        } else {
+            &current.external_session_id
+        };
+        let changed = restarted
+            || (!harness.is_empty() && *harness != current.harness)
+            || (conflict && (self.epoch == 0 || !external.is_empty()))
+            || (!id.is_empty() && id != external && (self.epoch != 0 || !external.is_empty()));
+        if !changed {
+            if !id.is_empty() && self.epoch == 0 {
+                self.discovered_harness.clone_from(&current.harness);
+                self.discovered_external_id = id.to_owned();
+            }
+            return false;
+        }
+        self.epoch += 1;
+        self.discovered_harness.clone_from(&current.harness);
+        self.discovered_external_id = id.to_owned();
+        self.next_lookup_ms = 0;
+        self.previous_state = AgentState::Unknown;
+        self.screen_harness.clear();
+        true
+    }
 }
 
 fn random_hex_16() -> String {
@@ -1081,12 +1130,66 @@ impl DaemonServer {
                 local_pid
             };
             let proc_info = probe_foreground_agent(if is_held { None } else { master_fd }, root);
-            if proc_info.pid != probe.process.pid || proc_info.harness != probe.process.harness {
-                probe.discovered_harness.clear();
-                probe.discovered_external_id.clear();
-            }
             probe.direct = proc_info.pid == root && direct_agent(root, &proc_info.harness);
             probe.process = proc_info;
+            let id = probe.process.external_session_id.clone();
+            // Do not recursively resolve other terminals while probing. Include
+            // process-only owners which have neither a tab nor a hook yet.
+            let owned = !id.is_empty()
+                && (self
+                    .store
+                    .workspace()
+                    .tabs
+                    .iter()
+                    .flat_map(|t| &t.nodes)
+                    .any(|n| {
+                        !n.is_split
+                            && n.kind == PaneKind::Terminal
+                            && n.session_id != sid
+                            && n.keep.external_session_id == id
+                    })
+                    || self.terminals.iter().any(|(&other, t)| {
+                        other != sid
+                            && t.summary.alive
+                            && (t.current_agent_status().external_session_id == id
+                                || self
+                                    .probes
+                                    .get(&other)
+                                    .is_some_and(|p| p.published_external_id == id))
+                    }));
+            let probe = self.probes.get_mut(&sid)?;
+            if probe.observe_agent(&ag, owned) {
+                let t = self.terminals.get_mut(&sid)?;
+                t.unread = false;
+                t.attention = false;
+                let _ =
+                    t.set_agent_identity(&probe.discovered_harness, &probe.discovered_external_id);
+                ag = t.current_agent_status().clone();
+                for path in self.ws_v2.retire_session_transcripts(sid.0) {
+                    self.transcript_watcher
+                        .unwatch(WS_V2_TRANSCRIPT_COOKIE, &path);
+                }
+            }
+        }
+        let probe = self.probes.get_mut(&sid)?;
+        // Holder replies may already be in flight, including from older holders.
+        if probe.epoch != 0 {
+            if ag.harness != probe.discovered_harness
+                || ag.external_session_id != probe.discovered_external_id
+            {
+                ag.harness.clone_from(&probe.discovered_harness);
+                ag.external_session_id
+                    .clone_from(&probe.discovered_external_id);
+                ag.state = if alive {
+                    AgentState::Unknown
+                } else {
+                    AgentState::Exited
+                };
+                ag.source = "process".into();
+                ag.detail.clear();
+                ag.seq = 0;
+            }
+            return Some(ag);
         }
         if ag.harness.is_empty()
             && probe.process.harness.is_empty()
@@ -1218,6 +1321,7 @@ impl DaemonServer {
         probe.previous_state = ag.state;
         let new_attention = old_attention || newly_blocked;
         let direct = probe.direct;
+        let switched = probe.epoch != 0;
         let proc_harness = probe.process.harness.clone();
 
         let status_changed = !probe.has_published
@@ -1245,7 +1349,7 @@ impl DaemonServer {
             );
         }
 
-        if !ag.harness.is_empty() && !ag.external_session_id.is_empty() {
+        if !ag.harness.is_empty() && (!ag.external_session_id.is_empty() || switched) {
             let reg = TerminalSessionRegister {
                 session_id: sid,
                 harness: ag.harness.clone(),
@@ -2375,19 +2479,7 @@ impl DaemonServer {
                     external_session_id: ext.clone(),
                     cwd: cwd.clone(),
                 };
-                if self.store.register_terminal_session(&reg)? {
-                    let ws = self.store.workspace().clone();
-                    self.emit(
-                        Message::WorkspaceStateUpdated(WorkspaceStateUpdated { state: ws }),
-                        None,
-                    );
-                }
-                if self.terminals.get(&sid).is_some_and(|t| t.summary.alive) {
-                    let _ = self.with_holder_write(sid, |t| t.set_agent_identity(&harness, &ext));
-                    if self.terminals.get(&sid).is_some_and(|t| !t.is_held()) {
-                        self.publish_agent(sid, false);
-                    }
-                }
+                self.register_agent(&reg)?;
                 Ok(json!({
                     "session_id": sid.0,
                     "harness": harness,
@@ -2624,6 +2716,43 @@ impl DaemonServer {
             }
         }
         Ok(())
+    }
+
+    fn register_agent(&mut self, m: &TerminalSessionRegister) -> Result<(), Problem> {
+        let updated = self.store.register_terminal_session(m)?;
+        if let Some(p) = self.probes.get_mut(&m.session_id) {
+            p.discovered_harness.clone_from(&m.harness);
+            p.discovered_external_id.clone_from(&m.external_session_id);
+        }
+        if updated {
+            let ws = self.store.workspace().clone();
+            self.emit(
+                Message::WorkspaceStateUpdated(WorkspaceStateUpdated { state: ws }),
+                None,
+            );
+        }
+        let sid = m.session_id;
+        if self.terminals.get(&sid).is_some_and(|t| t.summary.alive) {
+            let _ = self.with_holder_write(sid, |t| {
+                t.set_agent_identity(&m.harness, &m.external_session_id)
+            });
+            if self.terminals.get(&sid).is_some_and(|t| !t.is_held()) {
+                self.publish_agent(sid, false);
+            }
+        }
+        Ok(())
+    }
+
+    // Route shared-server reports first. A late report must never reach a
+    // replacement holder, even while the replacement has no verified ID.
+    fn stale_hook(&self, report: &side2_proto::AgentReport) -> bool {
+        report.source.eq_ignore_ascii_case("hook")
+            && self.probes.get(&report.session_id).is_some_and(|p| {
+                p.epoch != 0
+                    && (p.discovered_external_id.is_empty()
+                        || report.external_session_id != p.discovered_external_id
+                        || (!report.harness.is_empty() && report.harness != p.discovered_harness))
+            })
     }
 
     fn resolve_hook_report_target(
@@ -3350,6 +3479,10 @@ impl DaemonServer {
                 let caller = self.clients[fd].caller.clone();
                 let mut report = m.clone();
                 report.session_id = self.resolve_hook_report_target(&caller, m);
+                if self.stale_hook(&report) {
+                    // Use synchronous dispatch to acknowledge with current status.
+                    return Ok(false);
+                }
                 (report.session_id, Message::AgentReport(report), true)
             }
             Message::AgentTurnReport(m) => {
@@ -3359,6 +3492,10 @@ impl DaemonServer {
                 let caller = self.clients[fd].caller.clone();
                 let mut turn = m.clone();
                 turn.report.session_id = self.resolve_hook_report_target(&caller, &m.report);
+                if self.stale_hook(&turn.report) {
+                    // Use synchronous dispatch to acknowledge with current status.
+                    return Ok(false);
+                }
                 self.validate_turn(&turn)?;
                 (
                     turn.report.session_id,
@@ -3899,27 +4036,18 @@ impl DaemonServer {
                 Message::Ack(Ack {})
             }
             Message::TerminalSessionRegister(m) => {
-                if self.store.register_terminal_session(&m)? {
-                    let ws = self.store.workspace().clone();
-                    self.emit(
-                        Message::WorkspaceStateUpdated(WorkspaceStateUpdated { state: ws }),
-                        None,
-                    );
-                }
-                let sid = m.session_id;
-                if self.terminals.get(&sid).is_some_and(|t| t.summary.alive) {
-                    let _ = self.with_holder_write(sid, |t| {
-                        t.set_agent_identity(&m.harness, &m.external_session_id)
-                    });
-                    if self.terminals.get(&sid).is_some_and(|t| !t.is_held()) {
-                        self.publish_agent(sid, false);
-                    }
-                }
+                self.register_agent(&m)?;
                 Message::Ack(Ack {})
             }
             Message::AgentReport(mut m) => {
                 let target = self.resolve_hook_report_target(&caller, &m);
                 m.session_id = target;
+                if self.stale_hook(&m) {
+                    return self
+                        .resolved_status(target)
+                        .map(|st| (Message::AgentStatusUpdate(st), None))
+                        .ok_or_else(|| Problem::missing("unknown terminal"));
+                }
                 let sid = m.session_id;
                 self.with_holder_rpc(sid, |t| t.apply_agent_report(m.clone()))?;
                 let st = self
@@ -3930,6 +4058,12 @@ impl DaemonServer {
             Message::AgentTurnReport(mut m) => {
                 let target = self.resolve_hook_report_target(&caller, &m.report);
                 m.report.session_id = target;
+                if self.stale_hook(&m.report) {
+                    return self
+                        .resolved_status(target)
+                        .map(|st| (Message::AgentStatusUpdate(st), None))
+                        .ok_or_else(|| Problem::missing("unknown terminal"));
+                }
                 self.validate_turn(&m)?;
                 let sid = m.report.session_id;
                 self.with_holder_rpc(sid, |t| t.apply_agent_report(m.report.clone()))?;
@@ -5393,5 +5527,40 @@ mod prompt_routing_tests {
 
         let agy = ["agy", "--resume", "abc"];
         assert!(!is_shared_codex_daemon_cmdline(&agy));
+    }
+}
+
+#[cfg(test)]
+mod foreground_tests {
+    use super::*;
+
+    #[test]
+    fn temporary_command_then_reused_pid_and_resume() {
+        let mut probe = AgentProbeState::default();
+        let mut status = AgentStatusUpdate::default();
+        status.harness = "codex".into();
+        status.external_session_id = "old".into();
+        let mut agent = ForegroundAgent {
+            pid: 42,
+            start_time_ms: 1000,
+            harness: "codex".into(),
+            ..Default::default()
+        };
+        probe.process = agent.clone();
+        assert!(!probe.observe_agent(&status, false));
+        probe.process = ForegroundAgent::default();
+        assert!(!probe.observe_agent(&status, false));
+        probe.process = agent.clone();
+        assert!(!probe.observe_agent(&status, false));
+        agent.start_time_ms += 500;
+        probe.process = agent.clone();
+        assert!(probe.observe_agent(&status, false));
+        assert!(probe.discovered_external_id.is_empty());
+        agent.external_session_id = "resume".into();
+        probe.process = agent;
+        assert!(!probe.observe_agent(&status, true));
+        assert!(probe.observe_agent(&status, false));
+        assert_eq!(probe.discovered_external_id, "resume");
+        assert!(!probe.observe_agent(&status, false));
     }
 }
