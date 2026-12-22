@@ -160,7 +160,7 @@ pub fn unix_sockaddr(path: &Path) -> Result<libc::sockaddr_un, Problem> {
     Ok(addr)
 }
 
-pub fn peer_is_euid(fd: RawFd) -> bool {
+pub fn peer_cred(fd: RawFd) -> Option<(u32, i32)> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let rc = unsafe {
@@ -172,7 +172,15 @@ pub fn peer_is_euid(fd: RawFd) -> bool {
             &mut len,
         )
     };
-    rc == 0 && len == std::mem::size_of::<libc::ucred>() as libc::socklen_t && cred.uid == unsafe { libc::geteuid() }
+    if rc == 0 && len == std::mem::size_of::<libc::ucred>() as libc::socklen_t {
+        Some((cred.uid, cred.pid))
+    } else {
+        None
+    }
+}
+
+pub fn peer_is_euid(fd: RawFd) -> bool {
+    peer_cred(fd).is_some_and(|(uid, _)| uid == unsafe { libc::geteuid() })
 }
 
 pub fn bind_unix_listener(path: &Path, backlog: i32) -> Result<OwnedFd, Problem> {

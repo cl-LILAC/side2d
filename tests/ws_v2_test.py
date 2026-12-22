@@ -1595,15 +1595,43 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         )
         assert ev_ws["host"] == "peer2", ev_ws
         sp_id = sp_remote["payload"]["space_id"]
+        assert c.call("space.select", {"host": "peer2", "space_id": sp_id})["ok"]
         changed = c.call("space.rename", {"host": "peer2", "space_id": sp_id, "name": "remote-edited"})
         assert changed["ok"], changed
         tab = c.call("tab.create", {"host": "peer2", "space_id": sp_id, "session_id": sid_peer, "title": "peer"})
         assert tab["ok"], tab
+        tab_id = tab["payload"]["tab_id"]
+        assert c.call("tab.select", {"host": "peer2", "space_id": sp_id, "tab_id": tab_id})["ok"]
+        renamed = c.call("tab.rename", {"host": "peer2", "tab_id": tab_id, "title": "peer-renamed"})
+        assert renamed["ok"] and renamed["payload"]["title"] == "peer-renamed", renamed
+        added = c.call(
+            "tab.add_shell",
+            {
+                "host": "peer2",
+                "tab_id": tab_id,
+                "name": "extra-shell",
+                "cwd": str(root),
+                "argv": ["/bin/sh", "-c", "sleep 30"],
+            },
+        )
+        assert added["ok"] and added["payload"]["pane_name"] == "extra-shell", added
+        sid_extra = added["payload"]["session_id"]
+        assert added["payload"]["active_shell_index"] == 1, added
+        sel0 = c.call("tab.select_shell", {"host": "peer2", "tab_id": tab_id, "session_id": sid_peer})
+        assert sel0["ok"] and sel0["payload"]["active_shell_index"] == 0, sel0
+        sel1 = c.call("tab.select_shell", {"host": "peer2", "tab_id": tab_id, "index": 1})
+        assert sel1["ok"] and sel1["payload"]["active_shell_index"] == 1 and sel1["payload"]["session_id"] == sid_extra, sel1
+        ag_list = c.call("agent.list", {"host": "peer2"})
+        assert ag_list["ok"] and isinstance(ag_list["payload"]["agents"], list), ag_list
+        buf_list = c.call("buffer.list", {"host": "peer2"})
+        assert buf_list["ok"] and buf_list["payload"]["buffers"] == [], buf_list
+        # Restore single-shell tab before tab.update revision check
         rev = c.call("workspace.get", {"host": "peer2"})["payload"]["workspace_rev"]
-        edited = c.call("tab.update", {"host": "peer2", "tab_id": tab["payload"]["tab_id"],
+        edited = c.call("tab.update", {"host": "peer2", "tab_id": tab_id,
                                         "workspace_rev": rev, "nodes": [{"origin": 0}],
                                         "active_leaf": 0, "title": "changed"})
         assert edited["ok"] and edited["payload"]["title"] == "changed", edited
+        assert c.call("terminal.close", {"host": "peer2", "session_id": sid_extra, "signal": "SIGKILL"})["ok"]
         assert not c.call("transcript.subscribe", {"host": "peer2", "session_id": sid_peer,
                                                    "path": "/tmp/not-a-remote-path"})["ok"]
 
@@ -1625,6 +1653,24 @@ def test_fleet_remote_attach_and_streaming(exe: str, root: Path):
         assert "remote-b" in json.dumps(ev["payload"]["entries"]), ev
         assert c.call("transcript.unsubscribe", {"host": "peer2", "session_id": sid_peer})["payload"]["removed"] == 1
         assert not any(e.get("event") == "transcript.entries" for e in c.events)
+
+        # Remote transcript.subscribe over bearer token (Android Remote Chat via hub)
+        # must succeed with transcript:read+fleet:route and still reject path overrides.
+        chat_tok = c.call("token.issue", {"label": "remote-chat", "scopes": "transcript:read,fleet:route"})
+        assert chat_tok["ok"], chat_tok
+        c_chat = UnixWsClient(ws_hub, protocol="side2.v2",
+                              extra_headers={"Authorization": "Bearer " + chat_tok["payload"]["token"]})
+        assert c_chat.status == 101 and c_chat.recv_json()["type"] == "welcome"
+        assert not c_chat.call("transcript.subscribe", {"host": "peer2", "session_id": sid_peer,
+                                                        "path": str(path)})["ok"]
+        rsub = c_chat.call("transcript.subscribe", {"host": "peer2", "session_id": sid_peer, "limit": 250})
+        assert rsub["ok"] and any("remote-b" in e.get("markdown", "") for e in rsub["payload"]["entries"]), rsub
+        with path.open("a") as out:
+            out.write(entry("remote-c-bearer"))
+        rev_chat = c_chat.wait_event(lambda e: e["event"] == "transcript.entries" and e["host"] == "peer2")
+        assert "remote-c-bearer" in json.dumps(rev_chat["payload"]["entries"]), rev_chat
+        assert c_chat.call("transcript.unsubscribe", {"host": "peer2", "session_id": sid_peer})["payload"]["removed"] == 1
+        c_chat.close()
         p_peer.send_signal(signal.SIGSTOP)
         try:
             submit("waiting", "transcript.subscribe")

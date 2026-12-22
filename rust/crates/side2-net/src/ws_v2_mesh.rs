@@ -24,9 +24,9 @@ use side2_core::{
 };
 use side2_crypto::{short_fingerprint, MeshInvite, PeerPinRecord};
 use side2_proto::{
-    encode, encode_stream_s2f2_frame, valid_utf8, AgentRpc, AgentState,
+    encode, encode_stream_s2f2_frame, valid_utf8, AgentRpc, AgentState, AgentStatusList, BufferId,
     ClientNegotiate, ErrorCode, FleetPeerInfo, FleetPeerState, FleetPeerUpdated,
-    Generation, Hello, ImageFetch, ImageUpload, KeepSpec, Message, Packet, PaneKind, Problem,
+    Generation, Hello, ImageFetch, ImageUpload, KeepSpec, Label, Message, Packet, PaneKind, Problem,
     PromptV2Answer, RequestId, SessionId, SpaceCreate, SpaceDelete, SpaceId, SpaceSelect,
     SpaceUpdate, SpaceUpdateIfRevision, SplitNode, TabAddShellIfRevision, TabClose,
     TabCloseIfRevision, TabCreate, TabId, TabReorder, TabSelect, TabUpdate, TabUpdateIfRevision,
@@ -35,7 +35,8 @@ use side2_proto::{
     TerminalRename, TerminalResize, TerminalScrollbackRead, TerminalSendSignal,
     TerminalSessionRegister, TranscriptFind, TranscriptTail, TranscriptUnwatch, TranscriptWatch,
     WireBytes, WorkspaceGet, LIFECYCLE_SERVER_REVISION, WIRE_CAP_AGENT_V1,
-    WIRE_CAP_LIFECYCLE_EVENTS, WIRE_CAP_PROMPT_V2, WIRE_CAP_TRANSCRIPT_PUSH,
+    WIRE_CAP_LIFECYCLE_EVENTS, WIRE_CAP_PROMPT_V2, WIRE_CAP_TAB_UPDATE_IF_REVISION,
+    WIRE_CAP_TRANSCRIPT_PUSH, WIRE_CAP_WORKSPACE_EDITS,
 };
 use side2_vt::{steady_now_ms, wall_now_ms};
 
@@ -68,6 +69,44 @@ pub(crate) enum PendingFleetRpc {
         should_audit: bool,
         watch_peer: bool,
         extra: Option<Value>,
+    },
+    WsV2TabAddShellFetch {
+        cfd: RawFd,
+        client_id: u64,
+        req_id: Value,
+        target_host: String,
+        caller: CallerContext,
+        scope_text: String,
+        should_audit: bool,
+        tab_id: TabId,
+        pane_name: String,
+        req_cwd: String,
+        argv: Vec<String>,
+        cols: u16,
+        rows: u16,
+    },
+    WsV2TabSelectShellFetch {
+        cfd: RawFd,
+        client_id: u64,
+        req_id: Value,
+        target_host: String,
+        caller: CallerContext,
+        scope_text: String,
+        should_audit: bool,
+        tab_id: TabId,
+        req_sid: Option<u64>,
+        req_idx: Option<u32>,
+    },
+    WsV2TabRenameFetch {
+        cfd: RawFd,
+        client_id: u64,
+        req_id: Value,
+        target_host: String,
+        caller: CallerContext,
+        scope_text: String,
+        should_audit: bool,
+        tab_id: TabId,
+        title: String,
     },
 }
 
@@ -1076,25 +1115,76 @@ impl DaemonServer {
                         v["host"] = json!(target_host);
                         Ok(v)
                     }
-                    ("space.delete" | "space.select" | "tab.reorder" | "tab.close" | "tab.select" | "terminal.input" | "terminal.key" | "terminal.paste" | "terminal.resize" | "terminal.close" | "terminal.signal" | "terminal.clear_flags" | "terminal.rename" | "terminal.register_session", Message::Ack(_)) => {
+                    ("space.delete" | "tab.close" | "terminal.input" | "terminal.key" | "terminal.paste" | "terminal.resize" | "terminal.close" | "terminal.signal" | "terminal.clear_flags" | "terminal.rename" | "terminal.register_session", Message::Ack(_)) => {
                         Ok(extra.unwrap_or_else(|| json!({"ok": true, "host": target_host})))
                     }
-                    ("tab.create" | "tab.update", Message::TabState(tab)) => {
+                    ("space.select", Message::WorkspaceState(_) | Message::Ack(_)) => {
+                        Ok(extra.unwrap_or_else(|| json!({"ok": true, "host": target_host})))
+                    }
+                    ("tab.select" | "tab.reorder", Message::SpaceState(_) | Message::Ack(_)) => {
+                        Ok(extra.unwrap_or_else(|| json!({"ok": true, "host": target_host})))
+                    }
+                    ("tab.create" | "tab.update" | "tab.rename", Message::TabState(tab)) => {
                         let mut v = json_tab(&tab);
                         v["host"] = json!(target_host);
                         Ok(v)
                     }
                     ("tab.add_shell", Message::TabState(tab)) => {
-                        let leaf = tab.nodes.len().saturating_sub(1);
-                        let sid = tab.nodes.get(leaf).map(|n| n.session_id.0).unwrap_or(0);
+                        let active = (tab.active_leaf as usize)
+                            .min(tab.nodes.len().saturating_sub(1));
+                        let sid = tab.nodes.get(active).map(|n| n.session_id.0).unwrap_or(0);
+                        let pane_name = extra
+                            .as_ref()
+                            .and_then(|v| v.get("pane_name"))
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                            .or_else(|| tab.nodes.get(active).map(|n| n.pane_name.clone()))
+                            .unwrap_or_default();
                         Ok(json!({
                             "host": target_host,
                             "tab_id": tab.tab_id.0.to_string(),
                             "session_id": sid.to_string(),
-                            "leaf_index": leaf,
+                            "pane_name": pane_name,
+                            "leaf_index": active,
                             "active_leaf": tab.active_leaf,
+                            "active_shell_index": tab.active_leaf,
                             "tab": json_tab(&tab),
                         }))
+                    }
+                    ("tab.select_shell", Message::TabState(tab)) => {
+                        let sel_sid = extra
+                            .as_ref()
+                            .and_then(|v| v.get("session_id"))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        Ok(json!({
+                            "host": target_host,
+                            "tab_id": tab.tab_id.0.to_string(),
+                            "active_leaf": tab.active_leaf,
+                            "active_shell_index": tab.active_leaf,
+                            "session_id": sel_sid,
+                        }))
+                    }
+                    ("agent.list", Message::AgentStatusListing(list)) => {
+                        let agents: Vec<Value> = list
+                            .items
+                            .iter()
+                            .filter(|a| allows_session(&caller, a.session_id.0, None))
+                            .map(|a| {
+                                json!({
+                                    "host": target_host,
+                                    "session_id": a.session_id.0.to_string(),
+                                    "agent_state": crate::ws_v2::agent_state_str(a.state),
+                                    "source": a.source.strip_suffix("+question").unwrap_or(&a.source),
+                                    "question_pending": side2_vt::question_pending(a),
+                                    "detail": a.detail,
+                                    "harness": a.harness,
+                                    "external_session_id": a.external_session_id,
+                                    "seq": a.seq.to_string(),
+                                })
+                            })
+                            .collect();
+                        Ok(json!({"host": target_host, "agents": agents}))
                     }
                     ("terminal.list", Message::TerminalListing(tl)) => {
                         let mut arr = Vec::new();
@@ -1274,6 +1364,448 @@ impl DaemonServer {
                             cfd,
                             client_id,
                             &json_err_response(&req_id, code, &e.message),
+                        );
+                    }
+                }
+            }
+            PendingFleetRpc::WsV2TabAddShellFetch {
+                cfd,
+                client_id,
+                req_id,
+                target_host,
+                caller,
+                scope_text,
+                should_audit,
+                tab_id,
+                pane_name,
+                req_cwd,
+                argv,
+                cols,
+                rows,
+            } => {
+                if !self.ws_v2.client_matches_id(cfd, client_id) {
+                    return;
+                }
+                let audit_target = format!("tab:{}", tab_id.0);
+                let ws = match reply {
+                    Ok(Packet { message: Message::WorkspaceState(ws), .. }) => ws,
+                    Ok(Packet { message: Message::ErrorResponse(e), .. }) => {
+                        let prob = Problem::new(e.code, e.message.clone());
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, map_problem_code(&prob), &e.message),
+                        );
+                        return;
+                    }
+                    Ok(_) => {
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, "io", "unexpected reply for workspace.get"),
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, map_problem_code(&e), &e.message),
+                        );
+                        return;
+                    }
+                };
+                let existing = ws.tabs.iter().find(|t| t.tab_id == tab_id).cloned();
+                let Some(mut flat) = existing else {
+                    if !caller.allowed_space_ids.is_empty() {
+                        self.audit_ws(&caller, &target_host, "tab.add_shell", &scope_text, &audit_target, "deny", "permission_denied");
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, "permission_denied", "permission_denied: tab not permitted"),
+                        );
+                    } else {
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, "not_found", "unknown tab"),
+                        );
+                    }
+                    return;
+                };
+                if let Err(e) = enforce_resource(&caller, &target_host, Some(flat.space_id.0), None) {
+                    self.audit_ws(&caller, &target_host, "tab.add_shell", &scope_text, &audit_target, "deny", "permission_denied");
+                    self.ws_v2.send_client_json_if_id(
+                        &self.ep,
+                        cfd,
+                        client_id,
+                        &json_err_response(&req_id, "permission_denied", &e.message),
+                    );
+                    return;
+                }
+                flatten_tab_nodes(&mut flat);
+                if flat.nodes.len() >= 64 {
+                    self.ws_v2.send_client_json_if_id(
+                        &self.ep,
+                        cfd,
+                        client_id,
+                        &json_err_response(&req_id, "limit", "tab shell limit reached"),
+                    );
+                    return;
+                }
+                let cwd = if !req_cwd.is_empty() {
+                    req_cwd
+                } else {
+                    ws.spaces
+                        .iter()
+                        .find(|s| s.space_id == flat.space_id && !s.cwd.is_empty())
+                        .map(|s| s.cwd.clone())
+                        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| "/".into())
+                };
+                let msg = Message::TabAddShellIfRevision(TabAddShellIfRevision {
+                    workspace_rev: ws.workspace_rev,
+                    tab_id,
+                    cols,
+                    rows,
+                    pane_name: pane_name.clone(),
+                    keep: KeepSpec {
+                        enabled: argv.is_empty(),
+                        template_name: if argv.is_empty() {
+                            "shell".into()
+                        } else {
+                            String::new()
+                        },
+                        cwd,
+                        argv,
+                        harness: String::new(),
+                        external_session_id: String::new(),
+                    },
+                });
+                match self.fleet.call_peer(&self.ep, &target_host, msg, 15_000) {
+                    Ok(call_id) => {
+                        self.pending_fleet_rpcs.insert(
+                            call_id,
+                            PendingFleetRpc::WsV2 {
+                                cfd,
+                                client_id,
+                                req_id,
+                                method: "tab.add_shell".into(),
+                                target_host,
+                                caller,
+                                scope_text,
+                                audit_target,
+                                should_audit,
+                                watch_peer: false,
+                                extra: Some(json!({"pane_name": pane_name})),
+                            },
+                        );
+                        self.drain_fleet_actions();
+                    }
+                    Err(e) => {
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, map_problem_code(&e), &e.message),
+                        );
+                    }
+                }
+            }
+            PendingFleetRpc::WsV2TabSelectShellFetch {
+                cfd,
+                client_id,
+                req_id,
+                target_host,
+                caller,
+                scope_text,
+                should_audit,
+                tab_id,
+                req_sid,
+                req_idx,
+            } => {
+                if !self.ws_v2.client_matches_id(cfd, client_id) {
+                    return;
+                }
+                let audit_target = format!("tab:{}", tab_id.0);
+                let ws = match reply {
+                    Ok(Packet { message: Message::WorkspaceState(ws), .. }) => ws,
+                    Ok(Packet { message: Message::ErrorResponse(e), .. }) => {
+                        let prob = Problem::new(e.code, e.message.clone());
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, map_problem_code(&prob), &e.message),
+                        );
+                        return;
+                    }
+                    Ok(_) => {
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, "io", "unexpected reply for workspace.get"),
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, map_problem_code(&e), &e.message),
+                        );
+                        return;
+                    }
+                };
+                let existing = ws.tabs.iter().find(|t| t.tab_id == tab_id).cloned();
+                let Some(mut flat) = existing else {
+                    if !caller.allowed_space_ids.is_empty() {
+                        self.audit_ws(&caller, &target_host, "tab.select_shell", &scope_text, &audit_target, "deny", "permission_denied");
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, "permission_denied", "permission_denied: tab not permitted"),
+                        );
+                    } else {
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, "not_found", "unknown tab"),
+                        );
+                    }
+                    return;
+                };
+                flatten_tab_nodes(&mut flat);
+                let target_idx = if let Some(sid) = req_sid {
+                    let Some(pos) = flat
+                        .nodes
+                        .iter()
+                        .position(|n| n.kind == PaneKind::Terminal && n.session_id.0 == sid)
+                    else {
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, "not_found", "session not in tab"),
+                        );
+                        return;
+                    };
+                    pos as u32
+                } else {
+                    let idx = req_idx.unwrap_or(u32::MAX);
+                    if (idx as usize) >= flat.nodes.len() {
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, "invalid", "shell index out of range"),
+                        );
+                        return;
+                    }
+                    idx
+                };
+                let sel_sid = flat.nodes.get(target_idx as usize).and_then(|n| {
+                    if n.kind == PaneKind::Terminal && n.session_id.0 != 0 {
+                        Some(n.session_id.0)
+                    } else {
+                        None
+                    }
+                });
+                if let Err(e) = enforce_resource(&caller, &target_host, Some(flat.space_id.0), sel_sid) {
+                    self.audit_ws(&caller, &target_host, "tab.select_shell", &scope_text, &audit_target, "deny", "permission_denied");
+                    self.ws_v2.send_client_json_if_id(
+                        &self.ep,
+                        cfd,
+                        client_id,
+                        &json_err_response(&req_id, "permission_denied", &e.message),
+                    );
+                    return;
+                }
+                let upd = TabUpdate {
+                    tab_id: flat.tab_id,
+                    title: flat.title,
+                    pinned: flat.pinned,
+                    active_leaf: target_idx,
+                    nodes: flat.nodes,
+                    labels: flat.labels,
+                    meta_json: flat.meta_json,
+                };
+                let has_rev_cap = self
+                    .fleet
+                    .peer_info(&target_host)
+                    .is_some_and(|p| (p.capabilities & WIRE_CAP_TAB_UPDATE_IF_REVISION) != 0);
+                let msg = if has_rev_cap {
+                    Message::TabUpdateIfRevision(TabUpdateIfRevision {
+                        workspace_rev: ws.workspace_rev,
+                        update: upd,
+                    })
+                } else {
+                    Message::TabUpdate(upd)
+                };
+                match self.fleet.call_peer(&self.ep, &target_host, msg, 15_000) {
+                    Ok(call_id) => {
+                        self.pending_fleet_rpcs.insert(
+                            call_id,
+                            PendingFleetRpc::WsV2 {
+                                cfd,
+                                client_id,
+                                req_id,
+                                method: "tab.select_shell".into(),
+                                target_host,
+                                caller,
+                                scope_text,
+                                audit_target,
+                                should_audit,
+                                watch_peer: false,
+                                extra: Some(json!({
+                                    "session_id": sel_sid.map(|v| json!(v.to_string())).unwrap_or(Value::Null)
+                                })),
+                            },
+                        );
+                        self.drain_fleet_actions();
+                    }
+                    Err(e) => {
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, map_problem_code(&e), &e.message),
+                        );
+                    }
+                }
+            }
+            PendingFleetRpc::WsV2TabRenameFetch {
+                cfd,
+                client_id,
+                req_id,
+                target_host,
+                caller,
+                scope_text,
+                should_audit,
+                tab_id,
+                title,
+            } => {
+                if !self.ws_v2.client_matches_id(cfd, client_id) {
+                    return;
+                }
+                let audit_target = format!("tab:{}", tab_id.0);
+                let ws = match reply {
+                    Ok(Packet { message: Message::WorkspaceState(ws), .. }) => ws,
+                    Ok(Packet { message: Message::ErrorResponse(e), .. }) => {
+                        let prob = Problem::new(e.code, e.message.clone());
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, map_problem_code(&prob), &e.message),
+                        );
+                        return;
+                    }
+                    Ok(_) => {
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, "io", "unexpected reply for workspace.get"),
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, map_problem_code(&e), &e.message),
+                        );
+                        return;
+                    }
+                };
+                let existing = ws.tabs.iter().find(|t| t.tab_id == tab_id).cloned();
+                let Some(existing) = existing else {
+                    if !caller.allowed_space_ids.is_empty() {
+                        self.audit_ws(&caller, &target_host, "tab.rename", &scope_text, &audit_target, "deny", "permission_denied");
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, "permission_denied", "permission_denied: tab not permitted"),
+                        );
+                    } else {
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, "not_found", "unknown tab"),
+                        );
+                    }
+                    return;
+                };
+                if let Err(e) = enforce_resource(&caller, &target_host, Some(existing.space_id.0), None) {
+                    self.audit_ws(&caller, &target_host, "tab.rename", &scope_text, &audit_target, "deny", "permission_denied");
+                    self.ws_v2.send_client_json_if_id(
+                        &self.ep,
+                        cfd,
+                        client_id,
+                        &json_err_response(&req_id, "permission_denied", &e.message),
+                    );
+                    return;
+                }
+                let upd = TabUpdate {
+                    tab_id: existing.tab_id,
+                    title,
+                    pinned: existing.pinned,
+                    active_leaf: existing.active_leaf,
+                    nodes: existing.nodes,
+                    labels: existing.labels,
+                    meta_json: existing.meta_json,
+                };
+                let has_rev_cap = self
+                    .fleet
+                    .peer_info(&target_host)
+                    .is_some_and(|p| (p.capabilities & WIRE_CAP_TAB_UPDATE_IF_REVISION) != 0);
+                let msg = if has_rev_cap {
+                    Message::TabUpdateIfRevision(TabUpdateIfRevision {
+                        workspace_rev: ws.workspace_rev,
+                        update: upd,
+                    })
+                } else {
+                    Message::TabUpdate(upd)
+                };
+                match self.fleet.call_peer(&self.ep, &target_host, msg, 15_000) {
+                    Ok(call_id) => {
+                        self.pending_fleet_rpcs.insert(
+                            call_id,
+                            PendingFleetRpc::WsV2 {
+                                cfd,
+                                client_id,
+                                req_id,
+                                method: "tab.rename".into(),
+                                target_host,
+                                caller,
+                                scope_text,
+                                audit_target,
+                                should_audit,
+                                watch_peer: false,
+                                extra: None,
+                            },
+                        );
+                        self.drain_fleet_actions();
+                    }
+                    Err(e) => {
+                        self.ws_v2.send_client_json_if_id(
+                            &self.ep,
+                            cfd,
+                            client_id,
+                            &json_err_response(&req_id, map_problem_code(&e), &e.message),
                         );
                     }
                 }
@@ -1517,9 +2049,14 @@ impl DaemonServer {
                 let from_epoch = p_u64_def(req, "epoch", 0);
                 let from_cursor = p_u64_def(req, "cursor", 0);
                 let limit = p_u64_def(req, "limit", 0) as usize;
-                if caller.auth_kind != "uds_peercred" || sid == 0 || !req_path.is_empty() {
+                if sid == 0 || !req_path.is_empty() {
                     return Err(Problem::invalid(
-                        "permission_denied: remote transcript requires a local desktop and session",
+                        "permission_denied: remote transcript requires a session without a path override",
+                    ));
+                }
+                if caller.resource_scoped() && !harness.is_empty() {
+                    return Err(Problem::invalid(
+                        "permission_denied: transcript must be resolved by session",
                     ));
                 }
                 enforce_resource(caller, target_host, None, Some(sid))?;
@@ -1628,6 +2165,240 @@ impl DaemonServer {
                 cfd,
                 &json_ok_response(req_id, json!({"removed": removed})),
             );
+            return;
+        }
+
+        if method == "buffer.list" {
+            self.ws_v2.send_client_json(
+                &self.ep,
+                cfd,
+                &json_ok_response(req_id, json!({"host": target_host, "buffers": []})),
+            );
+            return;
+        }
+
+        if method == "tab.add_shell" {
+            let prep: Result<(TabId, String, String, Vec<String>, u16, u16), Problem> = (|| {
+                if let Some(peer) = self.fleet.peer_info(target_host) {
+                    if (peer.capabilities & WIRE_CAP_WORKSPACE_EDITS) == 0 {
+                        return Err(Problem::new(
+                            ErrorCode::Version,
+                            "peer lacks revision-checked workspace edits",
+                        ));
+                    }
+                }
+                let tid = TabId(p_u64(req, "tab_id")?);
+                if !caller.allowed_session_ids.is_empty() {
+                    return Err(Problem::invalid(
+                        "permission_denied: session-constrained token cannot create shells",
+                    ));
+                }
+                let mut pane_name = p_str_def(req, "name", "");
+                if pane_name.is_empty() {
+                    pane_name = p_str_def(req, "pane_name", "");
+                }
+                if pane_name.len() > 256 || !valid_utf8(pane_name.as_bytes()) {
+                    return Err(Problem::invalid("invalid shell name"));
+                }
+                let req_cwd = p_str_def(req, "cwd", "");
+                if req_cwd.len() > 4096 || req_cwd.as_bytes().contains(&0) {
+                    return Err(Problem::invalid("invalid cwd"));
+                }
+                let cmd_str = p_str_def(req, "command", "");
+                if cmd_str.len() > 8192 || cmd_str.as_bytes().contains(&0) {
+                    return Err(Problem::invalid("invalid command"));
+                }
+                let mut argv = Vec::new();
+                if let Some(av) = lookup_param(req, "argv").and_then(|v| v.as_array()) {
+                    if !cmd_str.is_empty() {
+                        return Err(Problem::invalid("argv and command are mutually exclusive"));
+                    }
+                    for el in av {
+                        let s = el
+                            .as_str()
+                            .ok_or_else(|| Problem::invalid("argv entries must be strings"))?;
+                        argv.push(s.to_string());
+                    }
+                } else if !cmd_str.is_empty() {
+                    let sh = if Path::new("/bin/bash").exists() {
+                        "/bin/bash"
+                    } else {
+                        "/bin/sh"
+                    };
+                    argv = vec![sh.into(), "-lc".into(), cmd_str];
+                }
+                let cols = p_u64_def(req, "cols", 80).clamp(1, 1000) as u16;
+                let rows = p_u64_def(req, "rows", 24).clamp(1, 500) as u16;
+                Ok((tid, pane_name, req_cwd, argv, cols, rows))
+            })();
+            match prep {
+                Ok((tab_id, pane_name, req_cwd, argv, cols, rows)) => {
+                    match self
+                        .fleet
+                        .call_peer(&self.ep, target_host, Message::WorkspaceGet(WorkspaceGet {}), 15_000)
+                    {
+                        Ok(call_id) => {
+                            self.pending_fleet_rpcs.insert(
+                                call_id,
+                                PendingFleetRpc::WsV2TabAddShellFetch {
+                                    cfd,
+                                    client_id,
+                                    req_id: req_id.clone(),
+                                    target_host: target_host.to_string(),
+                                    caller: caller.clone(),
+                                    scope_text: scope_text.to_string(),
+                                    should_audit,
+                                    tab_id,
+                                    pane_name,
+                                    req_cwd,
+                                    argv,
+                                    cols,
+                                    rows,
+                                },
+                            );
+                            self.drain_fleet_actions();
+                        }
+                        Err(e) => {
+                            self.ws_v2.send_client_json(
+                                &self.ep,
+                                cfd,
+                                &json_err_response(req_id, map_problem_code(&e), &e.message),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.ws_v2.send_client_json(
+                        &self.ep,
+                        cfd,
+                        &json_err_response(req_id, map_problem_code(&e), &e.message),
+                    );
+                }
+            }
+            return;
+        }
+
+        if method == "tab.select_shell" {
+            let prep: Result<(TabId, Option<u64>, Option<u32>), Problem> = (|| {
+                let tid = TabId(p_u64(req, "tab_id")?);
+                let req_sid = lookup_param(req, "session_id")
+                    .filter(|v| !v.is_null())
+                    .map(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                            .filter(|&n| n > 0)
+                            .ok_or_else(|| Problem::invalid("invalid session_id"))
+                    })
+                    .transpose()?;
+                let req_idx = lookup_param(req, "index")
+                    .filter(|v| !v.is_null())
+                    .map(|v| {
+                        let raw = v
+                            .as_u64()
+                            .ok_or_else(|| Problem::invalid("index must be an unsigned integer"))?;
+                        if raw > 64 {
+                            return Err(Problem::invalid("shell index out of range"));
+                        }
+                        Ok(raw as u32)
+                    })
+                    .transpose()?;
+                if req_sid.is_none() && req_idx.is_none() {
+                    return Err(Problem::invalid(
+                        "tab.select_shell requires session_id or index",
+                    ));
+                }
+                Ok((tid, req_sid, req_idx))
+            })();
+            match prep {
+                Ok((tab_id, req_sid, req_idx)) => {
+                    match self
+                        .fleet
+                        .call_peer(&self.ep, target_host, Message::WorkspaceGet(WorkspaceGet {}), 15_000)
+                    {
+                        Ok(call_id) => {
+                            self.pending_fleet_rpcs.insert(
+                                call_id,
+                                PendingFleetRpc::WsV2TabSelectShellFetch {
+                                    cfd,
+                                    client_id,
+                                    req_id: req_id.clone(),
+                                    target_host: target_host.to_string(),
+                                    caller: caller.clone(),
+                                    scope_text: scope_text.to_string(),
+                                    should_audit,
+                                    tab_id,
+                                    req_sid,
+                                    req_idx,
+                                },
+                            );
+                            self.drain_fleet_actions();
+                        }
+                        Err(e) => {
+                            self.ws_v2.send_client_json(
+                                &self.ep,
+                                cfd,
+                                &json_err_response(req_id, map_problem_code(&e), &e.message),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.ws_v2.send_client_json(
+                        &self.ep,
+                        cfd,
+                        &json_err_response(req_id, map_problem_code(&e), &e.message),
+                    );
+                }
+            }
+            return;
+        }
+
+        if method == "tab.rename" {
+            let prep: Result<(TabId, String), Problem> = (|| {
+                let tid = TabId(p_u64(req, "tab_id")?);
+                let title = p_str(req, "title")?;
+                Ok((tid, title))
+            })();
+            match prep {
+                Ok((tab_id, title)) => {
+                    match self
+                        .fleet
+                        .call_peer(&self.ep, target_host, Message::WorkspaceGet(WorkspaceGet {}), 15_000)
+                    {
+                        Ok(call_id) => {
+                            self.pending_fleet_rpcs.insert(
+                                call_id,
+                                PendingFleetRpc::WsV2TabRenameFetch {
+                                    cfd,
+                                    client_id,
+                                    req_id: req_id.clone(),
+                                    target_host: target_host.to_string(),
+                                    caller: caller.clone(),
+                                    scope_text: scope_text.to_string(),
+                                    should_audit,
+                                    tab_id,
+                                    title,
+                                },
+                            );
+                            self.drain_fleet_actions();
+                        }
+                        Err(e) => {
+                            self.ws_v2.send_client_json(
+                                &self.ep,
+                                cfd,
+                                &json_err_response(req_id, map_problem_code(&e), &e.message),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.ws_v2.send_client_json(
+                        &self.ep,
+                        cfd,
+                        &json_err_response(req_id, map_problem_code(&e), &e.message),
+                    );
+                }
+            }
             return;
         }
 
@@ -1910,27 +2681,83 @@ impl DaemonServer {
                 "tab.create" => {
                     let sp_id = SpaceId(p_u64(req, "space_id")?);
                     enforce_resource(caller, target_host, Some(sp_id.0), None)?;
+                    audit_target = format!("space:{}", sp_id.0);
                     let title = p_str_def(req, "title", "Shell");
-                    let sid = SessionId(p_u64_def(req, "session_id", 0));
-                    let nodes = vec![SplitNode {
-                        is_split: false,
-                        vertical: false,
-                        ratio_milli: 500,
-                        first: 0,
-                        second: 0,
-                        kind: PaneKind::Terminal,
-                        session_id: sid,
-                        buffer_id: Default::default(),
-                        pane_name: p_str_def(req, "pane_name", ""),
-                        keep: KeepSpec::default(),
-                    }];
+                    let mut labels = Vec::new();
+                    if let Some(arr) = lookup_param(req, "labels").and_then(|v| v.as_array()) {
+                        for el in arr {
+                            if let Some(o) = el.as_object() {
+                                labels.push(Label {
+                                    key: o.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                    value: o.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                });
+                            }
+                        }
+                    }
+                    let mut nodes = Vec::new();
+                    if let Some(arr) = lookup_param(req, "nodes").and_then(|v| v.as_array()) {
+                        for el in arr {
+                            let Some(o) = el.as_object() else {
+                                continue;
+                            };
+                            let is_split = o.get("is_split").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let kind = match o.get("kind").and_then(|v| v.as_str()) {
+                                Some("editor") => PaneKind::Editor,
+                                Some("custom") => PaneKind::Custom,
+                                _ => PaneKind::Terminal,
+                            };
+                            let sid = SessionId(
+                                o.get("session_id")
+                                    .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                                    .unwrap_or(0),
+                            );
+                            if !is_split && kind == PaneKind::Terminal && sid.0 != 0 {
+                                enforce_resource(caller, target_host, Some(sp_id.0), Some(sid.0))?;
+                            }
+                            let bid = BufferId(
+                                o.get("buffer_id")
+                                    .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                                    .unwrap_or(0),
+                            );
+                            nodes.push(SplitNode {
+                                is_split,
+                                vertical: o.get("vertical").and_then(|v| v.as_bool()).unwrap_or(false),
+                                ratio_milli: o.get("ratio_milli").and_then(|v| v.as_u64()).unwrap_or(500) as u32,
+                                first: o.get("first").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                                second: o.get("second").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                                kind,
+                                session_id: sid,
+                                buffer_id: bid,
+                                pane_name: o.get("pane_name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                keep: KeepSpec::default(),
+                            });
+                        }
+                    }
+                    if nodes.is_empty() {
+                        let sid = SessionId(p_u64_def(req, "session_id", 0));
+                        if sid.0 != 0 {
+                            enforce_resource(caller, target_host, Some(sp_id.0), Some(sid.0))?;
+                        }
+                        nodes.push(SplitNode {
+                            is_split: false,
+                            vertical: false,
+                            ratio_milli: 500,
+                            first: 0,
+                            second: 0,
+                            kind: PaneKind::Terminal,
+                            session_id: sid,
+                            buffer_id: Default::default(),
+                            pane_name: p_str_def(req, "pane_name", ""),
+                            keep: KeepSpec::default(),
+                        });
+                    }
                     Ok((
                         Message::TabCreate(TabCreate {
                             space_id: sp_id,
                             title,
                             pinned: p_bool_def(req, "pinned", false),
                             nodes,
-                            labels: Vec::new(),
+                            labels,
                             meta_json: p_str_def(req, "meta_json", ""),
                         }),
                         None,
@@ -2054,20 +2881,13 @@ impl DaemonServer {
                         Ok((Message::TabUpdate(upd), None))
                     }
                 }
-                "tab.add_shell" => {
-                    let tab_id = TabId(p_u64(req, "tab_id")?);
-                    let rev = p_u64_def(req, "workspace_rev", 0);
-                    Ok((
-                        Message::TabAddShellIfRevision(TabAddShellIfRevision {
-                            workspace_rev: rev,
-                            tab_id,
-                            cols: p_u64_def(req, "cols", 80).clamp(1, 1000) as u16,
-                            rows: p_u64_def(req, "rows", 24).clamp(1, 500) as u16,
-                            pane_name: p_str_def(req, "pane_name", ""),
-                            keep: KeepSpec::default(),
-                        }),
-                        None,
-                    ))
+                "agent.list" => {
+                    if caller.auth_kind != "uds_peercred" || caller.resource_scoped() {
+                        return Err(Problem::invalid(
+                            "permission_denied: local desktop required",
+                        ));
+                    }
+                    Ok((Message::AgentStatusList(AgentStatusList {}), None))
                 }
                 "tab.reorder" => {
                     let sp_id = SpaceId(p_u64(req, "space_id")?);

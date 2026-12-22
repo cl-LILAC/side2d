@@ -7,9 +7,11 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 
 from phase3_auth_mesh_test import (WsClient, clean_env, free_tcp_port,
                                    start_daemon, stop_proc, wait_for_tcp)
+from ws_v2_test import register_peer
 
 
 def identity(root, prefix):
@@ -51,6 +53,76 @@ def test_chat_snapshot(binary, sock, root, admin, port, context):
     finally:
         client.close()
         admin.call("terminal.close", {"session_id": sid, "signal": "SIGTERM"})
+
+
+def test_remote_chat_snapshot(binary, sock, root, admin, port, context):
+    """Exercise Android Remote Chat for a mesh-routed peer session over verified WSS."""
+    peer_root = root / "remote-chat-peer"
+    peer_root.mkdir(mode=0o700)
+    peer_sock = peer_root / "daemon.sock"
+    peer_ws = peer_root / "ws.sock"
+    peer_state = peer_root / "state"
+    peer_env = clean_env({"HOME": str(peer_root), "XDG_CONFIG_HOME": str(peer_root)})
+    peer_proc = start_daemon(binary, peer_sock, peer_state, ["--ws-unix", str(peer_ws)], peer_env)
+    client = None
+    try:
+        register_peer(str(binary), str(sock), str(peer_sock))
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            fl = admin.call("fleet.status")["payload"]["hosts"]
+            if any(h["id"] == "peer2" and h["state"] == "connected" for h in fl):
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("peer2 did not connect in ws_tls_test")
+
+        path = peer_root / ".claude/projects/fixture/remote-chat.jsonl"
+        path.parent.mkdir(parents=True)
+        messages = [f"remote row {n}: " + "y" * 600 for n in range(250)]
+        path.write_text("".join(json.dumps({
+            "type": "user", "uuid": str(n), "message": {"role": "user", "content": text}
+        }) + "\n" for n, text in enumerate(messages)))
+
+        def call_host(ws, method, host, payload=None, timeout=5.0):
+            ws._req_id += 1
+            rid = ws._req_id
+            msg = {"id": rid, "type": method, "host": host}
+            if payload:
+                msg["payload"] = payload
+            ws.send_frame(0x1, json.dumps(msg).encode())
+            dl = time.monotonic() + timeout
+            while True:
+                obj = ws.recv_json(timeout=max(0.05, dl - time.monotonic()))
+                if obj.get("_closed"):
+                    return obj
+                if obj.get("type") == "response" and obj.get("id") == rid:
+                    return obj
+
+        sid = call_host(admin, "terminal.create", "peer2", {"cwd": str(peer_root),
+                        "cols": 60, "rows": 8, "argv": ["/bin/cat"]})["payload"]["session_id"]
+        subprocess.run([binary, "ctl", "--socket", peer_sock, "register-session", sid,
+                        "--harness", "claude", "--external-id", "remote-chat", "--cwd", peer_root],
+                       env=peer_env, check=True, timeout=5)
+
+        grant = admin.call("token.issue", {"label": "remote-chat",
+                                           "scopes": "transcript:read,fleet:route"})
+        client = WsClient(tcp_port=port, tls=context, bearer=grant["payload"]["token"])
+        assert client.recv_json()["type"] == "welcome"
+        # Path overrides remain rejected over remote bearer tokens.
+        denied = call_host(client, "transcript.subscribe", "peer2",
+                           {"session_id": sid, "path": str(path)})
+        assert not denied["ok"] and denied["error"]["code"] == "permission_denied", denied
+        snapshot = call_host(client, "transcript.subscribe", "peer2",
+                             {"session_id": sid, "limit": 250})
+        assert snapshot["ok"], snapshot.get("error")
+        assert snapshot["payload"]["host"] == "peer2", snapshot["payload"]
+        assert [e["markdown"] for e in snapshot["payload"]["entries"]] == messages
+        assert client.call("ping")["ok"]
+        call_host(admin, "terminal.close", "peer2", {"session_id": sid, "signal": "SIGTERM"})
+    finally:
+        if client is not None:
+            client.close()
+        stop_proc(peer_proc)
 
 
 def run(binary, root):
@@ -187,6 +259,7 @@ def run(binary, root):
         assert admin.recv_json()["listeners"] == [{"address": f"{addr}:{port}", "tls": True}]
         record = admin.call("token.issue", {"label": "wss", "scopes": "workspace:read"})["payload"]
         test_chat_snapshot(binary, sock, root, admin, port, context)
+        test_remote_chat_snapshot(binary, sock, root, admin, port, context)
         admin.close()
         peer = WsClient(tcp_port=port, tls=context, bearer=record["token"])
         assert peer.status == 101 and peer.recv_json()["type"] == "welcome"

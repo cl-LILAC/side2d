@@ -654,14 +654,15 @@ pub fn mcp_tools_list() -> Value {
         schema("list_buffers", "List open buffers (legacy stub)", json!({}), vec![]),
         schema(
             "side2_ask_user",
-            "Ask the user one or more structured questions (Prompt V1/V2)",
+            "Ask the user one or more structured questions (Prompt V1/V2). When running under a shared app-server daemon with multiple sessions, pass external_session_id/thread_id or session_id so the prompt routes to the calling session.",
             json!({
                 "title": {"type": "string"},
                 "question": {"type": "string"},
                 "options": {"type": "array"},
                 "questions": {"type": "array"},
-                "session_id": {"type": "integer"},
-                "external_session_id": {"type": "string"},
+                "session_id": {"type": "integer", "description": "Optional SIDE2 numeric session_id to target"},
+                "external_session_id": {"type": "string", "description": "Optional agent conversation/thread UUID for routing prompts when sharing an app-server"},
+                "thread_id": {"type": "string", "description": "Alias for external_session_id"},
                 "harness": {"type": "string"},
                 "allow_custom": {"type": "boolean"},
                 "multi_select": {"type": "boolean"}

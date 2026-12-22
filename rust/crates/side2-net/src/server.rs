@@ -212,6 +212,7 @@ impl Default for DaemonConfig {
 struct Client {
     _socket: OwnedFd,
     cookie: u64,
+    peer_pid: i32,
     caller: CallerContext,
     bound_session_id: SessionId,
     fleet_bound_peer: Option<String>,
@@ -234,9 +235,13 @@ struct Client {
 
 impl Client {
     fn new(socket: OwnedFd, cookie: u64) -> Self {
+        let peer_pid = crate::unix_io::peer_cred(socket.as_raw_fd())
+            .map(|(_, pid)| pid)
+            .unwrap_or(0);
         Self {
             _socket: socket,
             cookie,
+            peer_pid,
             caller: CallerContext::default(),
             bound_session_id: SessionId(0),
             fleet_bound_peer: None,
@@ -1786,10 +1791,40 @@ impl DaemonServer {
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            let peer_pid = self.clients.get(&cfd).map(|c| c.peer_pid).unwrap_or(0);
+            let shared_codex_daemon = is_shared_codex_daemon_mcp_client(peer_pid);
             let sid = if explicit_sid != 0 {
                 SessionId(explicit_sid)
             } else if !ext_id.is_empty() {
-                self.resolve_session_by_external_id(&caller, caller_sid, &harness, &ext_id)
+                let resolved =
+                    self.resolve_session_by_external_id(&caller, SessionId(0), &harness, &ext_id);
+                if resolved.0 != 0 {
+                    resolved
+                } else if shared_codex_daemon {
+                    send_resp(
+                        self,
+                        mcp_tool_error(
+                            &rpc_id,
+                            &Problem::missing(format!(
+                                "unknown external_session_id/thread_id: {ext_id}"
+                            )),
+                        ),
+                    );
+                    return;
+                } else {
+                    caller_sid
+                }
+            } else if shared_codex_daemon && self.alive_codex_session_count() > 1 {
+                send_resp(
+                    self,
+                    mcp_tool_error(
+                        &rpc_id,
+                        &Problem::invalid(
+                            "ambiguous_session: MCP client is hosted by a shared codex app-server daemon while multiple Codex sessions are active, so inherited SIDE2_SESSION_ID cannot identify the calling agent. Retry side2_ask_user with external_session_id (or thread_id) or explicit session_id, or restart Codex with --no-daemon.",
+                        ),
+                    ),
+                );
+                return;
             } else {
                 caller_sid
             };
@@ -2735,6 +2770,36 @@ impl DaemonServer {
             "allow_terminal_read": self.mcp.allow_terminal_read,
             "peers": peers,
         }))
+    }
+
+    fn alive_codex_session_count(&mut self) -> usize {
+        let sids: Vec<SessionId> = self
+            .terminals
+            .iter()
+            .filter(|(_, t)| t.summary.alive)
+            .map(|(&sid, _)| sid)
+            .collect();
+        let mut count = 0usize;
+        for sid in sids {
+            let mut is_codex = self
+                .resolved_status(sid)
+                .is_some_and(|ag| ag.harness == "codex");
+            if !is_codex {
+                'ws: for tab in &self.store.workspace().tabs {
+                    for node in &tab.nodes {
+                        if !node.is_split && node.session_id == sid && node.keep.harness == "codex"
+                        {
+                            is_codex = true;
+                            break 'ws;
+                        }
+                    }
+                }
+            }
+            if is_codex {
+                count += 1;
+            }
+        }
+        count
     }
 
     fn resolve_session_by_external_id(
@@ -5293,5 +5358,82 @@ pub fn run_daemon_main(args: &[String]) -> i32 {
             eprintln!("side2d: {e}");
             1
         }
+    }
+}
+
+fn parse_proc_stat_ppid(stat: &str) -> Option<i32> {
+    let close = stat.rfind(')')?;
+    let rest = stat.get(close + 1..)?.trim_start();
+    let mut parts = rest.split_whitespace();
+    let _state = parts.next()?;
+    let ppid_str = parts.next()?;
+    ppid_str.parse::<i32>().ok().filter(|&p| p > 0)
+}
+
+fn is_shared_codex_daemon_cmdline(argv: &[&str]) -> bool {
+    let has_app_server = argv.iter().any(|a| *a == "app-server");
+    let has_managed_daemon = argv.iter().any(|a| *a == "--managed-daemon");
+    let has_codex = argv
+        .iter()
+        .any(|a| *a == "codex" || a.ends_with("/codex") || a.contains("codex"));
+    has_app_server && has_managed_daemon && has_codex
+}
+
+fn is_shared_codex_daemon_mcp_client(peer_pid: i32) -> bool {
+    if peer_pid <= 1 {
+        return false;
+    }
+    let mut cur = peer_pid;
+    for _ in 0..4 {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{cur}/stat")) else {
+            break;
+        };
+        let Some(ppid) = parse_proc_stat_ppid(&stat) else {
+            break;
+        };
+        if ppid <= 1 || ppid == cur {
+            break;
+        }
+        if let Ok(raw) = std::fs::read(format!("/proc/{ppid}/cmdline")) {
+            let parts: Vec<&str> = raw
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| std::str::from_utf8(s).ok())
+                .collect();
+            if is_shared_codex_daemon_cmdline(&parts) {
+                return true;
+            }
+        }
+        cur = ppid;
+    }
+    false
+}
+
+#[cfg(test)]
+mod prompt_routing_tests {
+    use super::{is_shared_codex_daemon_cmdline, parse_proc_stat_ppid};
+
+    #[test]
+    fn parses_proc_stat_ppid_with_parens_in_comm() {
+        let stat = "23720 (side2ctl (mcp)) S 26778 26778 26778 0 -1 4194304";
+        assert_eq!(parse_proc_stat_ppid(stat), Some(26778));
+    }
+
+    #[test]
+    fn detects_shared_codex_managed_daemon_only() {
+        let shared = [
+            "/home/swatson/.codex/packages/app-server-daemon/releases/0.179.0/bin/codex",
+            "app-server",
+            "--listen",
+            "unix://",
+            "--managed-daemon",
+        ];
+        assert!(is_shared_codex_daemon_cmdline(&shared));
+
+        let no_daemon = ["/home/swatson/.local/bin/codex", "--no-daemon", "resume", "abc"];
+        assert!(!is_shared_codex_daemon_cmdline(&no_daemon));
+
+        let agy = ["agy", "--resume", "abc"];
+        assert!(!is_shared_codex_daemon_cmdline(&agy));
     }
 }
