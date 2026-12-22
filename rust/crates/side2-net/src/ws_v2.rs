@@ -1538,7 +1538,7 @@ impl WsV2State {
                 if att.last_sent == term.summary.generation {
                     continue;
                 }
-                let frame = term.attach(att.last_sent);
+                let frame = term.screen().attach(att.last_sent);
                 if att.binary_frames {
                     let Ok(blob) = encode_stream_frame(&frame, att.stream_id) else {
                         c.send_close(1011, "terminal encoding failed");

@@ -274,6 +274,9 @@ pub fn encode_s2f2_frame(frame: &TerminalFrame) -> Vec<u8> {
     out.extend_from_slice(&frame.session_id.0.to_le_bytes());
     out.extend_from_slice(&frame.generation.0.to_le_bytes());
 
+    // A plain text run can span an entire row. Reuse the temporary character
+    // buffer instead of allocating a Vec for every non-space cell.
+    let mut utf8 = Vec::new();
     for row in frame.changed.iter().take(dirty_count as usize) {
         let mut runs: Vec<Run> = Vec::with_capacity(8);
         for cell in &row.cells {
@@ -299,7 +302,7 @@ pub fn encode_s2f2_frame(frame: &TerminalFrame) -> Vec<u8> {
                     text: Vec::new(),
                 });
             } else {
-                let mut utf8 = Vec::new();
+                utf8.clear();
                 for &cp in &cell.grapheme {
                     append_utf8_cp(&mut utf8, cp);
                 }
@@ -320,7 +323,7 @@ pub fn encode_s2f2_frame(frame: &TerminalFrame) -> Vec<u8> {
                 runs.push(Run {
                     style: st,
                     repeat_or_len: 1,
-                    text: utf8,
+                    text: std::mem::take(&mut utf8),
                 });
             }
             if runs.len() >= 65535 {

@@ -16,7 +16,7 @@ use side2_core::{
     RebootRecoveryStatus, Scope, SessionRecoveryRecord, TokenIssueRequest, TokenRecord,
 };
 use side2_proto::{
-    valid_utf8, AgentSubmit, ErrorCode, Generation, ImageFetch, ImageUpload, KeepSpec, Label,
+    valid_utf8, AgentSubmit, ErrorCode, ImageFetch, ImageUpload, KeepSpec, Label,
     Message, PaneKind, Problem, PromptQuestionAnswer, SessionId, SpaceCreate, SpaceId, SpaceUpdate,
     SplitNode, TabCreate, TabId, TabSelect, TabUpdate, TerminalCreate, TerminalKeyEvent,
     TerminalLifecycleEvent, TerminalLifecycleKind, TerminalRename, TerminalResize,
@@ -866,13 +866,12 @@ impl DaemonServer {
         stream_id: u64,
     ) -> Result<(), Problem> {
         let local_host = &self.local_host;
-        let (summary, frame) = {
-            let t = self
-                .terminals
-                .get(&sid)
-                .ok_or_else(|| Problem::missing("unknown terminal"))?;
-            (t.summary.clone(), t.attach(Generation(0)))
-        };
+        let term = self
+            .terminals
+            .get(&sid)
+            .ok_or_else(|| Problem::missing("unknown terminal"))?;
+        let summary = &term.summary;
+        let frame = term.current_screen();
         self.ws_v2
             .attach_client_terminal(cfd, sid, frame.generation, binary_frames, stream_id);
         let ts = ws_terminal_timestamps_or_default(&self.session_timestamps, sid);
@@ -896,7 +895,7 @@ impl DaemonServer {
         self.ws_v2
             .send_client_json(&self.ep, cfd, &json_ok_response(req_id, payload));
         if binary_frames {
-            if let Ok(blob) = encode_stream_frame(&frame, stream_id) {
+            if let Ok(blob) = encode_stream_frame(frame, stream_id) {
                 self.ws_v2.send_client_binary(&self.ep, cfd, &blob);
             }
         } else {
@@ -906,7 +905,7 @@ impl DaemonServer {
                 "cursor": self.ws_v2.cursor.to_string(),
                 "epoch": self.ws_v2.epoch.to_string(),
                 "host": local_host,
-                "payload": json_terminal_frame(&frame),
+                "payload": json_terminal_frame(frame),
             });
             self.ws_v2.send_client_json(&self.ep, cfd, &ev);
         }

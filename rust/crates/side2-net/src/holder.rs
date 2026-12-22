@@ -21,7 +21,7 @@ use side2_proto::{
     TerminalResize, TerminalScrollbackRead, TerminalSessionRegister, TerminalSignal,
     TerminalSummary, WireBytes, WIRE_CAP_AGENT_PROMPT_V2, WIRE_CAP_AGENT_SUBMIT,
 };
-use side2_vt::{steady_now_ms, wall_now_ms, Terminal};
+use side2_vt::{steady_now_ms, wall_now_ms, Terminal, TerminalScreen};
 
 use crate::unix_io::{
     accept_unix_nonblock, bind_unix_listener, create_signalfd, read_packet_blocking, read_signalfd,
@@ -976,8 +976,7 @@ pub struct HeldTerminal {
     pushes: VecDeque<Message>,
     deferred_replies: VecDeque<Packet>,
     pending_rpcs: BTreeMap<u64, PendingRpc>,
-    screen: TerminalFrame,
-    ring: VecDeque<TerminalFrame>,
+    screen: TerminalScreen,
     agent_status: AgentStatusUpdate,
     pub holder_capabilities: u64,
     pub summary: TerminalSummary,
@@ -993,7 +992,7 @@ impl HeldTerminal {
         let created_at_ms = local.created_at_ms;
         let last_activity_ms = local.last_activity_ms;
         let agent_status = local.current_agent_status().clone();
-        let screen = local.current_screen().clone();
+        let screen = TerminalScreen::new(summary.session_id, summary.cols, summary.rows);
         Self {
             local: Some(local),
             sock_path: PathBuf::new(),
@@ -1007,7 +1006,6 @@ impl HeldTerminal {
             deferred_replies: VecDeque::new(),
             pending_rpcs: BTreeMap::new(),
             screen,
-            ring: VecDeque::new(),
             agent_status,
             holder_capabilities: WIRE_CAP_AGENT_SUBMIT | WIRE_CAP_AGENT_PROMPT_V2,
             summary,
@@ -1037,17 +1035,7 @@ impl HeldTerminal {
             pushes: VecDeque::new(),
             deferred_replies: VecDeque::new(),
             pending_rpcs: BTreeMap::new(),
-            screen: TerminalFrame {
-                session_id: id,
-                generation: Generation(0),
-                is_full_snapshot: true,
-                cols: 80,
-                rows: 24,
-                active_screen: 0,
-                cursor: Default::default(),
-                changed: Vec::new(),
-            },
-            ring: VecDeque::new(),
+            screen: TerminalScreen::new(id, 80, 24),
             agent_status: AgentStatusUpdate {
                 session_id: id,
                 state: AgentState::Unknown,
@@ -1108,9 +1096,7 @@ impl HeldTerminal {
             return Err(Problem::io("holder snapshot identity mismatch"));
         }
         self.summary.generation = screen.generation;
-        self.screen = screen.clone();
-        self.ring.clear();
-        self.ring.push_back(screen);
+        self.screen.apply(screen);
 
         set_socket_timeouts(fd, 0);
         set_nonblock(fd)?;
@@ -1362,43 +1348,20 @@ impl HeldTerminal {
         }
     }
 
-    pub fn current_screen(&self) -> &TerminalFrame {
+    pub(crate) fn screen(&self) -> &TerminalScreen {
         if let Some(local) = &self.local {
-            local.current_screen()
+            local.screen()
         } else {
             &self.screen
         }
     }
 
+    pub fn current_screen(&self) -> &TerminalFrame {
+        self.screen().current()
+    }
+
     pub fn attach(&self, seen: Generation) -> TerminalFrame {
-        if let Some(local) = &self.local {
-            return local.attach(seen);
-        }
-        let front_gen = self.ring.front().map(|f| f.generation.0).unwrap_or(0);
-        if seen.0 == 0 || seen > self.summary.generation || seen.0 + 1 < front_gen {
-            return self.screen.clone();
-        }
-        let mut latest: BTreeMap<u32, &side2_proto::Row> = BTreeMap::new();
-        for d in &self.ring {
-            if d.generation > seen {
-                if d.is_full_snapshot {
-                    return self.screen.clone();
-                }
-                for row in &d.changed {
-                    latest.insert(row.y, row);
-                }
-            }
-        }
-        TerminalFrame {
-            session_id: self.summary.session_id,
-            generation: self.summary.generation,
-            is_full_snapshot: false,
-            cols: self.summary.cols,
-            rows: self.summary.rows,
-            active_screen: self.screen.active_screen,
-            cursor: self.screen.cursor,
-            changed: latest.into_values().cloned().collect(),
-        }
+        self.screen().attach(seen).into_owned()
     }
 
     fn sync_rpc(&mut self, req: Message, mut deadline_ms: u64) -> Result<Message, Problem> {
@@ -1955,23 +1918,7 @@ impl HeldTerminal {
                 self.summary.generation = frame.generation;
                 self.summary.cols = frame.cols;
                 self.summary.rows = frame.rows;
-                if frame.is_full_snapshot || self.screen.changed.len() != frame.rows as usize {
-                    self.screen = frame.clone();
-                    self.screen.is_full_snapshot = true;
-                } else {
-                    self.screen.generation = frame.generation;
-                    self.screen.active_screen = frame.active_screen;
-                    self.screen.cursor = frame.cursor;
-                    for row in &frame.changed {
-                        if (row.y as usize) < self.screen.changed.len() {
-                            self.screen.changed[row.y as usize] = row.clone();
-                        }
-                    }
-                }
-                self.ring.push_back(frame);
-                if self.ring.len() > 32 {
-                    self.ring.pop_front();
-                }
+                self.screen.apply(frame);
                 res.frame_updated = true;
             }
             Message::TerminalSignal(sig) => {
