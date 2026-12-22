@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Install a versioned SIDE2 release and enable the systemd --user services
-# (`side2d.service` and companion `side2-ws.service` Phone Protocol v1 WS bridge).
+# Install a versioned SIDE2 release and enable the systemd --user service.
+# The daemon provides the v2 WebSocket interface directly.
 #
 # Installs `BIN_SRC` into:
 #   ${SIDE2_RELEASE_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/side2}/releases/<id>/side2d
@@ -9,7 +9,7 @@
 # at `<release_root>/current/side2d` (keeping the `side2` rescue TUI alias).
 #
 # Uses KillMode=process on `side2d.service` so `systemctl --user restart side2d`
-# restarts ONLY `side2d daemon` (and linked `side2-ws.service`) and leaves every
+# restarts ONLY `side2d daemon` and leaves every
 # `side2d hold` terminal/agent PTY alive.
 #
 # Usage:
@@ -18,7 +18,7 @@
 #   ./tools/install-service.sh --release-id <id>  # override release directory ID (default: short sha256)
 #   ./tools/install-service.sh --no-systemd       # install release + symlinks only (skip systemd)
 #   ./tools/install-service.sh --with-mcp         # also install MCP config for agy/claude/codex
-#   ./tools/install-service.sh --no-ws            # skip installing/enabling side2-ws.service
+#   ./tools/install-service.sh --no-ws            # accepted for compatibility with older deployment scripts
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,11 +27,9 @@ PREFIX_BIN="${PREFIX_BIN:-$HOME/.local/bin}"
 RELEASE_ROOT="${SIDE2_RELEASE_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/side2}"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 UNIT_PATH="$UNIT_DIR/side2d.service"
-WS_UNIT_PATH="$UNIT_DIR/side2-ws.service"
 
 DO_SWITCH=0
 DO_MCP=0
-DO_WS=0
 DO_SYSTEMD=1
 RELEASE_ID=""
 
@@ -50,7 +48,6 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --no-ws)
-      DO_WS=0
       shift
       ;;
     --no-systemd)
@@ -186,7 +183,6 @@ PREV_TARGET=""
 backups=("$LAST_GOOD_FILE" "$PREFIX_BIN/side2d" "$PREFIX_BIN/side2ctl" "$PREFIX_BIN/side2")
 if [ "$DO_SYSTEMD" -eq 1 ]; then
   backups+=("$UNIT_PATH")
-  if [ "$DO_WS" -eq 1 ]; then backups+=("$WS_UNIT_PATH"); fi
 fi
 finish_install() {
   local result=$? i path
@@ -310,36 +306,8 @@ EOF
 mv -Tf "$STAGE/daemon-unit" "$UNIT_PATH"
 echo "Wrote $UNIT_PATH"
 
-if [ "$DO_WS" -eq 1 ]; then
-  cat > "$STAGE/bridge-unit" <<'EOF'
-[Unit]
-Description=SIDE2 Phone WebSocket Bridge (Protocol v1)
-After=side2d.service network-online.target
-Wants=side2d.service
-PartOf=side2d.service
-
-[Service]
-Type=simple
-Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-Environment=SIDE2_WS_PORT=8782
-Environment=SIDE2_WS_OPTS=--fleet
-EnvironmentFile=-%h/.config/side2/ws.env
-ExecStart=/bin/sh -lc 'addr="${SIDE2_WS_LISTEN:-}"; if [ -z "$addr" ]; then ts=""; if command -v tailscale >/dev/null 2>&1; then for _ in 1 2 3 4 5 6 7 8 9 10; do ts="$(tailscale ip -4 2>/dev/null | head -n1)"; [ -n "$ts" ] && break; sleep 0.5; done; fi; addr="${ts:-127.0.0.1}:${SIDE2_WS_PORT:-8782}"; fi; exec "%h/.local/bin/side2ctl" ws-serve --listen "$addr" $SIDE2_WS_OPTS'
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=default.target side2d.service
-EOF
-  mv -Tf "$STAGE/bridge-unit" "$WS_UNIT_PATH"
-  echo "Wrote $WS_UNIT_PATH"
-fi
-
 systemctl --user daemon-reload
 systemctl --user enable side2d.service
-if [ "$DO_WS" -eq 1 ]; then
-  systemctl --user enable side2-ws.service
-fi
 
 # Enable lingering so remote/headless hosts keep side2d running across logouts.
 linger="$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || true)"
@@ -372,10 +340,6 @@ if [ "$DO_SWITCH" -eq 1 ]; then
     exit 1
   fi
   systemctl --user is-active --quiet side2d.service
-  if [ "$DO_WS" -eq 1 ]; then
-    systemctl --user restart side2-ws.service
-    systemctl --user is-active --quiet side2-ws.service
-  fi
   echo "Verified release $RELEASE_ID on $SERVICE_SOCKET"
 fi
 install_mcp

@@ -12,6 +12,24 @@ ZIG_VER="0.17.0"
 export PATH="$TOOLS/zig-x86_64-linux-$ZIG_VER:$TOOLS/bin:$PATH"
 export ZIG_GLOBAL_CACHE_DIR="$TOOLS/zig-cache"
 
+# Keep a source checkout traceable, but do not label a dirty build as a
+# clean commit. Release builders can pass the revision with an archive.
+if [[ -z "${SIDE2_GIT_SHA:-}" && -e "$ROOT/.git" ]] && command -v git >/dev/null; then
+  if changes=$(git -C "$ROOT" status --porcelain -- rust tools) && [[ -z "$changes" ]]; then
+    SIDE2_GIT_SHA=$(git -C "$ROOT" rev-parse HEAD)
+    export SIDE2_GIT_SHA
+  fi
+fi
+
+# The multicall binary dispatches on argv[0]. Keep these real directory
+# entries even for clients that resolve symlinks before invoking the tool.
+link_clients() {
+  local directory=$1 client
+  for client in side2ctl side2 side2_updater_harness; do
+    ln -fT "$directory/side2d" "$directory/$client"
+  done
+}
+
 make_zig_wrappers() {
   local zig_target=$1
   local zig_bin
@@ -78,7 +96,7 @@ build_arch() {
     "AR_${cc_env_target}=$ar_wrap" \
     "CARGO_TARGET_${cargo_env_target}_LINKER=$lld_wrap" \
     "CARGO_TARGET_${cargo_env_target}_RUSTFLAGS=-C linker-flavor=ld.lld -C target-feature=+crt-static" \
-    cargo build \
+    cargo build --locked \
       --manifest-path "$ROOT/rust/Cargo.toml" \
       --release \
       --target "$rust_target" \
@@ -101,15 +119,22 @@ build_arch() {
   cp -f "$canonical_out" "$alias_out.tmp.$$"
   chmod +x "$alias_out.tmp.$$"
   mv -f "$alias_out.tmp.$$" "$alias_out"
-  if [[ "$arch" == "x86_64" && "${SIDE2_INSTALL_BUILD_ALIAS:-0}" == "1" ]]; then
-    mkdir -p "$ROOT/build"
-    cp -f "$canonical_out" "$ROOT/build/side2d.tmp.$$"
-    chmod +x "$ROOT/build/side2d.tmp.$$"
-    mv -f "$ROOT/build/side2d.tmp.$$" "$ROOT/build/side2d"
+  if [[ "$arch" == "$(uname -m)" ]]; then
+    if [[ "$canonical_out" != "$ROOT/dist/side2d" ]]; then
+      ln -fT "$canonical_out" "$ROOT/dist/side2d"
+    fi
+    link_clients "$ROOT/dist"
+    if [[ "${SIDE2_INSTALL_BUILD_ALIAS:-0}" == "1" ]]; then
+      mkdir -p "$ROOT/build"
+      cp -f "$canonical_out" "$ROOT/build/side2d.tmp.$$"
+      chmod +x "$ROOT/build/side2d.tmp.$$"
+      mv -f "$ROOT/build/side2d.tmp.$$" "$ROOT/build/side2d"
+      link_clients "$ROOT/build"
+    fi
   fi
 
   echo "=== Verifying static ELF: $canonical_out ==="
-  file "$canonical_out" || true
+  if command -v file >/dev/null 2>&1; then file "$canonical_out"; fi
   if command -v readelf >/dev/null 2>&1; then
     if readelf -d "$canonical_out" 2>/dev/null | grep -q NEEDED; then
       echo "ERROR: dynamic NEEDED entries found in $canonical_out!" >&2

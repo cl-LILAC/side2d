@@ -4,8 +4,8 @@ set -euo pipefail
 # Build the statically linked musl Rust side2d binary and optionally run tests.
 #
 # Output:
-#   dist/side2d          (x86_64 static musl binary)
-#   build/side2d         (copy for downstream integration test defaults)
+#   dist/side2d          (native static musl binary and multicall aliases)
+#   build/side2d         (copy and aliases for downstream integration tests)
 #
 # Environment:
 #   SIDE2_ARCH=x86_64|aarch64|all   Target architecture (default: host arch)
@@ -39,7 +39,7 @@ if [[ "$SIDE2_RUN_TESTS" == "1" ]]; then
     "AR_${CC_ENV_TARGET}=$TOOLS/bin/zig-ar" \
     "CARGO_TARGET_${CARGO_ENV_TARGET}_LINKER=$TOOLS/bin/zig-lld" \
     "CARGO_TARGET_${CARGO_ENV_TARGET}_RUSTFLAGS=-C linker-flavor=ld.lld -C target-feature=+crt-static" \
-    cargo test \
+    cargo test --locked \
       --manifest-path "$ROOT/rust/Cargo.toml" \
       --workspace \
       --target "$RUST_TARGET" \
