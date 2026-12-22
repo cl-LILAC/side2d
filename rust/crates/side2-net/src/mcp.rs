@@ -292,6 +292,18 @@ impl McpState {
             .first()
             .map(|x| x.answer.clone())
             .unwrap_or_default();
+        let top_selected_indices = results
+            .first()
+            .map(|x| x.selected_indices.clone())
+            .unwrap_or_default();
+        let top_selected_labels = results
+            .first()
+            .map(|x| x.selected_labels.clone())
+            .unwrap_or_default();
+        let top_custom_text = results
+            .first()
+            .map(|x| x.custom_text.clone())
+            .unwrap_or_default();
         let answers_json: Vec<Value> = results
             .iter()
             .map(|qr| {
@@ -307,10 +319,15 @@ impl McpState {
             })
             .collect();
         let data = json!({
+            "schema_version": 2,
             "prompt_id": prompt_id,
             "prompt_epoch": r.prompt_epoch,
+            "title": p.prompt.title,
             "status": r.status,
             "option_index": r.option_index,
+            "selected_indices": top_selected_indices,
+            "selected_labels": top_selected_labels,
+            "custom_text": top_custom_text,
             "answer": top_answer,
             "answers": answers_json,
         });
@@ -514,7 +531,7 @@ pub fn parse_prompt_v2_opened(
         let allow_custom = qo
             .get("allow_custom")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .unwrap_or(true);
         let custom_placeholder = qo
             .get("custom_placeholder")
             .and_then(|v| v.as_str())

@@ -1,12 +1,22 @@
-//! SIDE2 Rust multicall binary — Phase 1 daemon + detached holders + Phase 0 checks.
+//! `side2d` — statically linked musl multicall binary.
+//!
+//! Dispatches by `argv[0]` basename or subcommand:
+//! - `side2ctl` / `side2d ctl ...` -> `side2ctl` CLI & MCP bridge
+//! - `side2` / `side2d tui ...` / `side2d ui --tui ...` -> rescue console TUI
+//! - `side2d hold ...` -> detached PTY holder
+//! - `side2d updater ...` / `side2_updater` -> supervised updater
+//! - `side2d --self-check [--checkpoint DIR]` -> inert read-only self-check
+//! - `side2d [daemon] [flags...]` -> main daemon server
 
 use std::env;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use mimalloc::MiMalloc;
+use side2_cli::{run_ctl_main, run_tui_main, run_updater_main};
+use side2_core::{default_state, run_self_check, self_check_to_json, SelfCheckOptions};
 use side2_crypto::{mesh_ping_client, serve_one_mesh_ping, HostIdentity};
 use side2_net::{run_daemon_main, run_holder_main};
 use side2_proto::{
@@ -17,6 +27,15 @@ use side2_vt::VtTerminal;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
+
+fn shifted_args(args: &[String], skip: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len().saturating_sub(skip) + 1);
+    out.push(args.first().cloned().unwrap_or_else(|| "side2d".into()));
+    if args.len() > skip {
+        out.extend_from_slice(&args[skip..]);
+    }
+    out
+}
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
     for i in 0..args.len() {
@@ -72,7 +91,7 @@ fn run_phase0_check() -> Result<(), String> {
 
     let report = serde_json::json!({
         "ok": true,
-        "phase": 1,
+        "phase": 3,
         "arch": env::consts::ARCH,
         "wire_variants": Message::VARIANT_COUNT,
         "vt_row0": row0,
@@ -84,37 +103,92 @@ fn run_phase0_check() -> Result<(), String> {
     Ok(())
 }
 
+fn run_self_check_cli(args: &[String]) -> i32 {
+    let mut checkpoint_dir = default_state();
+    let mut explicit_dir = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--self-check" {
+            i += 1;
+        } else if (a == "--checkpoint" || a == "--state-dir") && i + 1 < args.len() {
+            checkpoint_dir = PathBuf::from(&args[i + 1]);
+            explicit_dir = true;
+            i += 2;
+        } else if a == "--help" || a == "-h" {
+            println!("side2d --self-check [--checkpoint DIR]");
+            return 0;
+        } else {
+            eprintln!("side2d --self-check: unknown option: {a}");
+            return 2;
+        }
+    }
+    let res = run_self_check(&SelfCheckOptions {
+        checkpoint_dir,
+        require_checkpoint_dir: explicit_dir,
+    });
+    println!("{}", self_check_to_json(&res));
+    if res.ok { 0 } else { 1 }
+}
+
 fn print_help() {
     println!(
-        "SIDE2 (Rust) — unified headless daemon and terminal holder\n\n\
+        "SIDE2 (Rust) — unified static headless daemon, CLI, updater, and rescue TUI\n\n\
          Usage:\n\
-           side2d [daemon] [opts...]        Run headless daemon (default)\n\
-           side2d hold [opts...] -- <cmd>   Run detached terminal holder\n\
-           side2d --phase0-check            Run built-in wire/VT/crypto self-check"
+           side2d [daemon] [opts...]              Run headless daemon (default)\n\
+           side2d hold [opts...] -- <cmd>         Run detached terminal holder\n\
+           side2d ctl [opts...] <cmd> [args...]   Run side2ctl CLI / MCP bridge\n\
+           side2d tui [opts...]                   Run rescue console TUI\n\
+           side2d updater <apply|resume|status>   Run supervised updater\n\
+           side2d --self-check [--checkpoint DIR] Run inert read-only self-check"
     );
+}
+
+fn exit_from_i32(code: i32) -> ExitCode {
+    ExitCode::from((code & 0xff) as u8)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        return ExitCode::from(run_daemon_main(&[]) as u8);
+    let argv0 = args.first().map(|s| s.as_str()).unwrap_or("side2d");
+    let prog = Path::new(argv0)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("side2d");
+
+    if prog == "side2ctl" {
+        return exit_from_i32(run_ctl_main(&args));
+    }
+    if prog == "side2_updater"
+        || prog == "side2-updater"
+        || prog == "side2_updater_harness"
+    {
+        return exit_from_i32(run_updater_main(&args));
     }
 
-    match args[1].as_str() {
-        "--help" | "-h" | "help" => {
+    let first = args.get(1).map(|s| s.as_str());
+    match first {
+        Some("--help") | Some("-h") | Some("help") if prog != "side2" => {
             print_help();
-            ExitCode::SUCCESS
+            return ExitCode::SUCCESS;
         }
-        "daemon" => ExitCode::from(run_daemon_main(&args[2..]) as u8),
-        "hold" => ExitCode::from(run_holder_main(&args[2..]) as u8),
-        "--phase0-check" => match run_phase0_check() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("phase0-check failed: {e}");
-                ExitCode::FAILURE
-            }
-        },
-        "--phase0-mesh-ping" => {
+        Some("hold") => return exit_from_i32(run_holder_main(&args[2..])),
+        Some("ctl") => return exit_from_i32(run_ctl_main(&shifted_args(&args, 2))),
+        Some("updater") => return exit_from_i32(run_updater_main(&shifted_args(&args, 2))),
+        Some("tui") => return exit_from_i32(run_tui_main(&shifted_args(&args, 2))),
+        Some("ui") => return exit_from_i32(run_tui_main(&shifted_args(&args, 2))),
+        Some("daemon") => return exit_from_i32(run_daemon_main(&args[2..])),
+        Some("--self-check") => return exit_from_i32(run_self_check_cli(&args)),
+        Some("--phase0-check") => {
+            return match run_phase0_check() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("phase0-check failed: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Some("--phase0-mesh-ping") => {
             let Some(state_dir) = arg_value(&args, "--state-dir") else {
                 eprintln!("missing --state-dir");
                 return ExitCode::from(2);
@@ -135,7 +209,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match mesh_ping_client(&id, &addr, &peer_fp, Duration::from_secs(10)) {
+            return match mesh_ping_client(&id, &addr, &peer_fp, Duration::from_secs(10)) {
                 Ok(reply) => {
                     println!("{reply}");
                     ExitCode::SUCCESS
@@ -144,9 +218,9 @@ fn main() -> ExitCode {
                     eprintln!("mesh-ping failed: {e}");
                     ExitCode::FAILURE
                 }
-            }
+            };
         }
-        "--phase0-mesh-server" => {
+        Some("--phase0-mesh-server") => {
             let Some(state_dir) = arg_value(&args, "--state-dir") else {
                 eprintln!("missing --state-dir");
                 return ExitCode::from(2);
@@ -168,7 +242,7 @@ fn main() -> ExitCode {
                 println!("BOUND {bound}");
                 let _ = std::io::stdout().flush();
             });
-            match res {
+            return match res {
                 Ok(req) => {
                     println!("REQ {req}");
                     ExitCode::SUCCESS
@@ -177,9 +251,14 @@ fn main() -> ExitCode {
                     eprintln!("mesh-server failed: {e}");
                     ExitCode::FAILURE
                 }
-            }
+            };
         }
-        // Default: daemon flags like --socket, --state-dir, --no-holders, etc.
-        _ => ExitCode::from(run_daemon_main(&args[1..]) as u8),
+        _ => {}
     }
+
+    if prog == "side2" {
+        return exit_from_i32(run_tui_main(&args));
+    }
+
+    exit_from_i32(run_daemon_main(&args[1..]))
 }

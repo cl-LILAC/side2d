@@ -112,7 +112,18 @@ pub fn lock_file(path: &Path) -> Result<OwnedFd, Problem> {
     Ok(owned)
 }
 
-pub fn atomic_file(path: &Path, bytes: &[u8]) -> Result<(), Problem> {
+pub fn default_config_dir() -> PathBuf {
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            format!("{home}/.config")
+        });
+    PathBuf::from(base).join("side2")
+}
+
+pub fn write_file_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Problem> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -129,9 +140,10 @@ pub fn atomic_file(path: &Path, bytes: &[u8]) -> Result<(), Problem> {
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(mode)
         .open(&tmp)
         .map_err(|e| Problem::io(format!("open temp {}: {e}", tmp.display())))?;
+    let _ = f.set_permissions(fs::Permissions::from_mode(mode));
     if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
         let _ = fs::remove_file(&tmp);
         return Err(Problem::io(format!("write temp {}: {e}", tmp.display())));
@@ -142,6 +154,10 @@ pub fn atomic_file(path: &Path, bytes: &[u8]) -> Result<(), Problem> {
         return Err(Problem::io(format!("rename {}: {e}", path.display())));
     }
     Ok(())
+}
+
+pub fn atomic_file(path: &Path, bytes: &[u8]) -> Result<(), Problem> {
+    write_file_atomic_mode(path, bytes, 0o600)
 }
 
 pub fn resolve_self_exe(link: String) -> PathBuf {

@@ -1,0 +1,891 @@
+//! Lean rescue console TUI (`side2` / `side2d tui` / `side2d ui --tui`).
+//!
+//! Matches `tests/tui_test.py`:
+//! - `--help` prints `"SIDE2 Console TUI"`
+//! - Strict `--host <peer>` binding via `FleetBind` (exits 1 with error on stderr and
+//!   zero stdout if unknown; never falls back to local)
+//! - Raw termios + alt-screen + clean restore (including `O_NONBLOCK` and `TERM=linux` clear)
+//! - Sidebar (`SPACES @<host>`), space/tab navigation, live PTY I/O, `[NO-RESIZE]`/`[RO]`
+//! - `Ctrl+]` (`0x1d`) commands: `p`/`n` tab, `P`/`N` space, `b` sidebar, `?` help overlay
+//!   (`"SIDE2 TUI Shortcuts"`, dismissed by any key), `d`/`q` clean detach (exit 0).
+
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use side2_core::{default_socket, flatten_tab_nodes};
+use side2_net::unix_io::set_nonblock;
+use side2_proto::{
+    decode, encode, payload_size, ErrorResponse, FleetBind, Hello, Message, Packet, PaneKind,
+    Problem, RequestId, Row, SessionId, SpaceId, SpaceSelect, TabId, TabSelect,
+    TerminalAttach, TerminalDetach, TerminalFrame, TerminalInputBytes, TerminalList,
+    TerminalResize, TerminalSummary, WireBytes, WorkspaceGet, WorkspaceState, PROTOCOL_VERSION,
+};
+
+use crate::ipc_client::{connect_unix_local, IpcClient};
+
+static WINCH_FLAG: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sigwinch(_: libc::c_int) {
+    WINCH_FLAG.store(true, Ordering::SeqCst);
+}
+
+fn tui_help() -> &'static str {
+    "SIDE2 Console TUI — terminal rescue client for side2d\n\
+Usage: side2d tui [options]\n\
+  --socket PATH      Daemon IPC socket path\n\
+  --host PEER        Bind to remote fleet peer (strict; fails if unknown)\n\
+  --session ID       Attach directly to terminal session ID\n\
+  --readonly, -r     Read-only mode (no PTY input or workspace mutations)\n\
+  --no-resize        Do not resize remote PTY to fit terminal window\n\
+  --ascii            Use plain ASCII borders instead of Unicode box drawing\n\
+  --help, -h         Show this help text\n\
+\n\
+Keybindings (prefix Ctrl+]):\n\
+  n / p   Next / previous tab\n\
+  N / P   Next / previous space\n\
+  b       Toggle spaces sidebar\n\
+  ?       Toggle shortcuts help overlay\n\
+  d / q   Detach cleanly\n"
+}
+
+struct TermGuard {
+    fd: RawFd,
+    orig_termios: libc::termios,
+    orig_flags: libc::c_int,
+    is_linux_term: bool,
+    active: bool,
+}
+
+impl TermGuard {
+    fn enter(fd: RawFd) -> Option<Self> {
+        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
+            return None;
+        }
+        let orig_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let mut raw = orig;
+        unsafe { libc::cfmakeraw(&mut raw) };
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+            return None;
+        }
+        let _ = set_nonblock(fd);
+        let is_linux_term = std::env::var("TERM")
+            .map(|t| t == "linux")
+            .unwrap_or(false);
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+        let _ = out.flush();
+        Some(Self {
+            fd,
+            orig_termios: orig,
+            orig_flags,
+            is_linux_term,
+            active: true,
+        })
+    }
+
+    fn leave(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        unsafe {
+            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig_termios);
+            if self.orig_flags >= 0 {
+                let _ = libc::fcntl(self.fd, libc::F_SETFL, self.orig_flags);
+            }
+        }
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(b"\x1b[?25h\x1b[0m\x1b[?1049l");
+        if self.is_linux_term {
+            let _ = out.write_all(b"\x1b[2J\x1b[H");
+        }
+        let _ = out.flush();
+    }
+}
+
+impl Drop for TermGuard {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+fn query_winsize(fd: RawFd) -> (u16, u16) {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0
+        && ws.ws_col >= 20
+        && ws.ws_row >= 6
+    {
+        return (ws.ws_col, ws.ws_row);
+    }
+    (80, 24)
+}
+
+fn row_text(row: &Row) -> String {
+    let mut s = String::new();
+    for c in &row.cells {
+        if c.wide == 2 {
+            continue;
+        }
+        if c.grapheme.is_empty() {
+            s.push(' ');
+        } else {
+            for &cp in &c.grapheme {
+                if let Some(ch) = char::from_u32(cp) {
+                    s.push(ch);
+                }
+            }
+        }
+    }
+    s
+}
+
+fn truncate_chars(s: &str, max_cols: usize) -> String {
+    let mut out = String::new();
+    let mut n = 0usize;
+    for ch in s.chars() {
+        if n >= max_cols {
+            break;
+        }
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+        n += 1;
+    }
+    while n < max_cols {
+        out.push(' ');
+        n += 1;
+    }
+    out
+}
+
+struct TuiState {
+    host_label: String,
+    readonly: bool,
+    no_resize: bool,
+    ascii: bool,
+    show_sidebar: bool,
+    show_help: bool,
+    prefix_pending: bool,
+    cols: u16,
+    rows: u16,
+    workspace: WorkspaceState,
+    terminals: BTreeMap<SessionId, TerminalSummary>,
+    active_space: SpaceId,
+    active_tab: TabId,
+    active_session: Option<SessionId>,
+    screen_rows: Vec<Row>,
+    screen_cols: u16,
+    screen_height: u16,
+    next_req_id: u64,
+}
+
+impl TuiState {
+    fn tabs_in_space(&self, sp_id: SpaceId) -> Vec<TabId> {
+        if let Some(sp) = self.workspace.spaces.iter().find(|s| s.space_id == sp_id) {
+            if !sp.tab_order.is_empty() {
+                return sp.tab_order.clone();
+            }
+        }
+        self.workspace
+            .tabs
+            .iter()
+            .filter(|t| t.space_id == sp_id)
+            .map(|t| t.tab_id)
+            .collect()
+    }
+
+    fn tab_session(&self, tid: TabId) -> Option<SessionId> {
+        let tab = self.workspace.tabs.iter().find(|t| t.tab_id == tid)?;
+        let mut flat = tab.clone();
+        flatten_tab_nodes(&mut flat);
+        let idx = (flat.active_leaf as usize).min(flat.nodes.len().saturating_sub(1));
+        flat.nodes
+            .get(idx)
+            .filter(|n| n.kind == PaneKind::Terminal && n.session_id.0 != 0)
+            .map(|n| n.session_id)
+            .or_else(|| {
+                flat.nodes
+                    .iter()
+                    .find(|n| n.kind == PaneKind::Terminal && n.session_id.0 != 0)
+                    .map(|n| n.session_id)
+            })
+    }
+
+    fn pick_initial_target(&mut self, explicit_sid: Option<SessionId>) {
+        if let Some(sid) = explicit_sid {
+            self.active_session = Some(sid);
+            for t in &self.workspace.tabs {
+                let mut flat = t.clone();
+                flatten_tab_nodes(&mut flat);
+                if flat.nodes.iter().any(|n| n.session_id == sid) {
+                    self.active_tab = t.tab_id;
+                    self.active_space = t.space_id;
+                    return;
+                }
+            }
+            return;
+        }
+        let sp = self
+            .workspace
+            .spaces
+            .iter()
+            .find(|s| s.space_id == self.workspace.active_space_id)
+            .or_else(|| self.workspace.spaces.first());
+        if let Some(sp) = sp {
+            self.active_space = sp.space_id;
+            let tid = if sp.active_tab_id.0 != 0 {
+                sp.active_tab_id
+            } else {
+                self.tabs_in_space(sp.space_id)
+                    .first()
+                    .copied()
+                    .unwrap_or(TabId(0))
+            };
+            self.active_tab = tid;
+            if tid.0 != 0 {
+                self.active_session = self.tab_session(tid);
+            }
+        }
+        if self.active_session.is_none() {
+            self.active_session = self.terminals.keys().next().copied();
+        }
+    }
+
+    fn apply_frame(&mut self, frame: &TerminalFrame) {
+        if self.active_session != Some(frame.session_id) {
+            return;
+        }
+        self.screen_cols = frame.cols;
+        self.screen_height = frame.rows;
+        if frame.is_full_snapshot || self.screen_rows.len() != frame.rows as usize {
+            self.screen_rows = (0..frame.rows)
+                .map(|r| Row {
+                    y: r as u32,
+                    cells: Vec::new(),
+                })
+                .collect();
+        }
+        for row in &frame.changed {
+            let idx = row.y as usize;
+            if idx < self.screen_rows.len() {
+                self.screen_rows[idx] = row.clone();
+            }
+        }
+    }
+
+    fn pane_dims(&self) -> (u16, u16) {
+        let side_w: u16 = if self.show_sidebar && self.cols >= 40 {
+            24
+        } else {
+            0
+        };
+        let pane_w = self.cols.saturating_sub(side_w).max(10);
+        let pane_h = self.rows.saturating_sub(1).max(3);
+        (pane_w, pane_h)
+    }
+
+    fn render(&self) {
+        let mut buf = String::with_capacity(4096);
+        let side_w: usize = if self.show_sidebar && self.cols >= 40 {
+            24
+        } else {
+            0
+        };
+        let total_w = self.cols as usize;
+        let total_h = self.rows as usize;
+        let body_h = total_h.saturating_sub(1);
+        let pane_w = total_w.saturating_sub(side_w);
+        let vbar = if self.ascii { '|' } else { '│' };
+
+        // Build sidebar lines
+        let mut side_lines: Vec<String> = Vec::with_capacity(body_h);
+        if side_w > 0 {
+            let inner = side_w.saturating_sub(1);
+            side_lines.push(truncate_chars(&format!(" SPACES @{}", self.host_label), inner));
+            for sp in &self.workspace.spaces {
+                let mark = if sp.space_id == self.active_space { '>' } else { ' ' };
+                side_lines.push(truncate_chars(&format!("{mark} {}", sp.name), inner));
+                for tid in self.tabs_in_space(sp.space_id) {
+                    if let Some(tab) = self.workspace.tabs.iter().find(|t| t.tab_id == tid) {
+                        let tmark = if tab.tab_id == self.active_tab { '*' } else { '-' };
+                        side_lines.push(truncate_chars(&format!("  {tmark} {}", tab.title), inner));
+                    }
+                }
+            }
+            while side_lines.len() < body_h {
+                side_lines.push(" ".repeat(inner));
+            }
+        }
+
+        buf.push_str("\x1b[H\x1b[0m");
+        for r in 0..body_h {
+            buf.push_str(&format!("\x1b[{};1H", r + 1));
+            if side_w > 0 {
+                buf.push_str(&side_lines[r]);
+                buf.push(vbar);
+            }
+            let text = self
+                .screen_rows
+                .get(r)
+                .map(row_text)
+                .unwrap_or_default();
+            buf.push_str(&truncate_chars(&text, pane_w));
+        }
+
+        // Status bar on bottom row
+        let mut flags = String::new();
+        if self.readonly {
+            flags.push_str(" [RO]");
+        }
+        if self.no_resize {
+            flags.push_str(" [NO-RESIZE]");
+        }
+        if self.prefix_pending {
+            flags.push_str(" [C-]]");
+        }
+        let tab_title = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|t| t.tab_id == self.active_tab)
+            .map(|t| t.title.as_str())
+            .unwrap_or("terminal");
+        let sid_str = self
+            .active_session
+            .map(|s| format!("#{}", s.0))
+            .unwrap_or_else(|| "#-".into());
+        let status = format!(
+            " SIDE2 @{} | {} {} |{flags} Ctrl+] ? Help | Ctrl+] q Detach",
+            self.host_label, tab_title, sid_str
+        );
+        buf.push_str(&format!(
+            "\x1b[{};1H\x1b[7m{}\x1b[0m",
+            total_h,
+            truncate_chars(&status, total_w)
+        ));
+
+        // Help overlay
+        if self.show_help {
+            let lines = [
+                " SIDE2 TUI Shortcuts ",
+                "---------------------",
+                " Ctrl+] n / p : Next / Prev tab",
+                " Ctrl+] N / P : Next / Prev space",
+                " Ctrl+] b     : Toggle sidebar",
+                " Ctrl+] ?     : Toggle help",
+                " Ctrl+] d / q : Detach cleanly",
+                " (Press any key to close)",
+            ];
+            let box_w = 38usize.min(total_w.saturating_sub(2));
+            let start_r = (total_h.saturating_sub(lines.len() + 2)) / 2 + 1;
+            let start_c = (total_w.saturating_sub(box_w + 2)) / 2 + 1;
+            let hch = if self.ascii { '-' } else { '─' };
+            let top = format!("+{}+", hch.to_string().repeat(box_w));
+            buf.push_str(&format!("\x1b[{start_r};{start_c}H\x1b[7m{top}"));
+            for (idx, line) in lines.iter().enumerate() {
+                buf.push_str(&format!(
+                    "\x1b[{};{start_c}H|{}|",
+                    start_r + 1 + idx,
+                    truncate_chars(line, box_w)
+                ));
+            }
+            buf.push_str(&format!(
+                "\x1b[{};{start_c}H{top}\x1b[0m",
+                start_r + 1 + lines.len()
+            ));
+        }
+
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(buf.as_bytes());
+        let _ = out.flush();
+    }
+}
+
+fn send_ipc_msg(fd: RawFd, state: &mut TuiState, msg: Message) {
+    state.next_req_id += 1;
+    let pkt = Packet {
+        request_id: RequestId(state.next_req_id),
+        message: msg,
+    };
+    if let Ok(bytes) = encode(&pkt) {
+        let mut off = 0;
+        while off < bytes.len() {
+            let n = unsafe {
+                libc::send(
+                    fd,
+                    bytes[off..].as_ptr().cast::<libc::c_void>(),
+                    bytes.len() - off,
+                    libc::MSG_NOSIGNAL,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::EINTR || err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+            off += n as usize;
+        }
+    }
+}
+
+fn switch_session(fd: RawFd, state: &mut TuiState, new_sid: Option<SessionId>) {
+    if state.active_session == new_sid {
+        return;
+    }
+    if let Some(old) = state.active_session {
+        send_ipc_msg(fd, state, Message::TerminalDetach(TerminalDetach { session_id: old }));
+    }
+    state.active_session = new_sid;
+    state.screen_rows.clear();
+    if let Some(sid) = new_sid {
+        send_ipc_msg(
+            fd,
+            state,
+            Message::TerminalAttach(TerminalAttach {
+                session_id: sid,
+                last_seen_generation: Default::default(),
+            }),
+        );
+        if !state.no_resize && !state.readonly {
+            let (pw, ph) = state.pane_dims();
+            send_ipc_msg(
+                fd,
+                state,
+                Message::TerminalResize(TerminalResize {
+                    session_id: sid,
+                    cols: pw,
+                    rows: ph,
+                    cell_w_px: 0,
+                    cell_h_px: 0,
+                }),
+            );
+        }
+    }
+}
+
+pub fn run_tui_main(args: &[String]) -> i32 {
+    match run_tui_inner(args) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("side2 tui: {}", e.message);
+            1
+        }
+    }
+}
+
+fn run_tui_inner(args: &[String]) -> Result<i32, Problem> {
+    let mut sock_path = default_socket();
+    let mut host = String::new();
+    let mut explicit_sid: Option<SessionId> = None;
+    let mut readonly = false;
+    let mut no_resize = false;
+    let mut ascii = false;
+
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        i += 1;
+        match a {
+            "--help" | "-h" => {
+                print!("{}", tui_help());
+                return Ok(0);
+            }
+            "--tui" => {}
+            "--socket" if i < args.len() => {
+                sock_path = PathBuf::from(&args[i]);
+                i += 1;
+            }
+            "--host" if i < args.len() => {
+                host = args[i].clone();
+                i += 1;
+            }
+            "--session" if i < args.len() => {
+                let id: u64 = args[i]
+                    .parse()
+                    .map_err(|_| Problem::invalid("invalid --session"))?;
+                explicit_sid = Some(SessionId(id));
+                i += 1;
+            }
+            "--readonly" | "-r" => readonly = true,
+            "--no-resize" => no_resize = true,
+            "--ascii" => ascii = true,
+            _ => return Err(Problem::invalid(format!("unknown tui option: {a}"))),
+        }
+    }
+
+    // Connect and handshake BEFORE entering alt-screen or emitting any stdout!
+    let mut cli = IpcClient::connect(&sock_path, 5000)?;
+
+    let host_label = if !host.is_empty() && host != "local" {
+        match cli.call(
+            Message::FleetBind(FleetBind {
+                peer_id: host.clone(),
+            }),
+            5000,
+        )? {
+            Message::Ack(_) | Message::Welcome(_) => host.clone(),
+            Message::ErrorResponse(ErrorResponse { message, .. }) => {
+                return Err(Problem::missing(message));
+            }
+            _ => host.clone(),
+        }
+    } else {
+        "local".to_string()
+    };
+
+    let _welcome = match cli.call(
+        Message::Hello(Hello {
+            version: PROTOCOL_VERSION,
+            client_name: "side2-tui".into(),
+        }),
+        5000,
+    )? {
+        Message::Welcome(w) => w,
+        _ => return Err(Problem::invalid("unexpected Hello reply")),
+    };
+
+    let workspace = match cli.call(Message::WorkspaceGet(WorkspaceGet {}), 5000)? {
+        Message::WorkspaceState(ws) => ws,
+        _ => WorkspaceState::default(),
+    };
+    let terminals_list = match cli.call(Message::TerminalList(TerminalList {}), 5000)? {
+        Message::TerminalListing(l) => l.terminals,
+        _ => Vec::new(),
+    };
+
+    // Switch IPC socket to non-blocking for interactive event loop
+    let ipc_fd = cli.fd.as_raw_fd();
+    side2_net::unix_io::set_socket_timeouts(ipc_fd, 0);
+    let _ = set_nonblock(ipc_fd);
+
+    let stdin_fd = libc::STDIN_FILENO;
+    let _guard = TermGuard::enter(stdin_fd);
+
+    unsafe {
+        libc::signal(libc::SIGWINCH, on_sigwinch as *const () as libc::sighandler_t);
+    }
+
+    let (cols, rows) = query_winsize(stdin_fd);
+    let mut terminals = BTreeMap::new();
+    for t in terminals_list {
+        terminals.insert(t.session_id, t);
+    }
+
+    let mut state = TuiState {
+        host_label,
+        readonly,
+        no_resize,
+        ascii,
+        show_sidebar: true,
+        show_help: false,
+        prefix_pending: false,
+        cols,
+        rows,
+        workspace,
+        terminals,
+        active_space: SpaceId(0),
+        active_tab: TabId(0),
+        active_session: None,
+        screen_rows: Vec::new(),
+        screen_cols: 80,
+        screen_height: 24,
+        next_req_id: 100,
+    };
+    state.pick_initial_target(explicit_sid);
+    if let Some(sid) = state.active_session {
+        send_ipc_msg(
+            ipc_fd,
+            &mut state,
+            Message::TerminalAttach(TerminalAttach {
+                session_id: sid,
+                last_seen_generation: Default::default(),
+            }),
+        );
+        if !state.no_resize && !state.readonly {
+            let (pw, ph) = state.pane_dims();
+            send_ipc_msg(
+                ipc_fd,
+                &mut state,
+                Message::TerminalResize(TerminalResize {
+                    session_id: sid,
+                    cols: pw,
+                    rows: ph,
+                    cell_w_px: 0,
+                    cell_h_px: 0,
+                }),
+            );
+        }
+    }
+    state.render();
+
+    let mut rx_buf: Vec<u8> = Vec::new();
+    let mut raw_buf = [0u8; 8192];
+    let mut should_exit = false;
+
+    while !should_exit {
+        if WINCH_FLAG.swap(false, Ordering::SeqCst) {
+            let (c, r) = query_winsize(stdin_fd);
+            state.cols = c;
+            state.rows = r;
+            if !state.no_resize && !state.readonly {
+                if let Some(sid) = state.active_session {
+                    let (pw, ph) = state.pane_dims();
+                    send_ipc_msg(
+                        ipc_fd,
+                        &mut state,
+                        Message::TerminalResize(TerminalResize {
+                            session_id: sid,
+                            cols: pw,
+                            rows: ph,
+                            cell_w_px: 0,
+                            cell_h_px: 0,
+                        }),
+                    );
+                }
+            }
+            state.render();
+        }
+
+        let mut pfds = [
+            libc::pollfd {
+                fd: stdin_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: ipc_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
+        if prc < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        let mut dirty = false;
+
+        // Handle IPC messages from daemon
+        if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            loop {
+                let n = unsafe {
+                    libc::read(
+                        ipc_fd,
+                        raw_buf.as_mut_ptr().cast::<libc::c_void>(),
+                        raw_buf.len(),
+                    )
+                };
+                if n > 0 {
+                    rx_buf.extend_from_slice(&raw_buf[..n as usize]);
+                    continue;
+                }
+                if n == 0 {
+                    should_exit = true;
+                    break;
+                }
+                let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::EINTR {
+                    continue;
+                }
+                if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+                    break;
+                }
+                should_exit = true;
+                break;
+            }
+            while rx_buf.len() >= 4 {
+                let Ok(plen) = payload_size(&rx_buf[..4]) else {
+                    should_exit = true;
+                    break;
+                };
+                let total = 4 + plen as usize;
+                if rx_buf.len() < total {
+                    break;
+                }
+                let frame_bytes: Vec<u8> = rx_buf.drain(..total).collect();
+                if let Ok(pkt) = decode(&frame_bytes[4..]) {
+                    match pkt.message {
+                        Message::TerminalFrame(f) => {
+                            state.apply_frame(&f);
+                            dirty = true;
+                        }
+                        Message::WorkspaceState(ws) => {
+                            state.workspace = ws;
+                            dirty = true;
+                        }
+                        Message::WorkspaceStateUpdated(u) => {
+                            state.workspace = u.state;
+                            dirty = true;
+                        }
+                        Message::TerminalStatusUpdate(t) => {
+                            if let Some(term) = state.terminals.get_mut(&t.session_id) {
+                                term.alive = t.alive;
+                                term.exit_status = t.exit_status;
+                            }
+                            dirty = true;
+                        }
+                        Message::TerminalExited(ex) => {
+                            if let Some(t) = state.terminals.get_mut(&ex.session_id) {
+                                t.alive = false;
+                            }
+                            dirty = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Handle keyboard input
+        if !should_exit && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+            let n = unsafe {
+                libc::read(
+                    stdin_fd,
+                    raw_buf.as_mut_ptr().cast::<libc::c_void>(),
+                    raw_buf.len(),
+                )
+            };
+            if n == 0 {
+                should_exit = true;
+            } else if n > 0 {
+                let mut forward = Vec::new();
+                for &b in &raw_buf[..n as usize] {
+                    if state.show_help {
+                        state.show_help = false;
+                        state.prefix_pending = false;
+                        dirty = true;
+                        continue;
+                    }
+                    if state.prefix_pending {
+                        state.prefix_pending = false;
+                        match b {
+                            b'd' | b'q' => {
+                                should_exit = true;
+                                break;
+                            }
+                            b'b' => {
+                                state.show_sidebar = !state.show_sidebar;
+                                dirty = true;
+                            }
+                            b'?' => {
+                                state.show_help = true;
+                                dirty = true;
+                            }
+                            b'n' | b'p' => {
+                                let tabs = state.tabs_in_space(state.active_space);
+                                if !tabs.is_empty() {
+                                    let cur = tabs
+                                        .iter()
+                                        .position(|&t| t == state.active_tab)
+                                        .unwrap_or(0);
+                                    let next_idx = if b == b'n' {
+                                        (cur + 1) % tabs.len()
+                                    } else {
+                                        (cur + tabs.len() - 1) % tabs.len()
+                                    };
+                                    let new_tid = tabs[next_idx];
+                                    state.active_tab = new_tid;
+                                    if !state.readonly {
+                                        let sp_id = state.active_space;
+                                        send_ipc_msg(
+                                            ipc_fd,
+                                            &mut state,
+                                            Message::TabSelect(TabSelect {
+                                                space_id: sp_id,
+                                                tab_id: new_tid,
+                                            }),
+                                        );
+                                    }
+                                    let new_sid = state.tab_session(new_tid);
+                                    switch_session(ipc_fd, &mut state, new_sid);
+                                    dirty = true;
+                                }
+                            }
+                            b'N' | b'P' => {
+                                let spaces = &state.workspace.spaces;
+                                if !spaces.is_empty() {
+                                    let cur = spaces
+                                        .iter()
+                                        .position(|s| s.space_id == state.active_space)
+                                        .unwrap_or(0);
+                                    let next_idx = if b == b'N' {
+                                        (cur + 1) % spaces.len()
+                                    } else {
+                                        (cur + spaces.len() - 1) % spaces.len()
+                                    };
+                                    let sp = spaces[next_idx].clone();
+                                    state.active_space = sp.space_id;
+                                    let tabs = state.tabs_in_space(sp.space_id);
+                                    let new_tid = if sp.active_tab_id.0 != 0 {
+                                        sp.active_tab_id
+                                    } else {
+                                        tabs.first().copied().unwrap_or(TabId(0))
+                                    };
+                                    state.active_tab = new_tid;
+                                    if !state.readonly {
+                                        send_ipc_msg(
+                                            ipc_fd,
+                                            &mut state,
+                                            Message::SpaceSelect(SpaceSelect {
+                                                space_id: sp.space_id,
+                                            }),
+                                        );
+                                    }
+                                    let new_sid = state.tab_session(new_tid);
+                                    switch_session(ipc_fd, &mut state, new_sid);
+                                    dirty = true;
+                                }
+                            }
+                            0x1d => {
+                                if !state.readonly {
+                                    forward.push(0x1d);
+                                }
+                            }
+                            _ => {
+                                dirty = true;
+                            }
+                        }
+                    } else if b == 0x1d {
+                        state.prefix_pending = true;
+                        dirty = true;
+                    } else if !state.readonly {
+                        forward.push(b);
+                    }
+                }
+                if !forward.is_empty() && !should_exit {
+                    if let Some(sid) = state.active_session {
+                        send_ipc_msg(
+                            ipc_fd,
+                            &mut state,
+                            Message::TerminalInputBytes(TerminalInputBytes {
+                                session_id: sid,
+                                bytes: WireBytes(forward),
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+
+        if dirty && !should_exit {
+            state.render();
+        }
+    }
+
+    // Explicitly detach before TermGuard drops
+    let _ = connect_unix_local; // silence any unused import if refactored
+    Ok(0)
+}

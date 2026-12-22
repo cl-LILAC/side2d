@@ -726,7 +726,16 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 name = "side2-cli"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "rand",
+ "serde",
+ "serde_json",
+ "sha2",
+ "side2-core",
+ "side2-crypto",
+ "side2-net",
  "side2-proto",
+ "side2-vt",
 ]
 
 [[package]]
@@ -740,6 +749,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "side2-crypto",
  "side2-proto",
  "subtle",
 ]
@@ -808,6 +818,8 @@ version = "0.1.0"
 dependencies = [
  "mimalloc",
  "serde_json",
+ "side2-cli",
+ "side2-core",
  "side2-crypto",
  "side2-net",
  "side2-proto",

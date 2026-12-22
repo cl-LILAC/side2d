@@ -20,10 +20,10 @@ use side2_core::{
     IMAGE_STORAGE_FULL,
 };
 use side2_proto::{
-    encode_s2f2_frame, AgentState, AgentStatusUpdate, ErrorCode, Generation, KeepSpec, Label,
-    Message, PaneKind, Problem, PromptQuestionAnswer, PromptV2Answer, PromptV2Opened, SessionId,
-    SpaceId, SpaceState, SplitNode, TabId, TabState, TerminalFrame, TerminalLifecycleKind,
-    TerminalSummary, TranscriptUpdate, WorkspaceState,
+    encode_s2f2_frame, AgentState, AgentStatusUpdate, ErrorCode, FleetPeerInfo, FleetPeerState,
+    Generation, KeepSpec, Label, Message, PaneKind, Problem, PromptQuestionAnswer, PromptV2Answer,
+    PromptV2Opened, SessionId, SpaceId, SpaceState, SplitNode, TabId, TabState, TerminalFrame,
+    TerminalLifecycleKind, TerminalSummary, TranscriptUpdate, WorkspaceState, WIRE_CAP_AGENT_V1,
 };
 use side2_vt::{steady_now_ms, wall_now_ms};
 
@@ -35,8 +35,45 @@ use crate::ws_framing::{
 };
 
 pub const WS_V2_TRANSCRIPT_COOKIE: u64 = 1u64 << 62;
+const WS_V2_PEER_COOKIE_BASE: u64 = 1u64 << 61;
 const WS_CLIENT_TX_LIMIT: usize = 16 * 1024 * 1024;
 const WS_EVENT_RING_CAP: usize = 512;
+
+#[derive(Debug, Clone)]
+pub struct RemoteAttachedTerm {
+    pub binary_frames: bool,
+    pub stream_id: u64,
+    pub snapshot_request: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingRemoteAttach {
+    pub sid: SessionId,
+    pub deadline_ms: u64,
+    pub req_id: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingRemoteTranscript {
+    pub req_id: Value,
+    pub sid: u64,
+    pub from_epoch: u64,
+    pub from_cursor: u64,
+    pub limit: usize,
+    pub harness: String,
+    pub peer: String,
+    pub path: String,
+    pub deadline_ms: u64,
+}
+
+#[derive(Debug, Default)]
+struct WsPeerBinding {
+    peer_cookie: u64,
+    next_req_id: u64,
+    attached: BTreeMap<SessionId, RemoteAttachedTerm>,
+    pending_attaches: BTreeMap<u64, PendingRemoteAttach>,
+    pending_transcripts: BTreeMap<u64, Vec<PendingRemoteTranscript>>,
+}
 
 #[derive(Debug, Clone)]
 pub struct WsV2Config {
@@ -85,6 +122,8 @@ pub struct TranscriptSubInfo {
     pub session_id: u64,
     pub harness: String,
     pub canonical_path: String,
+    pub peer: String,
+    pub stream_key: String,
 }
 
 struct WsClient {
@@ -103,6 +142,7 @@ struct WsClient {
     tx_off: usize,
     tx_bytes: usize,
     attached: BTreeMap<SessionId, AttachedTerm>,
+    peer_bindings: BTreeMap<String, WsPeerBinding>,
     last_activity_ms: u64,
     ping_sent_ms: Option<u64>,
 }
@@ -125,6 +165,7 @@ impl WsClient {
             tx_off: 0,
             tx_bytes: 0,
             attached: BTreeMap::new(),
+            peer_bindings: BTreeMap::new(),
             last_activity_ms: steady_now_ms(),
             ping_sent_ms: None,
         }
@@ -308,6 +349,7 @@ pub struct WsV2State {
     idle_ping_ms: u64,
     next_client_id: u64,
     next_sub_id: u64,
+    next_peer_cookie: u64,
     clients: BTreeMap<RawFd, WsClient>,
     pub streams: TranscriptStreamManager,
     pub transcript_subs: BTreeMap<u64, TranscriptSubInfo>,
@@ -487,6 +529,7 @@ impl WsV2State {
             idle_ping_ms: cfg.idle_ping_ms,
             next_client_id: 1,
             next_sub_id: 1,
+            next_peer_cookie: WS_V2_PEER_COOKIE_BASE + 1,
             clients: BTreeMap::new(),
             streams: TranscriptStreamManager::default(),
             transcript_subs: BTreeMap::new(),
@@ -628,26 +671,90 @@ impl WsV2State {
     }
 
     pub fn tick(&mut self, ep: &Epoll, now_ms: u64) {
-        if self.idle_ping_ms == 0 {
-            return;
-        }
+        let wall = wall_now_ms();
         let fds: Vec<RawFd> = self.clients.keys().copied().collect();
         for fd in fds {
             let mut changed = false;
             if let Some(c) = self.clients.get_mut(&fd) {
-                if !c.upgraded || c.closing || c.drop_flag || c.caller.auth_kind == "uds_peercred" {
+                if c.drop_flag {
                     continue;
                 }
-                if let Some(sent) = c.ping_sent_ms {
-                    if now_ms >= sent + self.idle_ping_ms {
+                if !c.upgraded {
+                    if now_ms >= c.last_activity_ms.saturating_add(5_000) {
                         c.drop_flag = true;
+                    }
+                    continue;
+                }
+                if c.caller.expires_at_ms > 0 && wall >= c.caller.expires_at_ms {
+                    c.drop_flag = true;
+                    continue;
+                }
+                // Expire stalled remote terminal.attach and transcript.subscribe requests
+                let mut expired_attaches = Vec::new();
+                let mut expired_transcripts = Vec::new();
+                for pb in c.peer_bindings.values_mut() {
+                    let due: Vec<u64> = pb
+                        .pending_attaches
+                        .iter()
+                        .filter(|(_, p)| p.deadline_ms > 0 && now_ms >= p.deadline_ms)
+                        .map(|(&k, _)| k)
+                        .collect();
+                    for k in due {
+                        if let Some(p) = pb.pending_attaches.remove(&k) {
+                            if let Some(att) = pb.attached.get_mut(&p.sid) {
+                                if att.snapshot_request == k {
+                                    att.snapshot_request = 0;
+                                }
+                            }
+                            expired_attaches.push(p);
+                        }
+                    }
+                    let mut empty_tr = Vec::new();
+                    for (&rid, waiting) in pb.pending_transcripts.iter_mut() {
+                        waiting.retain(|r| {
+                            if r.deadline_ms > 0 && now_ms >= r.deadline_ms {
+                                expired_transcripts.push(r.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if waiting.is_empty() {
+                            empty_tr.push(rid);
+                        }
+                    }
+                    for rid in empty_tr {
+                        pb.pending_transcripts.remove(&rid);
+                    }
+                }
+                for p in expired_attaches {
+                    c.send_json(&json_err_response(
+                        &p.req_id,
+                        "io_error",
+                        "remote terminal.attach timed out",
+                    ));
+                    changed = true;
+                }
+                for r in expired_transcripts {
+                    c.send_json(&json_err_response(
+                        &r.req_id,
+                        "io",
+                        "transcript request timed out",
+                    ));
+                    changed = true;
+                }
+                if self.idle_ping_ms > 0 && !c.closing && c.caller.auth_kind != "uds_peercred" {
+                    if let Some(sent) = c.ping_sent_ms {
+                        if now_ms >= sent + self.idle_ping_ms {
+                            c.drop_flag = true;
+                            changed = true;
+                        }
+                    } else if now_ms >= c.last_activity_ms + self.idle_ping_ms {
+                        let ping = encode_ws_frame(WS_OP_PING, &[]);
+                        c.queue_plain_bytes(&ping);
+                        c.ping_sent_ms = Some(now_ms);
                         changed = true;
                     }
-                } else if now_ms >= c.last_activity_ms + self.idle_ping_ms {
-                    let ping = encode_ws_frame(WS_OP_PING, &[]);
-                    c.queue_plain_bytes(&ping);
-                    c.ping_sent_ms = Some(now_ms);
-                    changed = true;
                 }
             }
             if changed {
@@ -656,7 +763,7 @@ impl WsV2State {
         }
     }
 
-    pub fn cleanup_dropped(&mut self, ep: &Epoll) -> (Vec<u64>, Vec<String>) {
+    pub fn cleanup_dropped(&mut self, ep: &Epoll) -> (Vec<u64>, Vec<String>, Vec<u64>) {
         let drop_fds: Vec<RawFd> = self
             .clients
             .iter()
@@ -665,9 +772,13 @@ impl WsV2State {
             .collect();
         let mut dropped_ids = Vec::new();
         let mut unwatch_paths = Vec::new();
+        let mut peer_cookies = Vec::new();
         for fd in drop_fds {
             ep.delete(fd);
             if let Some(c) = self.clients.remove(&fd) {
+                for pb in c.peer_bindings.values() {
+                    peer_cookies.push(pb.peer_cookie);
+                }
                 let sub_ids: Vec<u64> = self
                     .transcript_subs
                     .iter()
@@ -675,30 +786,338 @@ impl WsV2State {
                     .map(|(&id, _)| id)
                     .collect();
                 for sid in sub_ids {
-                    if let Some(p) = self.remove_transcript_sub(sid) {
-                        unwatch_paths.push(p);
+                    if let Some((peer, p)) = self.remove_transcript_sub_ex(sid) {
+                        if peer.is_empty() {
+                            unwatch_paths.push(p);
+                        }
                     }
                 }
                 self.streams.remove_client(c.id);
                 dropped_ids.push(c.id);
             }
         }
-        (dropped_ids, unwatch_paths)
+        (dropped_ids, unwatch_paths, peer_cookies)
     }
 
-    pub fn remove_transcript_sub(&mut self, sub_id: u64) -> Option<String> {
+    pub fn client_matches_id(&self, fd: RawFd, client_id: u64) -> bool {
+        self.clients
+            .get(&fd)
+            .is_some_and(|c| c.id == client_id && c.upgraded && !c.closing && !c.drop_flag)
+    }
+
+    pub fn client_may_see_peer_event(
+        &self,
+        fd: RawFd,
+        client_id: u64,
+        msg: &Message,
+        peer_id: &str,
+    ) -> bool {
+        self.clients.get(&fd).is_some_and(|c| {
+            c.id == client_id
+                && c.upgraded
+                && !c.closing
+                && !c.drop_flag
+                && client_may_see_event(&c.caller, msg, peer_id)
+        })
+    }
+
+    pub fn send_client_json_if_id(&mut self, ep: &Epoll, fd: RawFd, client_id: u64, v: &Value) {
+        if self.client_matches_id(fd, client_id) {
+            self.send_client_json(ep, fd, v);
+        }
+    }
+
+    pub fn send_client_binary_if_id(&mut self, ep: &Epoll, fd: RawFd, client_id: u64, bytes: &[u8]) {
+        if self.client_matches_id(fd, client_id) {
+            if let Some(c) = self.clients.get_mut(&fd) {
+                c.send_binary(bytes);
+            }
+            self.arm_client(ep, fd);
+        }
+    }
+
+    pub fn alloc_peer_cookie(&mut self) -> u64 {
+        let c = self.next_peer_cookie;
+        self.next_peer_cookie = self.next_peer_cookie.wrapping_add(1);
+        c
+    }
+
+    pub fn get_peer_binding_cookie(&self, fd: RawFd, peer_id: &str) -> Option<u64> {
+        self.clients
+            .get(&fd)
+            .and_then(|c| c.peer_bindings.get(peer_id))
+            .map(|pb| pb.peer_cookie)
+    }
+
+    pub fn insert_peer_binding(&mut self, fd: RawFd, peer_id: &str, peer_cookie: u64) {
+        if let Some(c) = self.clients.get_mut(&fd) {
+            c.peer_bindings.insert(
+                peer_id.to_string(),
+                WsPeerBinding {
+                    peer_cookie,
+                    next_req_id: 1,
+                    attached: BTreeMap::new(),
+                    pending_attaches: BTreeMap::new(),
+                    pending_transcripts: BTreeMap::new(),
+                },
+            );
+        }
+    }
+
+    pub fn next_peer_req_id(&mut self, fd: RawFd, peer_id: &str) -> u64 {
+        if let Some(pb) = self
+            .clients
+            .get_mut(&fd)
+            .and_then(|c| c.peer_bindings.get_mut(peer_id))
+        {
+            let id = pb.next_req_id;
+            pb.next_req_id = pb.next_req_id.wrapping_add(1).max(1);
+            id
+        } else {
+            1
+        }
+    }
+
+    pub fn record_remote_attach(
+        &mut self,
+        fd: RawFd,
+        peer_id: &str,
+        sid: SessionId,
+        att: RemoteAttachedTerm,
+        pending: PendingRemoteAttach,
+    ) {
+        if let Some(pb) = self
+            .clients
+            .get_mut(&fd)
+            .and_then(|c| c.peer_bindings.get_mut(peer_id))
+        {
+            let rid = att.snapshot_request;
+            pb.attached.insert(sid, att);
+            pb.pending_attaches.insert(rid, pending);
+        }
+    }
+
+    pub fn take_pending_remote_attach(
+        &mut self,
+        fd: RawFd,
+        peer_id: &str,
+        req_id: u64,
+    ) -> Option<(PendingRemoteAttach, RemoteAttachedTerm)> {
+        let pb = self
+            .clients
+            .get_mut(&fd)?
+            .peer_bindings
+            .get_mut(peer_id)?;
+        let pending = pb.pending_attaches.remove(&req_id)?;
+        let att = pb.attached.get_mut(&pending.sid)?;
+        if att.snapshot_request == req_id {
+            att.snapshot_request = 0;
+        }
+        Some((pending, att.clone()))
+    }
+
+    pub fn get_remote_attached(
+        &self,
+        fd: RawFd,
+        peer_id: &str,
+        sid: SessionId,
+    ) -> Option<RemoteAttachedTerm> {
+        self.clients
+            .get(&fd)?
+            .peer_bindings
+            .get(peer_id)?
+            .attached
+            .get(&sid)
+            .cloned()
+    }
+
+    pub fn detach_remote_term(
+        &mut self,
+        fd: RawFd,
+        peer_id: &str,
+        sid: SessionId,
+    ) -> Option<(u64, Vec<PendingRemoteAttach>)> {
+        let pb = self
+            .clients
+            .get_mut(&fd)?
+            .peer_bindings
+            .get_mut(peer_id)?;
+        let _ = pb.attached.remove(&sid);
+        let keys: Vec<u64> = pb
+            .pending_attaches
+            .iter()
+            .filter(|(_, p)| p.sid == sid)
+            .map(|(&k, _)| k)
+            .collect();
+        let mut cancelled = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(p) = pb.pending_attaches.remove(&k) {
+                cancelled.push(p);
+            }
+        }
+        Some((pb.peer_cookie, cancelled))
+    }
+
+    pub fn remove_peer_binding(
+        &mut self,
+        fd: RawFd,
+        client_id: u64,
+        peer_id: &str,
+        peer_cookie: u64,
+    ) -> (Vec<PendingRemoteAttach>, Vec<PendingRemoteTranscript>) {
+        let Some(c) = self.clients.get_mut(&fd).filter(|c| c.id == client_id) else {
+            return (Vec::new(), Vec::new());
+        };
+        if c.peer_bindings
+            .get(peer_id)
+            .is_some_and(|pb| pb.peer_cookie == peer_cookie)
+        {
+            if let Some(pb) = c.peer_bindings.remove(peer_id) {
+                let sub_ids: Vec<u64> = self
+                    .transcript_subs
+                    .iter()
+                    .filter(|(_, s)| s.client_id == client_id && s.peer == peer_id)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in sub_ids {
+                    let _ = self.remove_transcript_sub_ex(id);
+                }
+                let attaches = pb.pending_attaches.into_values().collect();
+                let transcripts = pb
+                    .pending_transcripts
+                    .into_values()
+                    .flatten()
+                    .collect();
+                return (attaches, transcripts);
+            }
+        }
+        (Vec::new(), Vec::new())
+    }
+
+    pub fn pending_remote_transcript_count(&self, fd: RawFd, peer_id: &str) -> usize {
+        self.clients
+            .get(&fd)
+            .and_then(|c| c.peer_bindings.get(peer_id))
+            .map(|pb| pb.pending_transcripts.values().map(Vec::len).sum())
+            .unwrap_or(0)
+    }
+
+    pub fn add_pending_remote_transcript(
+        &mut self,
+        fd: RawFd,
+        peer_id: &str,
+        rid: u64,
+        req: PendingRemoteTranscript,
+    ) {
+        if let Some(pb) = self
+            .clients
+            .get_mut(&fd)
+            .and_then(|c| c.peer_bindings.get_mut(peer_id))
+        {
+            pb.pending_transcripts.entry(rid).or_default().push(req);
+        }
+    }
+
+    pub fn enqueue_waiting_remote_transcript_path(
+        &mut self,
+        fd: RawFd,
+        peer_id: &str,
+        path: &str,
+        req: PendingRemoteTranscript,
+    ) -> bool {
+        if let Some(pb) = self
+            .clients
+            .get_mut(&fd)
+            .and_then(|c| c.peer_bindings.get_mut(peer_id))
+        {
+            for waiting in pb.pending_transcripts.values_mut() {
+                if waiting.first().is_some_and(|r| r.path == path) {
+                    waiting.push(req);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn take_pending_remote_transcript(
+        &mut self,
+        fd: RawFd,
+        peer_id: &str,
+        rid: u64,
+    ) -> Option<Vec<PendingRemoteTranscript>> {
+        self.clients
+            .get_mut(&fd)?
+            .peer_bindings
+            .get_mut(peer_id)?
+            .pending_transcripts
+            .remove(&rid)
+    }
+
+    pub fn cancel_remote_transcript_requests(
+        &mut self,
+        fd: RawFd,
+        peer_id: &str,
+        sid: u64,
+    ) -> Option<(u64, Vec<PendingRemoteTranscript>, Vec<String>)> {
+        let pb = self
+            .clients
+            .get_mut(&fd)?
+            .peer_bindings
+            .get_mut(peer_id)?;
+        let mut cancelled = Vec::new();
+        let mut unwatches = Vec::new();
+        let mut empty = Vec::new();
+        for (&rid, waiting) in pb.pending_transcripts.iter_mut() {
+            let path = waiting.first().map(|r| r.path.clone()).unwrap_or_default();
+            waiting.retain(|r| {
+                if r.sid == sid {
+                    cancelled.push(r.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if waiting.is_empty() {
+                empty.push(rid);
+                if !path.is_empty() {
+                    unwatches.push(path);
+                }
+            }
+        }
+        for rid in empty {
+            pb.pending_transcripts.remove(&rid);
+        }
+        Some((pb.peer_cookie, cancelled, unwatches))
+    }
+
+    pub fn peer_transcript_key(client_id: u64, peer_id: &str, path: &str) -> String {
+        format!("peer:{client_id}:{peer_id}:{path}")
+    }
+
+    pub fn has_remote_transcript_watch(&self, client_id: u64, peer_id: &str, path: &str) -> bool {
+        let key = Self::peer_transcript_key(client_id, peer_id, path);
+        self.transcript_path_refs.contains_key(&key)
+    }
+
+    pub fn remove_transcript_sub_ex(&mut self, sub_id: u64) -> Option<(String, String)> {
         let info = self.transcript_subs.remove(&sub_id)?;
         self.streams.unsubscribe(sub_id);
         let mut unwatch = None;
-        if let Some(cnt) = self.transcript_path_refs.get_mut(&info.canonical_path) {
+        if let Some(cnt) = self.transcript_path_refs.get_mut(&info.stream_key) {
             if *cnt <= 1 {
-                self.transcript_path_refs.remove(&info.canonical_path);
-                unwatch = Some(info.canonical_path);
+                self.transcript_path_refs.remove(&info.stream_key);
+                unwatch = Some((info.peer, info.canonical_path));
             } else {
                 *cnt -= 1;
             }
         }
         unwatch
+    }
+
+    pub fn remove_transcript_sub(&mut self, sub_id: u64) -> Option<String> {
+        self.remove_transcript_sub_ex(sub_id)
+            .and_then(|(peer, path)| if peer.is_empty() { Some(path) } else { None })
     }
 
     pub fn install_transcript_sub(
@@ -716,7 +1135,7 @@ impl WsV2State {
         let mut existing_id = 0u64;
         let mut previous_id = 0u64;
         for (&sid, sub) in &self.transcript_subs {
-            if sub.client_id != client_id || sub.session_id != session_id {
+            if sub.client_id != client_id || !sub.peer.is_empty() || sub.session_id != session_id {
                 continue;
             }
             if sub.canonical_path == canonical_path {
@@ -748,6 +1167,8 @@ impl WsV2State {
                     session_id,
                     harness: harness.clone(),
                     canonical_path: canonical_path.clone(),
+                    peer: String::new(),
+                    stream_key: canonical_path.clone(),
                 },
             );
             if fresh {
@@ -789,6 +1210,130 @@ impl WsV2State {
         Ok((payload, unwatch_prev))
     }
 
+    pub fn install_remote_transcript_sub(
+        &mut self,
+        client_id: u64,
+        peer_id: &str,
+        session_id: u64,
+        harness: String,
+        remote_path: String,
+        initial: Option<&TranscriptUpdate>,
+        from_epoch: u64,
+        from_cursor: u64,
+        limit: usize,
+    ) -> Result<(Value, Option<String>), Problem> {
+        let stream_key = Self::peer_transcript_key(client_id, peer_id, &remote_path);
+        let mut existing_id = 0u64;
+        let mut previous_id = 0u64;
+        for (&sid, sub) in &self.transcript_subs {
+            if sub.client_id != client_id || sub.peer != peer_id || sub.session_id != session_id {
+                continue;
+            }
+            if sub.canonical_path == remote_path {
+                existing_id = sid;
+            } else if session_id != 0 {
+                previous_id = sid;
+            }
+        }
+        let fresh = !self.transcript_path_refs.contains_key(&stream_key);
+        let id = if existing_id != 0 {
+            existing_id
+        } else {
+            if fresh && initial.is_none() {
+                return Err(Problem::io("transcript snapshot missing"));
+            }
+            let id = self.next_sub_id;
+            self.next_sub_id += 1;
+            self.streams
+                .subscribe(id, &harness, &stream_key, 0, 0, 1, client_id);
+            *self
+                .transcript_path_refs
+                .entry(stream_key.clone())
+                .or_insert(0) += 1;
+            self.transcript_subs.insert(
+                id,
+                TranscriptSubInfo {
+                    sub_id: id,
+                    client_id,
+                    session_id,
+                    harness: harness.clone(),
+                    canonical_path: remote_path.clone(),
+                    peer: peer_id.to_string(),
+                    stream_key: stream_key.clone(),
+                },
+            );
+            if fresh {
+                if let Some(init) = initial {
+                    self.streams.ingest_bytes(
+                        &stream_key,
+                        &init.data.0,
+                        init.truncated,
+                        init.next_offset > init.data.0.len() as u64,
+                    );
+                }
+            }
+            id
+        };
+        let unwatch_prev = if previous_id != 0 {
+            self.remove_transcript_sub_ex(previous_id).map(|(_, p)| p)
+        } else {
+            None
+        };
+        let replace = fresh || previous_id != 0 || from_epoch == 0;
+        let mut snap = self.streams.resume(
+            id,
+            if replace { 0 } else { from_epoch },
+            if replace { 0 } else { from_cursor },
+            limit,
+        );
+        if replace && from_epoch != 0 {
+            snap.resync_required = true;
+        }
+        let mut payload = snap.to_json();
+        payload["subscription_id"] = json!(id.to_string());
+        payload["session_id"] = json!(session_id.to_string());
+        payload["path"] = json!(remote_path);
+        payload["host"] = json!(peer_id);
+        payload["epoch"] = json!(snap.epoch.to_string());
+        payload["cursor"] = json!(snap.watermark_cursor.to_string());
+        payload["watermark_cursor"] = json!(snap.watermark_cursor.to_string());
+        payload["reset"] = json!(replace || snap.resync_required);
+        Ok((payload, unwatch_prev))
+    }
+
+    pub fn unsubscribe_remote_transcripts(
+        &mut self,
+        client_id: u64,
+        peer_id: &str,
+        sub_id: u64,
+        session_id: u64,
+        req_path: &str,
+    ) -> (usize, Vec<String>) {
+        let to_remove: Vec<u64> = self
+            .transcript_subs
+            .iter()
+            .filter(|(&id, info)| {
+                info.client_id == client_id
+                    && info.peer == peer_id
+                    && ((sub_id != 0 && id == sub_id)
+                        || (sub_id == 0 && session_id != 0 && info.session_id == session_id)
+                        || (sub_id == 0
+                            && session_id == 0
+                            && !req_path.is_empty()
+                            && info.canonical_path == req_path))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        let count = to_remove.len();
+        let mut unwatches = Vec::new();
+        for id in to_remove {
+            if let Some((_, p)) = self.remove_transcript_sub_ex(id) {
+                unwatches.push(p);
+            }
+        }
+        (count, unwatches)
+    }
+
     pub fn unsubscribe_client_transcripts(
         &mut self,
         client_id: u64,
@@ -801,6 +1346,7 @@ impl WsV2State {
             .iter()
             .filter(|(&id, info)| {
                 info.client_id == client_id
+                    && info.peer.is_empty()
                     && ((sub_id != 0 && id == sub_id)
                         || (sub_id == 0 && session_id != 0 && info.session_id == session_id)
                         || (sub_id == 0
@@ -830,11 +1376,36 @@ impl WsV2State {
         seq
     }
 
-    pub fn broadcast_event(&mut self, ep: &Epoll, seq: u64, msg: &Message, local_host: &str) {
-        let ev = match serialize_ws_event(msg, seq, self.epoch, local_host) {
+    pub fn broadcast_event(
+        &mut self,
+        ep: &Epoll,
+        seq: u64,
+        msg: &Message,
+        local_host: &str,
+        timestamps: Option<&BTreeMap<SessionId, TerminalTimestamps>>,
+    ) {
+        let mut ev = match serialize_ws_event(msg, seq, self.epoch, local_host) {
             Some(v) => v,
             None => return,
         };
+        let ts_sid = match msg {
+            Message::TerminalLifecycleEvent(e) => Some(e.session_id),
+            Message::AgentStatusUpdate(a) => Some(a.session_id),
+            Message::TerminalStatusUpdate(t) => Some(t.session_id),
+            _ => None,
+        };
+        if let (Some(sid), Some(ts_map)) = (ts_sid, timestamps) {
+            if let Some(ts) = ts_map.get(&sid) {
+                if let Some(obj) = ev.get_mut("payload").and_then(|v| v.as_object_mut()) {
+                    if ts.created_at_ms > 0 {
+                        obj.insert("created_at_ms".into(), json!(ts.created_at_ms));
+                    }
+                    if ts.last_activity_ms > 0 {
+                        obj.insert("last_activity_ms".into(), json!(ts.last_activity_ms));
+                    }
+                }
+            }
+        }
         let fds: Vec<RawFd> = self.clients.keys().copied().collect();
         for fd in fds {
             let mut sent = false;
@@ -952,6 +1523,65 @@ impl WsV2State {
                 "cursor": sd.delta.change_cursor.to_string(),
                 "epoch": self.epoch.to_string(),
                 "host": local_host,
+                "payload": {
+                    "subscription_id": info.sub_id.to_string(),
+                    "session_id": info.session_id.to_string(),
+                    "harness": info.harness,
+                    "path": info.canonical_path,
+                    "epoch": sd.delta.epoch.to_string(),
+                    "change_cursor": sd.delta.change_cursor.to_string(),
+                    "reset": sd.delta.reset,
+                    "meta": dj["meta"],
+                    "entries": dj["entries"],
+                }
+            });
+            if let Some(c) = self.clients.get_mut(&fd) {
+                c.send_json(&ev);
+            }
+            self.arm_client(ep, fd);
+        }
+    }
+
+    pub fn on_remote_transcript_update(
+        &mut self,
+        ep: &Epoll,
+        fd: RawFd,
+        client_id: u64,
+        peer_id: &str,
+        upd: &TranscriptUpdate,
+    ) {
+        let allowed = self.clients.get(&fd).is_some_and(|c| {
+            c.id == client_id
+                && c.upgraded
+                && !c.closing
+                && !c.drop_flag
+                && has_scopes(&c.caller, Scope::TRANSCRIPT_READ)
+                && allows_host(&c.caller, peer_id)
+        });
+        if !allowed {
+            return;
+        }
+        let stream_key = Self::peer_transcript_key(client_id, peer_id, &upd.path);
+        let deltas = self.streams.ingest_bytes(
+            &stream_key,
+            &upd.data.0,
+            upd.truncated,
+            upd.truncated && upd.next_offset > upd.data.0.len() as u64,
+        );
+        for sd in deltas {
+            let Some(info) = self.transcript_subs.get(&sd.sub_id).cloned() else {
+                continue;
+            };
+            if info.client_id != client_id || info.peer != peer_id {
+                continue;
+            }
+            let dj = sd.delta.to_json();
+            let ev = json!({
+                "type": "event",
+                "event": "transcript.entries",
+                "cursor": sd.delta.change_cursor.to_string(),
+                "epoch": self.epoch.to_string(),
+                "host": peer_id,
                 "payload": {
                     "subscription_id": info.sub_id.to_string(),
                     "session_id": info.session_id.to_string(),
@@ -1218,6 +1848,9 @@ pub fn map_problem_code(p: &Problem) -> &'static str {
     }
     if p.message == IMAGE_STORAGE_FULL {
         return "image_storage_full";
+    }
+    if p.message == "image_peer_unsupported" {
+        return "image_unsupported";
     }
     match p.code {
         ErrorCode::Missing => "not_found",
@@ -1689,6 +2322,10 @@ pub fn serialize_ws_event(msg: &Message, seq: u64, epoch: u64, host: &str) -> Op
         ),
         Message::PromptV2Opened(p) => ("prompt.created", json_prompt_v2(p)),
         Message::PromptV2Result(r) => ("prompt.resolved", json_prompt_result_v2(r)),
+        Message::FleetPeerUpdated(fp) => (
+            "fleet.updated",
+            crate::ws_v2_mesh::json_fleet_peer_host(&fp.peer),
+        ),
         _ => return None,
     };
     Some(json!({
@@ -1702,6 +2339,9 @@ pub fn serialize_ws_event(msg: &Message, seq: u64, epoch: u64, host: &str) -> Op
 }
 
 fn client_may_see_event(caller: &CallerContext, msg: &Message, local_host: &str) -> bool {
+    if let Message::FleetPeerUpdated(fp) = msg {
+        return has_scopes(caller, Scope::FLEET_READ) && allows_host(caller, &fp.peer.id);
+    }
     if !allows_host(caller, local_host) {
         return false;
     }
@@ -1715,6 +2355,19 @@ fn client_may_see_event(caller: &CallerContext, msg: &Message, local_host: &str)
         }
         _ => false,
     }
+}
+
+pub fn json_terminal_summary(s: &TerminalSummary) -> Value {
+    json!({
+        "session_id": s.session_id.0.to_string(),
+        "cols": s.cols,
+        "rows": s.rows,
+        "alive": s.alive,
+        "exit_status": s.exit_status,
+        "generation": s.generation.0.to_string(),
+        "attention": false,
+        "unread": false,
+    })
 }
 
 pub fn parse_u64_field(req: &Value, key: &str) -> Result<u64, Problem> {
@@ -1779,45 +2432,88 @@ pub fn parse_signal_field(req: &Value, default_sig: Option<i32>) -> Result<i32, 
 }
 
 pub fn parse_ws_key(name: &str, shift: bool) -> Result<(u32, String), Problem> {
-    // GhosttyKey enum values from ghostty/vt/key/event.h (USB HID / W3C order).
+    // Exact GhosttyKey enum values from ghostty/vt/key/event.h.
+    const GHOSTTY_KEY_DIGIT_0: u32 = 6;
+    const GHOSTTY_KEY_DIGIT_1: u32 = 7;
+    const GHOSTTY_KEY_A: u32 = 20;
+    const GHOSTTY_KEY_BACKSPACE: u32 = 53;
+    const GHOSTTY_KEY_ENTER: u32 = 58;
+    const GHOSTTY_KEY_SPACE: u32 = 63;
+    const GHOSTTY_KEY_TAB: u32 = 64;
+    const GHOSTTY_KEY_DELETE: u32 = 68;
+    const GHOSTTY_KEY_END: u32 = 69;
+    const GHOSTTY_KEY_HOME: u32 = 71;
+    const GHOSTTY_KEY_INSERT: u32 = 72;
+    const GHOSTTY_KEY_PAGE_DOWN: u32 = 73;
+    const GHOSTTY_KEY_PAGE_UP: u32 = 74;
+    const GHOSTTY_KEY_ARROW_DOWN: u32 = 75;
+    const GHOSTTY_KEY_ARROW_LEFT: u32 = 76;
+    const GHOSTTY_KEY_ARROW_RIGHT: u32 = 77;
+    const GHOSTTY_KEY_ARROW_UP: u32 = 78;
+    const GHOSTTY_KEY_ESCAPE: u32 = 120;
+    const GHOSTTY_KEY_F1: u32 = 121;
+
     let low = name.to_ascii_lowercase();
     let named = match low.as_str() {
-        "enter" | "return" => Some((65, String::new())),
-        "escape" | "esc" => Some((135, String::new())),
-        "tab" => Some((75, String::new())),
-        "backspace" => Some((59, String::new())),
-        "delete" | "del" => Some((79, String::new())),
-        "insert" => Some((81, String::new())),
-        "up" | "arrowup" => Some((88, String::new())),
-        "down" | "arrowdown" => Some((85, String::new())),
-        "left" | "arrowleft" => Some((86, String::new())),
-        "right" | "arrowright" => Some((87, String::new())),
-        "home" => Some((80, String::new())),
-        "end" => Some((78, String::new())),
-        "pageup" | "page_up" => Some((83, String::new())),
-        "pagedown" | "page_down" => Some((82, String::new())),
-        "space" => Some((74, " ".to_string())),
+        "enter" | "return" => Some((GHOSTTY_KEY_ENTER, String::new())),
+        "escape" | "esc" => Some((GHOSTTY_KEY_ESCAPE, String::new())),
+        "tab" => Some((GHOSTTY_KEY_TAB, String::new())),
+        "backspace" => Some((GHOSTTY_KEY_BACKSPACE, String::new())),
+        "delete" | "del" => Some((GHOSTTY_KEY_DELETE, String::new())),
+        "insert" => Some((GHOSTTY_KEY_INSERT, String::new())),
+        "up" | "arrowup" => Some((GHOSTTY_KEY_ARROW_UP, String::new())),
+        "down" | "arrowdown" => Some((GHOSTTY_KEY_ARROW_DOWN, String::new())),
+        "left" | "arrowleft" => Some((GHOSTTY_KEY_ARROW_LEFT, String::new())),
+        "right" | "arrowright" => Some((GHOSTTY_KEY_ARROW_RIGHT, String::new())),
+        "home" => Some((GHOSTTY_KEY_HOME, String::new())),
+        "end" => Some((GHOSTTY_KEY_END, String::new())),
+        "pageup" | "page_up" => Some((GHOSTTY_KEY_PAGE_UP, String::new())),
+        "pagedown" | "page_down" => Some((GHOSTTY_KEY_PAGE_DOWN, String::new())),
+        "space" => Some((GHOSTTY_KEY_SPACE, " ".to_string())),
         _ => None,
     };
     if let Some(k) = named {
         return Ok(k);
     }
+    if (2..=3).contains(&low.len())
+        && low.starts_with('f')
+        && low[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        if let Ok(n) = low[1..].parse::<u32>() {
+            if (1..=12).contains(&n) {
+                return Ok((GHOSTTY_KEY_F1 + (n - 1), String::new()));
+            }
+        }
+        return Err(Problem::invalid(format!("unknown key: {name}")));
+    }
     if name.len() == 1 {
         let ch = name.chars().next().unwrap();
         if ch.is_ascii_alphabetic() {
             let lc = ch.to_ascii_lowercase();
+            let key = GHOSTTY_KEY_A + (lc as u32 - b'a' as u32);
             let out = if shift || ch.is_ascii_uppercase() {
                 lc.to_ascii_uppercase().to_string()
             } else {
                 lc.to_string()
             };
-            return Ok((0, out));
+            return Ok((key, out));
+        }
+        if ch == '0' {
+            return Ok((GHOSTTY_KEY_DIGIT_0, "0".to_string()));
+        }
+        if ('1'..='9').contains(&ch) {
+            return Ok((GHOSTTY_KEY_DIGIT_1 + (ch as u32 - b'1' as u32), ch.to_string()));
         }
         if (ch as u32) >= 0x20 && (ch as u32) < 0x7f {
             return Ok((0, ch.to_string()));
         }
+        return Err(Problem::invalid(format!("unknown key: {name}")));
     }
-    if !name.is_empty() && name.len() <= 4 {
+    if !name.is_empty()
+        && name.len() <= 4
+        && name.as_bytes()[0] >= 0xC0
+        && name.chars().count() == 1
+    {
         return Ok((0, name.to_string()));
     }
     Err(Problem::invalid(format!("unknown key: {name}")))
@@ -1960,15 +2656,31 @@ pub fn has_duplicate_top_level_json_key(raw: &str) -> bool {
 }
 
 pub fn build_prompt_v2_answer_from_ws(req: &Value) -> Result<PromptV2Answer, Problem> {
-    let prompt_id = parse_u64_field(req, "prompt_id")?;
-    let prompt_epoch = parse_u64_field(req, "prompt_epoch")?;
-    let request_id = req
-        .get("request_id")
+    let payload = req.get("payload").filter(|v| v.is_object());
+    let get_field = |k: &str| -> Option<&Value> {
+        payload.and_then(|p| p.get(k)).or_else(|| req.get(k))
+    };
+    let get_u64 = |k: &str| -> Result<u64, Problem> {
+        let v = get_field(k)
+            .ok_or_else(|| Problem::invalid(format!("missing field: {k}")))?;
+        if let Some(n) = v.as_u64() {
+            return Ok(n);
+        }
+        if let Some(s) = v.as_str() {
+            if let Ok(n) = s.parse::<u64>() {
+                return Ok(n);
+            }
+        }
+        Err(Problem::invalid(format!("invalid u64 field: {k}")))
+    };
+    let prompt_id = get_u64("prompt_id")?;
+    let prompt_epoch = get_u64("prompt_epoch")?;
+    let request_id = get_field("request_id")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("ws-v2")
         .to_string();
-    let cancel = req.get("cancel").and_then(|v| v.as_bool()).unwrap_or(false);
+    let cancel = get_field("cancel").and_then(|v| v.as_bool()).unwrap_or(false);
     if cancel {
         return Ok(PromptV2Answer {
             prompt_id,
@@ -1978,7 +2690,7 @@ pub fn build_prompt_v2_answer_from_ws(req: &Value) -> Result<PromptV2Answer, Pro
             answers: Vec::new(),
         });
     }
-    if let Some(arr) = req.get("answers").and_then(|v| v.as_array()) {
+    if let Some(arr) = get_field("answers").and_then(|v| v.as_array()) {
         let mut answers = Vec::with_capacity(arr.len());
         for (i, item) in arr.iter().enumerate() {
             let id = item
@@ -1990,7 +2702,7 @@ pub fn build_prompt_v2_answer_from_ws(req: &Value) -> Result<PromptV2Answer, Pro
                 .get("question_index")
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u32)
-                .unwrap_or(i as u32);
+                .unwrap_or(if id.is_empty() { i as u32 } else { 0 });
             let option_index = item
                 .get("option_index")
                 .and_then(|v| v.as_i64())
@@ -2022,18 +2734,15 @@ pub fn build_prompt_v2_answer_from_ws(req: &Value) -> Result<PromptV2Answer, Pro
             answers,
         });
     }
-    let option_index = req
-        .get("option_index")
+    let option_index = get_field("option_index")
         .and_then(|v| v.as_i64())
         .map(|v| v as i32)
         .unwrap_or(-1);
-    let selected_indices: Vec<i32> = req
-        .get("selected_indices")
+    let selected_indices: Vec<i32> = get_field("selected_indices")
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_i64().map(|v| v as i32)).collect())
         .unwrap_or_default();
-    let custom_text = req
-        .get("custom_text")
+    let custom_text = get_field("custom_text")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -2064,6 +2773,7 @@ pub fn build_prompt_v2_answer_from_ws(req: &Value) -> Result<PromptV2Answer, Pro
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_welcome_json(
     caller: &CallerContext,
     local_id: &str,
@@ -2074,6 +2784,8 @@ pub fn build_welcome_json(
     ws: &WorkspaceState,
     terminals: &[WsV2TerminalInfo],
     listeners: Value,
+    fleet_peers: &[FleetPeerInfo],
+    unavailable: &[String],
 ) -> Value {
     let local_ok = allows_host(caller, local_id);
     let ws_json = if local_ok && has_scopes(caller, Scope::WORKSPACE_READ) {
@@ -2103,6 +2815,27 @@ pub fn build_welcome_json(
     if has_agent {
         caps.push("agent.v1");
     }
+    let mut hosts = Vec::new();
+    if has_scopes(caller, Scope::FLEET_READ) {
+        if local_ok {
+            hosts.push(json!({
+                "id": local_id,
+                "label": local_id,
+                "local": true,
+                "state": "connected",
+                "daemon_id": daemon_id.to_string(),
+                "transport": "local",
+                "active_target": "",
+                "rtt_ms": 0,
+                "error": "",
+            }));
+        }
+        for p in fleet_peers {
+            if allows_host(caller, &p.id) {
+                hosts.push(crate::ws_v2_mesh::json_fleet_peer_host(p));
+            }
+        }
+    }
     let mut welcome = json!({
         "type": "welcome",
         "protocol": "side2.v2",
@@ -2115,31 +2848,29 @@ pub fn build_welcome_json(
         "capabilities": caps,
         "workspace": ws_json,
         "terminals": terms_json,
-        "hosts": if has_scopes(caller, Scope::FLEET_READ) && local_ok {
-            json!([{
-                "id": local_id,
-                "label": local_id,
-                "local": true,
-                "state": "connected",
-                "daemon_id": daemon_id.to_string(),
-                "transport": "local",
-                "active_target": "",
-                "rtt_ms": 0,
-                "error": "",
-            }])
-        } else {
-            json!([])
-        },
+        "hosts": hosts,
     });
     if has_agent && has_scopes(caller, Scope::AGENT_OBSERVE) {
         let mut agent_hosts = Vec::new();
         if local_ok {
             agent_hosts.push(json!({"host": local_id, "connected": true, "supported": true}));
         }
+        for p in fleet_peers {
+            if allows_host(caller, &p.id) {
+                agent_hosts.push(json!({
+                    "host": p.id,
+                    "connected": p.state == FleetPeerState::Connected,
+                    "supported": (p.capabilities & WIRE_CAP_AGENT_V1) != 0,
+                }));
+            }
+        }
         welcome["agent_hosts"] = Value::Array(agent_hosts);
     }
     if caller.auth_kind == "uds_peercred" {
         welcome["listeners"] = listeners;
+    }
+    if !unavailable.is_empty() {
+        welcome["unavailable"] = json!(unavailable);
     }
     welcome
 }

@@ -22,7 +22,18 @@ use sha2::{Digest, Sha256};
 use side2_proto::{ErrorCode, Problem};
 use x509_parser::prelude::FromDer;
 
+pub mod known_peers;
+pub use known_peers::*;
+
 const ED25519_OID: &str = "1.3.101.112";
+
+pub fn hex_encode(data: &[u8]) -> String {
+    hex::encode(data)
+}
+
+pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    hex::decode(s).ok()
+}
 
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
@@ -68,9 +79,31 @@ pub fn spki_fingerprint_from_pubkey_pem(pubkey_pem: &str) -> Result<String, Prob
 }
 
 pub fn derive_short_code(inviter_fp: &str, invite_id: &str, secret_sha256: &str) -> String {
-    let input = format!("side2-invite-code:{inviter_fp}:{invite_id}:{secret_sha256}");
-    let h = sha256_hex(input.as_bytes()).to_ascii_uppercase();
-    format!("{}-{}", &h[0..4], &h[4..8])
+    let input = format!("side2:mesh-short-code:{inviter_fp}:{invite_id}:{secret_sha256}");
+    let digest = sha256_bytes(input.as_bytes());
+    const ALPHA: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+    let mut code = String::with_capacity(9);
+    for (i, &b) in digest.iter().take(8).enumerate() {
+        if i == 4 {
+            code.push('-');
+        }
+        code.push(ALPHA[(b as usize) % ALPHA.len()] as char);
+    }
+    code
+}
+
+pub fn generate_ed25519_keypair_pem() -> Result<(String, String, String), Problem> {
+    let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+    let vk = sk.verifying_key();
+    let priv_pem = sk
+        .to_pkcs8_pem(LineEnding::LF)
+        .map_err(|e| Problem::io(format!("encode Ed25519 private key: {e}")))?
+        .to_string();
+    let pub_pem = vk
+        .to_public_key_pem(LineEnding::LF)
+        .map_err(|e| Problem::io(format!("encode Ed25519 public key: {e}")))?;
+    let fp = spki_fingerprint_from_pubkey_pem(&pub_pem)?;
+    Ok((priv_pem, pub_pem, fp))
 }
 
 fn build_domain_message(domain: &str, payload: &[u8]) -> Result<Vec<u8>, Problem> {
@@ -85,6 +118,10 @@ fn build_domain_message(domain: &str, payload: &[u8]) -> Result<Vec<u8>, Problem
     msg.push(0);
     msg.extend_from_slice(payload);
     Ok(msg)
+}
+
+pub(crate) fn write_file_atomic_pub(path: &Path, content: &[u8], mode: u32) -> Result<(), Problem> {
+    write_file_atomic(path, content, mode)
 }
 
 fn write_file_atomic(path: &Path, content: &[u8], mode: u32) -> Result<(), Problem> {
@@ -136,7 +173,7 @@ fn read_regular_file(path: &Path, require_private: bool) -> Result<Option<String
     Ok(Some(s))
 }
 
-fn extract_ed25519_spki_from_cert_der(cert_der: &[u8]) -> Result<(String, String), Problem> {
+pub fn extract_ed25519_spki_from_cert_der(cert_der: &[u8]) -> Result<(String, String), Problem> {
     let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der)
         .map_err(|e| Problem::invalid(format!("invalid X.509 DER: {e}")))?;
     let spki = cert.public_key();

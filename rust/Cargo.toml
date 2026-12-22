@@ -45,6 +45,7 @@ side2-crypto = { path = "crates/side2-crypto" }
 side2-vt = { path = "crates/side2-vt" }
 side2-core = { path = "crates/side2-core" }
 side2-net = { path = "crates/side2-net" }
+side2-cli = { path = "crates/side2-cli" }
 
 [profile.release]
 lto = "thin"

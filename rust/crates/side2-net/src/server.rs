@@ -11,38 +11,41 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 use rand::RngCore;
 use rustix::event::epoll;
 use serde_json::{json, Value};
 use side2_core::{
-    authorize_message, default_socket, default_state, direct_agent, fetch_image, find_transcript,
-    flatten_split_nodes, has_scopes, holder_pty_child, init_log_from_env, load_agent_profiles,
-    load_dead_timestamps, load_terminal_timestamps, log_info, parse_auto_close_mode,
-    parse_log_format, parse_log_level, parse_reboot_recovery_mode, parse_reboot_recovery_uint,
-    parse_ttl_seconds, plan_reap_sweep, probe_foreground_agent, read_config_file,
-    read_config_manifest, reconcile_dead_timestamps, reconcile_terminal_timestamps,
-    save_dead_timestamps, save_terminal_timestamps, set_log_format, set_log_level,
-    store_image_upload, tail_transcript, workspace_path, write_config_file, AgentDirectory,
-    AgentLedger, AgentProfile, AuditEntry, AuditLog, AuthStore, CallerContext, ForegroundAgent,
-    OpKind, PendingSessionRecovery, ReapCandidate, ReapConfig, ReapPaneAction,
-    RebootRecoveryConfig, Scope, SessionRecoveryRecord, TerminalTimestamps, TranscriptWatcher,
-    WorkspaceStore,
+    allows_host, allows_session, allows_space, authorize_message, default_config_dir,
+    default_socket, default_state, direct_agent,
+    fetch_image, find_transcript, flatten_split_nodes, has_scopes, hash_file_streaming,
+    holder_pty_child, init_log_from_env, load_agent_profiles, load_dead_timestamps,
+    load_terminal_timestamps, log_info, log_warn, parse_auto_close_mode, parse_log_format,
+    parse_log_level, parse_reboot_recovery_mode, parse_reboot_recovery_uint, parse_ttl_seconds,
+    plan_reap_sweep, probe_foreground_agent, read_config_file, read_config_manifest,
+    reconcile_dead_timestamps, reconcile_terminal_timestamps, save_dead_timestamps,
+    save_terminal_timestamps, set_log_format, set_log_level, store_image_upload, tail_transcript,
+    workspace_path, write_config_file, AgentDirectory, AgentLedger, AgentProfile, AuditEntry,
+    AuditLog, AuthStore, CallerContext, ForegroundAgent, MeshConfigStore, OpKind,
+    PendingSessionRecovery, ReapCandidate, ReapConfig, ReapPaneAction, RebootRecoveryConfig,
+    ReleaseCache, ReleaseTrustStore, Scope, SessionRecoveryRecord, TerminalTimestamps,
+    TranscriptWatcher, WorkspaceStore, DEFAULT_RELEASE_CACHE_MAX_BYTES, MAX_RELEASE_BINARY_BYTES,
 };
+use side2_crypto::{HostIdentity, KnownPeersStore};
 use side2_proto::{
     decode, downgrade_prompt_v1, downgrade_result_v1, encode, pack_frame, payload_size, valid_utf8,
     Ack, AgentState, AgentStatusListing, AgentStatusUpdate, AgentTurnReport, BufferListing,
-    ConfigChanged, DaemonId, ErrorCode, ErrorResponse, EventSeqMarker, Generation, KeepSpec,
-    LayoutUpdated, McpNotification, Message, Packet, PaneKind, Pong, Problem, PromptV2Result,
-    RequestId, ServerCapabilities, SessionId, SignalKind, SpaceCreate, SpaceId, SplitNode,
-    TabCreate, TabId, TabUpdate, TabUpdateIfRevision, TerminalBlocksRead, TerminalCreate,
-    TerminalCreated, TerminalExited, TerminalLifecycleEvent, TerminalLifecycleKind,
+    ConfigChanged, DaemonId, ErrorCode, ErrorResponse, EventSeqMarker, FleetPeersListing,
+    Generation, KeepSpec, LayoutUpdated, McpNotification, Message, Packet, PaneKind, Pong, Problem,
+    PromptV2Result, RequestId, ServerCapabilities, SessionId, SignalKind, SpaceCreate, SpaceId,
+    SplitNode, TabCreate, TabId, TabUpdate, TabUpdateIfRevision, TerminalBlocksRead,
+    TerminalCreate, TerminalCreated, TerminalExited, TerminalLifecycleEvent, TerminalLifecycleKind,
     TerminalListing, TerminalRename, TerminalScrollbackRead, TerminalSessionRegister,
     TerminalStatusUpdate, TerminalSummary, TranscriptPath, Welcome, WorkspaceStateUpdated,
     CONFIG_SERVER_REVISION, LIFECYCLE_SERVER_REVISION, PROTOCOL_VERSION, WIRE_CAP_AGENT_V1,
-    WIRE_CAP_COMPACT_FRAMES, WIRE_CAP_EVENT_REPLAY, WIRE_CAP_HEARTBEAT, WIRE_CAP_IMAGE_FETCH,
-    WIRE_CAP_IMAGE_UPLOAD, WIRE_CAP_LIFECYCLE_EVENTS, WIRE_CAP_PROMPT_V2,
+    WIRE_CAP_COMPACT_FRAMES, WIRE_CAP_EVENT_REPLAY, WIRE_CAP_FLEET_MESH, WIRE_CAP_HEARTBEAT,
+    WIRE_CAP_IMAGE_FETCH, WIRE_CAP_IMAGE_UPLOAD, WIRE_CAP_LIFECYCLE_EVENTS, WIRE_CAP_PROMPT_V2,
     WIRE_CAP_TAB_UPDATE_IF_REVISION, WIRE_CAP_TERMINAL_RENAME, WIRE_CAP_TERMINAL_SEND_SIGNAL,
     WIRE_CAP_TRANSCRIPT_PUSH, WIRE_CAP_WORKSPACE_EDITS,
 };
@@ -51,22 +54,27 @@ use side2_vt::{
     wall_now_ms, Terminal,
 };
 
+use crate::activity_srv::ActivityServer;
+use crate::fleet::FleetMesh;
 use crate::holder::{HeldTerminal, PumpResult};
 use crate::mcp::{
     mcp_error, mcp_resources_list, mcp_response, mcp_tool_error, mcp_tool_result, mcp_tools_list,
     parse_prompt_v2_opened, row_text, McpReadStep, McpState, PendingPrompt, PendingTerminalRead,
 };
+use crate::mesh_server::{MeshServer, MeshServerStores};
 use crate::unix_io::{
     accept_unix_nonblock, bind_unix_listener, create_eventfd, create_signalfd, drain_eventfd,
     read_signalfd, signal_eventfd, Epoll,
 };
 use crate::ws_v2::{WsV2Config, WsV2State, WS_V2_TRANSCRIPT_COOKIE};
+use crate::ws_v2_mesh::{MeshAsyncCall, PendingFleetRpc};
 
 const QUEUE_LIMIT: usize = 24 * 1024 * 1024;
 const MAX_EVENT_RING: usize = 512;
 const SUPPORTED_WIRE_CAPS: u64 = WIRE_CAP_COMPACT_FRAMES
     | WIRE_CAP_EVENT_REPLAY
     | WIRE_CAP_TRANSCRIPT_PUSH
+    | WIRE_CAP_FLEET_MESH
     | WIRE_CAP_HEARTBEAT
     | WIRE_CAP_IMAGE_FETCH
     | WIRE_CAP_TERMINAL_RENAME
@@ -78,6 +86,41 @@ const SUPPORTED_WIRE_CAPS: u64 = WIRE_CAP_COMPACT_FRAMES
     | WIRE_CAP_PROMPT_V2
     | WIRE_CAP_AGENT_V1;
 
+fn default_release_root_dir() -> PathBuf {
+    if let Ok(env) = std::env::var("SIDE2_RELEASE_ROOT") {
+        if !env.is_empty() {
+            return PathBuf::from(env);
+        }
+    }
+    let base = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            format!("{home}/.local/share")
+        });
+    PathBuf::from(base).join("side2")
+}
+
+fn default_trusted_release_keys_path(config_dir: &std::path::Path) -> PathBuf {
+    if let Ok(env) = std::env::var("SIDE2_TRUSTED_RELEASE_KEYS") {
+        if !env.is_empty() {
+            return PathBuf::from(env);
+        }
+    }
+    config_dir.join("trusted_release_keys.pub")
+}
+
+fn parse_auto_update_mode(raw: &str, name: &str) -> Result<String, String> {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "off" | "0" | "false" | "no" => Ok("off".into()),
+        "stage" => Ok("stage".into()),
+        "apply" => Ok("apply".into()),
+        _ => Err(format!("invalid {name} '{raw}' (expected off|stage|apply)")),
+    }
+}
+
 pub struct DaemonConfig {
     pub socket_path: PathBuf,
     pub state_dir: PathBuf,
@@ -87,6 +130,12 @@ pub struct DaemonConfig {
     pub ws_v2: WsV2Config,
     pub disable_ws_unix: bool,
     pub reboot: RebootRecoveryConfig,
+    pub mesh_listen: String,
+    pub auto_update_mode: String,
+    pub update_channel: String,
+    pub config_dir: PathBuf,
+    pub release_root: PathBuf,
+    pub trusted_release_keys_path: PathBuf,
 }
 
 impl Default for DaemonConfig {
@@ -129,6 +178,17 @@ impl Default for DaemonConfig {
                 reboot.max_auto = n as usize;
             }
         }
+        let config_dir = default_config_dir();
+        let release_root = default_release_root_dir();
+        let trusted_release_keys_path = default_trusted_release_keys_path(&config_dir);
+        let auto_update_mode = std::env::var("SIDE2_AUTO_UPDATE")
+            .ok()
+            .and_then(|v| parse_auto_update_mode(&v, "SIDE2_AUTO_UPDATE").ok())
+            .unwrap_or_else(|| "stage".into());
+        let update_channel = std::env::var("SIDE2_UPDATE_CHANNEL")
+            .ok()
+            .filter(|v| matches!(v.as_str(), "stable" | "canary"))
+            .unwrap_or_else(|| "stable".into());
         Self {
             socket_path: default_socket(),
             state_dir: default_state(),
@@ -138,6 +198,12 @@ impl Default for DaemonConfig {
             ws_v2: WsV2Config::default(),
             disable_ws_unix: false,
             reboot,
+            mesh_listen: String::new(),
+            auto_update_mode,
+            update_channel,
+            config_dir,
+            release_root,
+            trusted_release_keys_path,
         }
     }
 }
@@ -147,6 +213,7 @@ struct Client {
     cookie: u64,
     caller: CallerContext,
     bound_session_id: SessionId,
+    fleet_bound_peer: Option<String>,
     ready: bool,
     bridge: bool,
     config_capable: bool,
@@ -171,6 +238,7 @@ impl Client {
             cookie,
             caller: CallerContext::default(),
             bound_session_id: SessionId(0),
+            fleet_bound_peer: None,
             ready: false,
             bridge: false,
             config_capable: false,
@@ -283,9 +351,28 @@ pub struct DaemonServer {
     pub(crate) store: WorkspaceStore,
     pub(crate) auth: AuthStore,
     pub(crate) audit: AuditLog,
+    pub(crate) host_identity: HostIdentity,
+    pub(crate) known_peers: Option<Arc<KnownPeersStore>>,
+    pub(crate) mesh_config: Option<Arc<MeshConfigStore>>,
+    pub(crate) release_trust: Option<Arc<ReleaseTrustStore>>,
+    pub(crate) release_cache: Option<Arc<ReleaseCache>>,
+    pub(crate) unavailable: Vec<String>,
+    pub(crate) current_exe_sha256: String,
+    pub(crate) auto_update_mode: String,
+    pub(crate) update_channel: String,
+    pub(crate) release_root: PathBuf,
+    pub(crate) trusted_release_keys_path: PathBuf,
+    pub(crate) fleet: FleetMesh,
+    pub(crate) mesh_server: Option<MeshServer>,
+    pub(crate) activity: ActivityServer,
+    pub(crate) pending_fleet_rpcs: BTreeMap<u64, PendingFleetRpc>,
+    pub(crate) ws_peer_cookie_owner: BTreeMap<u64, (RawFd, u64, String)>,
+    pub(crate) mesh_call: Option<MeshAsyncCall>,
     pub(crate) mcp: McpState,
     pub(crate) transcript_watcher: TranscriptWatcher,
     pub(crate) session_timestamps: BTreeMap<SessionId, TerminalTimestamps>,
+    pub(crate) timestamps_dirty: bool,
+    pub(crate) last_timestamps_flush_ms: u64,
     pub(crate) ws_v2: WsV2State,
     pub(crate) agent_dir: AgentDirectory,
     pub(crate) agent_profiles: BTreeMap<String, AgentProfile>,
@@ -391,8 +478,75 @@ impl DaemonServer {
 
         let ws_v2 = WsV2State::new(&ep, &ws_cfg)?;
         let boot_id = random_hex_16();
-        let agent_issuer = random_hex_16();
         let local_host = local_hostname();
+        let host_identity = HostIdentity::load_or_create(&abs_state, &local_host)?;
+        let agent_issuer = host_identity.fingerprint_hex.clone();
+
+        // Optional-store isolation: damaged mesh/config/updates stores never block local sessions.
+        let mut unavailable = Vec::new();
+        let known_peers = match KnownPeersStore::open(&abs_state, &host_identity.fingerprint_hex) {
+            Ok(s) => Some(Arc::new(s)),
+            Err(e) => {
+                unavailable.push("mesh".to_string());
+                log_warn("server", &format!("disabled mesh: {e}"));
+                None
+            }
+        };
+        let mesh_config = match MeshConfigStore::open(&abs_state, &cfg.config_dir) {
+            Ok(s) => Some(Arc::new(s)),
+            Err(e) => {
+                unavailable.push("config".to_string());
+                log_warn("server", &format!("disabled config: {e}"));
+                None
+            }
+        };
+        let (release_trust, release_cache) = match ReleaseTrustStore::open(&abs_state).and_then(|t| {
+            let c = ReleaseCache::new(&abs_state, DEFAULT_RELEASE_CACHE_MAX_BYTES)?;
+            Ok((Arc::new(t), Arc::new(c)))
+        }) {
+            Ok((t, c)) => (Some(t), Some(c)),
+            Err(e) => {
+                unavailable.push("updates".to_string());
+                log_warn("server", &format!("disabled updates: {e}"));
+                (None, None)
+            }
+        };
+        let mut current_exe_sha256 = String::new();
+        if let Ok(exe) = fs::read_link("/proc/self/exe") {
+            if let Ok(dig) = hash_file_streaming(&exe, MAX_RELEASE_BINARY_BYTES) {
+                current_exe_sha256 = dig.sha256_hex;
+                if let Some(rc) = release_cache.as_ref() {
+                    let _ = rc.set_active_sha256(current_exe_sha256.clone());
+                }
+            }
+        }
+
+        let mut fleet = FleetMesh::new();
+        fleet.load_default_config(&ep);
+        fleet.start(&ep);
+
+        let mesh_server = if let (Some(kp), false) = (known_peers.clone(), cfg.mesh_listen.is_empty()) {
+            let stores = MeshServerStores {
+                release_cache: release_cache.clone(),
+                release_trust: release_trust.clone(),
+                mesh_config: mesh_config.clone(),
+                default_channel: cfg.update_channel.clone(),
+            };
+            Some(MeshServer::start(
+                &ep,
+                &cfg.mesh_listen,
+                host_identity.clone(),
+                kp,
+                local_host.clone(),
+                stores,
+            )?)
+        } else {
+            None
+        };
+
+        let mut activity = ActivityServer::new(&abs_socket);
+        activity.start(&ep);
+
         let mut agent_dir = AgentDirectory::new(ws_v2.epoch);
         agent_dir.workspace(store.workspace());
         let agent_profiles = load_agent_profiles(&abs_state).unwrap_or_default();
@@ -413,9 +567,28 @@ impl DaemonServer {
             store,
             auth,
             audit,
+            host_identity,
+            known_peers,
+            mesh_config,
+            release_trust,
+            release_cache,
+            unavailable,
+            current_exe_sha256,
+            auto_update_mode: cfg.auto_update_mode,
+            update_channel: cfg.update_channel,
+            release_root: cfg.release_root,
+            trusted_release_keys_path: cfg.trusted_release_keys_path,
+            fleet,
+            mesh_server,
+            activity,
+            pending_fleet_rpcs: BTreeMap::new(),
+            ws_peer_cookie_owner: BTreeMap::new(),
+            mesh_call: None,
             mcp: McpState::new(cfg.allow_mcp_terminal_read),
             transcript_watcher,
             session_timestamps,
+            timestamps_dirty: false,
+            last_timestamps_flush_ms: 0,
             ws_v2,
             agent_dir,
             agent_profiles,
@@ -468,6 +641,23 @@ impl DaemonServer {
             ),
         );
         Ok(srv)
+    }
+
+    pub(crate) fn wakeup_efd_raw(&self) -> RawFd {
+        self.wakeup_efd.as_raw_fd()
+    }
+
+    pub(crate) fn find_ipc_client_by_cookie(&self, cookie: u64) -> Option<RawFd> {
+        self.clients
+            .iter()
+            .find(|(_, c)| c.cookie == cookie && !c.drop_flag)
+            .map(|(&fd, _)| fd)
+    }
+
+    pub(crate) fn mark_ipc_client_drop(&mut self, fd: RawFd) {
+        if let Some(c) = self.clients.get_mut(&fd) {
+            c.drop_flag = true;
+        }
     }
 
     pub(crate) fn holders_dir(&self) -> PathBuf {
@@ -538,8 +728,13 @@ impl DaemonServer {
                 self.event_ring.pop_front();
             }
             let ws_seq = self.ws_v2.record_event(msg.clone());
-            self.ws_v2
-                .broadcast_event(&self.ep, ws_seq, &msg, &self.local_host);
+            self.ws_v2.broadcast_event(
+                &self.ep,
+                ws_seq,
+                &msg,
+                &self.local_host,
+                Some(&self.session_timestamps),
+            );
             self.agent_dir.event(&msg);
         }
         let Ok(raw) = encode(&Packet {
@@ -563,6 +758,7 @@ impl DaemonServer {
         let is_config = matches!(msg, Message::ConfigChanged(_));
         let is_prompt_v2 = matches!(msg, Message::PromptV2Opened(_) | Message::PromptV2Result(_));
         let is_prompt_v1 = matches!(msg, Message::PromptOpened(_) | Message::PromptResult(_));
+        let is_fleet = matches!(msg, Message::FleetPeerUpdated(_));
 
         let fds: Vec<RawFd> = self.clients.keys().copied().collect();
         for fd in fds {
@@ -570,9 +766,11 @@ impl DaemonServer {
                 let Some(c) = self.clients.get(&fd) else {
                     continue;
                 };
-                let ok = if !c.ready || c.drop_flag || c.closing || c.bridge {
+                let ok = if !c.ready || c.drop_flag || c.closing || c.bridge || c.fleet_bound_peer.is_some() {
                     false
                 } else if is_lifecycle && (c.capabilities & WIRE_CAP_LIFECYCLE_EVENTS) == 0 {
+                    false
+                } else if is_fleet && (c.capabilities & WIRE_CAP_FLEET_MESH) == 0 {
                     false
                 } else if is_config && !c.config_capable {
                     false
@@ -739,6 +937,46 @@ impl DaemonServer {
             c.pending_frames.extend(remaining);
             c.last_frame_ms = now;
         }
+    }
+
+    pub(crate) fn note_terminal_activity(&mut self, sid: SessionId) {
+        if sid.0 == 0 {
+            return;
+        }
+        let now = wall_now_ms() as i64;
+        if now <= 0 {
+            return;
+        }
+        let ts = self.session_timestamps.entry(sid).or_default();
+        if let Some(t) = self.terminals.get_mut(&sid) {
+            if ts.created_at_ms <= 0 && t.created_at_ms > 0 {
+                ts.created_at_ms = t.created_at_ms as i64;
+            }
+            ts.touch(now);
+            if ts.created_at_ms > 0 {
+                t.created_at_ms = ts.created_at_ms as u64;
+            }
+            t.last_activity_ms = ts.last_activity_ms as u64;
+        } else {
+            ts.touch(now);
+        }
+        self.timestamps_dirty = true;
+    }
+
+    pub(crate) fn flush_terminal_timestamps(&mut self, force: bool) {
+        if !self.timestamps_dirty {
+            return;
+        }
+        let now = steady_now_ms();
+        if !force
+            && self.last_timestamps_flush_ms > 0
+            && now.saturating_sub(self.last_timestamps_flush_ms) < 10_000
+        {
+            return;
+        }
+        save_terminal_timestamps(&self.state_dir, &self.session_timestamps);
+        self.timestamps_dirty = false;
+        self.last_timestamps_flush_ms = now;
     }
 
     pub(crate) fn notify_frame(&mut self, sid: SessionId) {
@@ -989,6 +1227,7 @@ impl DaemonServer {
         }
 
         if !only_if_changed || status_changed {
+            self.note_terminal_activity(sid);
             let probe = self.probes.entry(sid).or_default();
             probe.has_published = true;
             probe.published_state = ag.state;
@@ -1027,6 +1266,7 @@ impl DaemonServer {
     fn apply_pump_result(&mut self, sid: SessionId, res: PumpResult) {
         let mut status_changed = false;
         if res.frame_updated {
+            self.note_terminal_activity(sid);
             self.notify_frame(sid);
         }
         for s in res.signals {
@@ -1429,9 +1669,25 @@ impl DaemonServer {
             "resources/read" => {
                 let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
                 let body = if uri == "side2://workspace/buffers" {
+                    if !has_scopes(&caller, Scope::BUFFER_READ) {
+                        reply_msg(
+                            self,
+                            Message::McpResponse(mcp_error(&rpc_id, -32003, "permission_denied")),
+                        );
+                        return;
+                    }
                     json!({"buffers": []})
                 } else if uri == "side2://fleet/mcp-directory" {
-                    json!({"local_host": "local", "peers": []})
+                    match self.fleet_directory_json(&caller) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            reply_msg(
+                                self,
+                                Message::McpResponse(mcp_error(&rpc_id, -32003, &e.message)),
+                            );
+                            return;
+                        }
+                    }
                 } else {
                     reply_msg(
                         self,
@@ -1499,6 +1755,19 @@ impl DaemonServer {
         }
 
         if name == "side2_ask_user" {
+            if !has_scopes(&caller, Scope::PROMPT_READ)
+                && !has_scopes(&caller, Scope::PROMPT_ANSWER)
+                && !has_scopes(&caller, Scope::TERM_WRITE)
+            {
+                send_resp(
+                    self,
+                    mcp_tool_error(
+                        &rpc_id,
+                        &Problem::invalid("permission_denied: side2_ask_user requires prompt scope"),
+                    ),
+                );
+                return;
+            }
             let sid = SessionId(
                 args.get("session_id")
                     .and_then(|v| v.as_u64())
@@ -1563,6 +1832,17 @@ impl DaemonServer {
                 return;
             };
             let sid = SessionId(sid_raw);
+            let sp = self.session_space_id(sid);
+            if !allows_session(&caller, sid.0, sp) {
+                send_resp(
+                    self,
+                    mcp_tool_error(
+                        &rpc_id,
+                        &Problem::invalid("permission_denied: session not allowed"),
+                    ),
+                );
+                return;
+            }
             if !self.terminals.contains_key(&sid) {
                 send_resp(self, mcp_tool_error(&rpc_id, &Problem::missing("unknown terminal")));
                 return;
@@ -1600,23 +1880,46 @@ impl DaemonServer {
         }
 
         let res: Result<Value, Problem> = (|| match name {
-            "side2_fleet_status" => Ok(json!({
-                "local_host": "local",
-                "fleet_hosts": [],
-                "peers": [],
-            })),
-            "list_buffers" => Ok(json!({"buffers": []})),
-            "side2_workspace_context" => Ok(json!({
-                "path": "",
-                "git_status": "",
-            })),
-            "side2_read_buffer" | "side2_propose_edit" | "side2_navigate" | "side2_annotate" => {
+            "side2_fleet_status" => self.fleet_directory_json(&caller),
+            "list_buffers" => {
+                if !has_scopes(&caller, Scope::BUFFER_READ) {
+                    return Err(Problem::invalid("permission_denied: list_buffers requires buffer:read"));
+                }
+                Ok(json!({"buffers": []}))
+            }
+            "side2_workspace_context" => {
+                if !has_scopes(&caller, Scope::WORKSPACE_READ) {
+                    return Err(Problem::invalid("permission_denied: side2_workspace_context requires workspace:read"));
+                }
+                Ok(json!({
+                    "path": "",
+                    "git_status": "",
+                }))
+            }
+            "side2_propose_edit" => {
+                if !has_scopes(&caller, Scope::BUFFER_PROPOSE) {
+                    return Err(Problem::invalid(
+                        "permission_denied: side2_propose_edit requires buffer:propose",
+                    ));
+                }
+                Err(Problem::invalid("editor subsystem removed in Rust side2d"))
+            }
+            "side2_read_buffer" | "side2_navigate" | "side2_annotate" => {
                 Err(Problem::invalid("editor subsystem removed in Rust side2d"))
             }
             "side2_list_terminals" => {
+                if !has_scopes(&caller, Scope::TERM_META) && !has_scopes(&caller, Scope::TERM_READ) {
+                    return Err(Problem::invalid(
+                        "permission_denied: side2_list_terminals requires term:meta",
+                    ));
+                }
                 let sids: Vec<SessionId> = self.terminals.keys().copied().collect();
                 let mut list = Vec::new();
                 for sid in sids {
+                    let sp = self.session_space_id(sid);
+                    if !allows_session(&caller, sid.0, sp) {
+                        continue;
+                    }
                     let ag = self.resolved_status(sid).unwrap_or_default();
                     if let Some(t) = self.terminals.get(&sid) {
                         let st_name = match ag.state {
@@ -1648,11 +1951,20 @@ impl DaemonServer {
                 Ok(json!({"terminals": list}))
             }
             "side2_terminal_send" => {
+                if !has_scopes(&caller, Scope::TERM_WRITE) {
+                    return Err(Problem::invalid(
+                        "permission_denied: side2_terminal_send requires term:write",
+                    ));
+                }
                 let sid = SessionId(
                     args.get("session_id")
                         .and_then(|v| v.as_u64())
                         .ok_or_else(|| Problem::invalid("missing session_id"))?,
                 );
+                let sp = self.session_space_id(sid);
+                if !allows_session(&caller, sid.0, sp) {
+                    return Err(Problem::invalid("permission_denied: session not allowed"));
+                }
                 let text = args
                     .get("text")
                     .and_then(|v| v.as_str())
@@ -1683,11 +1995,20 @@ impl DaemonServer {
                 }))
             }
             "side2_register_session" => {
+                if !has_scopes(&caller, Scope::WORKSPACE_WRITE) {
+                    return Err(Problem::invalid(
+                        "permission_denied: side2_register_session requires workspace:write",
+                    ));
+                }
                 let sid = SessionId(
                     args.get("session_id")
                         .and_then(|v| v.as_u64())
                         .ok_or_else(|| Problem::invalid("missing session_id"))?,
                 );
+                let sp = self.session_space_id(sid);
+                if !allows_session(&caller, sid.0, sp) {
+                    return Err(Problem::invalid("permission_denied: session not allowed"));
+                }
                 let harness = args
                     .get("harness")
                     .and_then(|v| v.as_str())
@@ -1730,10 +2051,16 @@ impl DaemonServer {
                 }))
             }
             "side2_list_spaces" => {
+                if !has_scopes(&caller, Scope::WORKSPACE_READ) {
+                    return Err(Problem::invalid(
+                        "permission_denied: side2_list_spaces requires workspace:read",
+                    ));
+                }
                 let ws = self.store.workspace();
                 let spaces_json: Vec<Value> = ws
                     .spaces
                     .iter()
+                    .filter(|sp| allows_space(&caller, sp.space_id.0))
                     .map(|sp| {
                         let tabs: Vec<Value> = sp
                             .tab_order
@@ -1744,6 +2071,10 @@ impl DaemonServer {
                                     .nodes
                                     .iter()
                                     .enumerate()
+                                    .filter(|(_, n)| {
+                                        n.session_id.0 == 0
+                                            || allows_session(&caller, n.session_id.0, Some(sp.space_id.0))
+                                    })
                                     .map(|(li, n)| {
                                         json!({
                                             "leaf_index": li,
@@ -1773,14 +2104,47 @@ impl DaemonServer {
                         })
                     })
                     .collect();
+                let fleet_hosts: Vec<Value> = if has_scopes(&caller, Scope::FLEET_READ) {
+                    self.fleet
+                        .list_peers()
+                        .into_iter()
+                        .filter(|fp| allows_host(&caller, &fp.id))
+                        .map(|fp| {
+                            json!({
+                                "id": fp.id,
+                                "label": fp.label,
+                                "state": match fp.state {
+                                    side2_proto::FleetPeerState::Disconnected => "disconnected",
+                                    side2_proto::FleetPeerState::Connecting => "connecting",
+                                    side2_proto::FleetPeerState::Connected => "connected",
+                                    side2_proto::FleetPeerState::Reconnecting => "reconnecting",
+                                },
+                                "spaces": fp.workspace.spaces.len(),
+                                "terminals": fp.terminals.len(),
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 Ok(json!({
-                    "active_space_id": ws.active_space_id.0,
+                    "active_space_id": if allows_space(&caller, ws.active_space_id.0) { ws.active_space_id.0 } else { 0 },
                     "workspace_rev": ws.workspace_rev,
                     "spaces": spaces_json,
-                    "fleet_hosts": [],
+                    "fleet_hosts": fleet_hosts,
                 }))
             }
             "side2_create_space" => {
+                if !has_scopes(&caller, Scope::WORKSPACE_WRITE) {
+                    return Err(Problem::invalid(
+                        "permission_denied: side2_create_space requires workspace:write",
+                    ));
+                }
+                if !caller.allowed_space_ids.is_empty() || !caller.allowed_session_ids.is_empty() {
+                    return Err(Problem::invalid(
+                        "permission_denied: side2_create_space denied for space-constrained caller",
+                    ));
+                }
                 let sp_name = args
                     .get("name")
                     .and_then(|v| v.as_str())
@@ -1795,6 +2159,11 @@ impl DaemonServer {
                     .get("template")
                     .and_then(|v| v.as_str())
                     .unwrap_or("shell");
+                if template != "none" && !has_scopes(&caller, Scope::TERM_LIFECYCLE) {
+                    return Err(Problem::invalid(
+                        "permission_denied: side2_create_space requires term:lifecycle",
+                    ));
+                }
                 let focus = args.get("focus").and_then(|v| v.as_bool()).unwrap_or(false);
                 if !cwd.is_empty() && !std::path::Path::new(&cwd).is_dir() {
                     return Err(Problem::invalid("cwd does not exist"));
@@ -1865,6 +2234,11 @@ impl DaemonServer {
                 Ok(out)
             }
             "side2_create_tab" => {
+                if !has_scopes(&caller, Scope::WORKSPACE_WRITE | Scope::TERM_LIFECYCLE) {
+                    return Err(Problem::invalid(
+                        "permission_denied: side2_create_tab requires workspace:write,term:lifecycle",
+                    ));
+                }
                 if args.get("argv").is_some() && args.get("command").is_some() {
                     return Err(Problem::invalid("cannot specify both argv and command"));
                 }
@@ -1894,6 +2268,9 @@ impl DaemonServer {
                 } else {
                     self.store.workspace().active_space_id
                 };
+                if !allows_space(&caller, space_id.0) || !caller.allowed_session_ids.is_empty() {
+                    return Err(Problem::invalid("permission_denied: space not allowed"));
+                }
                 let sp_cwd = self
                     .store
                     .workspace()
@@ -1974,6 +2351,11 @@ impl DaemonServer {
                 }))
             }
             "side2_add_shell" | "side2_split_pane" => {
+                if !has_scopes(&caller, Scope::WORKSPACE_WRITE | Scope::TERM_LIFECYCLE) {
+                    return Err(Problem::invalid(
+                        "permission_denied: requires workspace:write,term:lifecycle",
+                    ));
+                }
                 let (tab_id, default_focus) = if name == "side2_add_shell" {
                     let tid = TabId(
                         args.get("tab_id")
@@ -2009,6 +2391,9 @@ impl DaemonServer {
                     .find(|t| t.tab_id == tab_id)
                     .cloned()
                     .ok_or_else(|| Problem::missing("unknown tab"))?;
+                if !allows_space(&caller, tab.space_id.0) || !caller.allowed_session_ids.is_empty() {
+                    return Err(Problem::invalid("permission_denied: target tab space not allowed"));
+                }
                 let sp_cwd = self
                     .store
                     .workspace()
@@ -2094,6 +2479,11 @@ impl DaemonServer {
                 Ok(out)
             }
             "side2_close_pane" => {
+                if !has_scopes(&caller, Scope::WORKSPACE_WRITE | Scope::TERM_LIFECYCLE) {
+                    return Err(Problem::invalid(
+                        "permission_denied: side2_close_pane requires workspace:write,term:lifecycle",
+                    ));
+                }
                 let target_sid = args.get("session_id").and_then(|v| v.as_u64()).map(SessionId);
                 let target_tid = args.get("tab_id").and_then(|v| v.as_u64()).map(TabId);
                 let target_leaf = args.get("leaf_index").and_then(|v| v.as_u64()).map(|v| v as usize);
@@ -2130,6 +2520,12 @@ impl DaemonServer {
                     li
                 };
                 let closed_sid = tab.nodes[idx].session_id;
+                if !allows_space(&caller, tab.space_id.0)
+                    || (closed_sid.0 != 0
+                        && !allows_session(&caller, closed_sid.0, Some(tab.space_id.0)))
+                {
+                    return Err(Problem::invalid("permission_denied: pane not allowed"));
+                }
                 let mut nodes = tab.nodes.clone();
                 nodes.remove(idx);
                 let closed_tab = nodes.is_empty();
@@ -2164,6 +2560,11 @@ impl DaemonServer {
                 }))
             }
             "side2_close_tab" => {
+                if !has_scopes(&caller, Scope::WORKSPACE_WRITE | Scope::TERM_LIFECYCLE) {
+                    return Err(Problem::invalid(
+                        "permission_denied: side2_close_tab requires workspace:write,term:lifecycle",
+                    ));
+                }
                 let tid = TabId(
                     args.get("tab_id")
                         .and_then(|v| v.as_u64())
@@ -2177,12 +2578,20 @@ impl DaemonServer {
                     .find(|t| t.tab_id == tid)
                     .cloned()
                     .ok_or_else(|| Problem::missing("unknown tab"))?;
+                if !allows_space(&caller, tab.space_id.0) {
+                    return Err(Problem::invalid("permission_denied: tab space not allowed"));
+                }
                 let sids: Vec<SessionId> = tab
                     .nodes
                     .iter()
                     .filter(|n| n.session_id.0 != 0)
                     .map(|n| n.session_id)
                     .collect();
+                for sid in &sids {
+                    if !allows_session(&caller, sid.0, Some(tab.space_id.0)) {
+                        return Err(Problem::invalid("permission_denied: tab contains disallowed session"));
+                    }
+                }
                 self.store.tab_close(tid)?;
                 for sid in &sids {
                     if self.terminals.contains_key(sid) {
@@ -2200,11 +2609,20 @@ impl DaemonServer {
                 }))
             }
             "side2_rename_terminal" => {
+                if !has_scopes(&caller, Scope::WORKSPACE_WRITE) {
+                    return Err(Problem::invalid(
+                        "permission_denied: side2_rename_terminal requires workspace:write",
+                    ));
+                }
                 let sid = SessionId(
                     args.get("session_id")
                         .and_then(|v| v.as_u64())
                         .ok_or_else(|| Problem::invalid("missing session_id"))?,
                 );
+                let sp = self.session_space_id(sid);
+                if !allows_session(&caller, sid.0, sp) {
+                    return Err(Problem::invalid("permission_denied: session not allowed"));
+                }
                 let new_name = args
                     .get("name")
                     .and_then(|v| v.as_str())
@@ -2229,6 +2647,108 @@ impl DaemonServer {
             Ok(data) => send_resp(self, mcp_response(&rpc_id, mcp_tool_result(data, false))),
             Err(e) => send_resp(self, mcp_tool_error(&rpc_id, &e)),
         }
+    }
+
+    pub(crate) fn drop_ipc_clients_for_token(&mut self, token_id: &str) {
+        if token_id.is_empty() {
+            return;
+        }
+        for (&fd, c) in &mut self.clients {
+            if !c.caller.token_id.is_empty() && c.caller.token_id == token_id {
+                c.drop_flag = true;
+                unsafe {
+                    libc::shutdown(fd, libc::SHUT_RDWR);
+                }
+            }
+        }
+    }
+
+    fn session_space_id(&self, sid: SessionId) -> Option<u64> {
+        self.store
+            .workspace()
+            .tabs
+            .iter()
+            .find(|t| t.nodes.iter().any(|n| n.session_id == sid))
+            .map(|t| t.space_id.0)
+    }
+
+    fn fleet_directory_json(&self, caller: &CallerContext) -> Result<Value, Problem> {
+        if !has_scopes(caller, Scope::FLEET_READ) {
+            return Err(Problem::invalid(
+                "permission_denied: side2_fleet_status requires fleet:read",
+            ));
+        }
+        let peers: Vec<Value> = self
+            .fleet
+            .list_peers()
+            .into_iter()
+            .filter(|fp| allows_host(caller, &fp.id))
+            .map(|fp| {
+                json!({
+                    "id": fp.id,
+                    "label": fp.label,
+                    "state": match fp.state {
+                        side2_proto::FleetPeerState::Disconnected => "disconnected",
+                        side2_proto::FleetPeerState::Connecting => "connecting",
+                        side2_proto::FleetPeerState::Connected => "connected",
+                        side2_proto::FleetPeerState::Reconnecting => "reconnecting",
+                    },
+                    "transport": fp.transport,
+                    "active_target": fp.active_target,
+                    "rtt_ms": fp.rtt_ms,
+                    "error": fp.error,
+                    "terminal_count": fp.terminals.len(),
+                    "capabilities": fp.capabilities,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "local_host": self.local_host,
+            "daemon_id": self.id.0.to_string(),
+            "allow_terminal_read": self.mcp.allow_terminal_read,
+            "peers": peers,
+        }))
+    }
+
+    fn resolve_hook_report_target(
+        &mut self,
+        caller: &CallerContext,
+        r: &side2_proto::AgentReport,
+    ) -> SessionId {
+        if r.source != "hook" || r.external_session_id.is_empty() {
+            return r.session_id;
+        }
+        if self.terminals.get(&r.session_id).is_some_and(|cur| cur.summary.alive) {
+            if let Some(cur_ag) = self.resolved_status(r.session_id) {
+                if cur_ag.external_session_id == r.external_session_id {
+                    return r.session_id;
+                }
+            }
+        }
+        let others: Vec<SessionId> = self
+            .terminals
+            .iter()
+            .filter(|(&other, t)| other != r.session_id && t.summary.alive)
+            .map(|(&other, _)| other)
+            .collect();
+        for other in others {
+            let Some(ag) = self.resolved_status(other) else {
+                continue;
+            };
+            if ag.external_session_id != r.external_session_id {
+                continue;
+            }
+            if !r.harness.is_empty() && !ag.harness.is_empty() && ag.harness != r.harness {
+                continue;
+            }
+            let mut check = r.clone();
+            check.session_id = other;
+            if authorize_message(caller, &Message::AgentReport(check)).is_ok() {
+                return other;
+            }
+            return r.session_id;
+        }
+        r.session_id
     }
 
     pub(crate) fn adopt_holder(&mut self, sid: SessionId, ht: HeldTerminal) {
@@ -2798,6 +3318,9 @@ impl DaemonServer {
             let probe = self.probes.entry(sid).or_default();
             probe.launch_cwd = req.cwd.clone();
             probe.created_ms = created_ms;
+            probe.has_published = true;
+            probe.published_state = AgentState::Unknown;
+            probe.published_source = "unknown".into();
         }
         let mut ts = TerminalTimestamps::default();
         ts.touch(created_ms as i64);
@@ -2967,6 +3490,22 @@ impl DaemonServer {
     }
 
     fn handle_request(&mut self, cfd: RawFd, msg: Message) -> Result<(Message, Option<u64>), Problem> {
+        if let Message::FleetBind(fb) = msg {
+            let (ready, cookie) = self
+                .clients
+                .get(&cfd)
+                .map(|c| (c.ready, c.cookie))
+                .ok_or_else(|| Problem::io("client gone"))?;
+            if ready {
+                return Err(Problem::invalid("FleetBind must precede Hello"));
+            }
+            self.fleet.bind_client(cookie, &fb.peer_id)?;
+            if let Some(c) = self.clients.get_mut(&cfd) {
+                c.fleet_bound_peer = Some(fb.peer_id);
+            }
+            return Ok((Message::Ack(Ack {}), None));
+        }
+
         if let Message::Hello(h) = msg {
             if h.version < PROTOCOL_VERSION || h.version > LIFECYCLE_SERVER_REVISION {
                 return Err(Problem::new(
@@ -2982,6 +3521,13 @@ impl DaemonServer {
                 return Err(Problem::invalid("duplicate Hello"));
             }
             c.bridge = h.client_name == "side2-mcp" || h.client_name.starts_with("side2-mcp:");
+            if c.bridge {
+                if let Ok(env_scopes) = std::env::var("SIDE2_MCP_DEFAULT_SCOPES") {
+                    if !env_scopes.trim().is_empty() {
+                        c.caller.scopes = side2_core::parse_scopes(&env_scopes);
+                    }
+                }
+            }
             c.bound_session_id = h
                 .client_name
                 .strip_prefix("side2-mcp:sid=")
@@ -3118,14 +3664,17 @@ impl DaemonServer {
             }
             Message::TerminalInputBytes(m) => {
                 self.with_holder_write(m.session_id, |t| t.queue(&m.bytes.0))?;
+                self.note_terminal_activity(m.session_id);
                 Message::Ack(Ack {})
             }
             Message::TerminalKeyEvent(m) => {
                 self.with_holder_write(m.session_id, |t| t.key(&m))?;
+                self.note_terminal_activity(m.session_id);
                 Message::Ack(Ack {})
             }
             Message::TerminalPaste(m) => {
                 self.with_holder_write(m.session_id, |t| t.paste(&m.utf8.0))?;
+                self.note_terminal_activity(m.session_id);
                 Message::Ack(Ack {})
             }
             Message::TerminalResize(m) => {
@@ -3249,7 +3798,9 @@ impl DaemonServer {
                 }
                 Message::Ack(Ack {})
             }
-            Message::AgentReport(m) => {
+            Message::AgentReport(mut m) => {
+                let target = self.resolve_hook_report_target(&caller, &m);
+                m.session_id = target;
                 let sid = m.session_id;
                 self.with_holder_rpc(sid, |t| t.apply_agent_report(m.clone()))?;
                 let st = self
@@ -3257,7 +3808,9 @@ impl DaemonServer {
                     .ok_or_else(|| Problem::missing("unknown terminal"))?;
                 Message::AgentStatusUpdate(st)
             }
-            Message::AgentTurnReport(m) => {
+            Message::AgentTurnReport(mut m) => {
+                let target = self.resolve_hook_report_target(&caller, &m.report);
+                m.report.session_id = target;
                 if m.round_id.is_empty()
                     || m.round_id.len() > 128
                     || !valid_utf8(m.round_id.as_bytes())
@@ -3755,6 +4308,21 @@ impl DaemonServer {
                 }
                 Message::Ack(Ack {})
             }
+            Message::FleetPeersList(_) => Message::FleetPeersListing(FleetPeersListing {
+                peers: self.fleet.list_peers(),
+            }),
+            Message::FleetPeerUpsert(m) => {
+                let _ = self.fleet.upsert_peer(&self.ep, m.spec)?;
+                Message::Ack(Ack {})
+            }
+            Message::FleetPeerRemove(m) => {
+                self.fleet.remove_peer(&self.ep, &m.id)?;
+                Message::Ack(Ack {})
+            }
+            Message::FleetPeerReconnect(m) => {
+                self.fleet.reconnect_peer(&self.ep, &m.id)?;
+                Message::Ack(Ack {})
+            }
             // Clean compatibility stubs for dropped editor/buffer/LSP/syntax subsystem (Step 0 cut)
             Message::BufferList(_) => Message::BufferListing(BufferListing { buffers: Vec::new() }),
             Message::BufferOpen(_)
@@ -3888,8 +4456,28 @@ impl DaemonServer {
             }
 
             let rid = pkt.request_id;
+            if let Some(cookie) = self
+                .clients
+                .get(&cfd)
+                .filter(|c| c.fleet_bound_peer.is_some())
+                .map(|c| c.cookie)
+            {
+                self.fleet.forward_from_client(&self.ep, cookie, pkt);
+                self.drain_fleet_actions();
+                continue;
+            }
             let is_ready = self.clients.get(&cfd).is_some_and(|c| c.ready);
             if is_ready {
+                if let Message::AgentRpc(rpc) = pkt.message {
+                    let res = self.execute_local_agent_rpc(&rpc);
+                    if let Ok(raw) = encode(&Packet {
+                        request_id: rid,
+                        message: Message::AgentRpcResult(res),
+                    }) {
+                        self.enqueue_to(cfd, Rc::new(raw));
+                    }
+                    continue;
+                }
                 if let Message::McpRequest(m) = pkt.message {
                     self.handle_mcp_request(cfd, rid, m.json);
                     continue;
@@ -4075,6 +4663,13 @@ impl DaemonServer {
             if pid <= 0 {
                 break;
             }
+            if self.fleet.reaped(&self.ep, pid) {
+                self.drain_fleet_actions();
+                continue;
+            }
+            if self.activity.reaped(pid, status) {
+                continue;
+            }
             let found_sid = self
                 .terminals
                 .iter()
@@ -4118,6 +4713,8 @@ impl DaemonServer {
                     pr.agent_updated = true;
                     self.apply_pump_result(sid, pr);
                 }
+            } else {
+                crate::ws_v2_mesh::note_reaped_child(pid, status);
             }
         }
     }
@@ -4146,6 +4743,15 @@ impl DaemonServer {
         }
         let ws_t = self.ws_v2.next_timeout_ms(now);
         soonest = soonest.min(now + ws_t);
+        if let Some(ft) = self.fleet.next_timeout_ms(now) {
+            soonest = soonest.min(now + ft);
+        }
+        if let Some(mt) = self.mesh_server.as_ref().and_then(|m| m.next_timeout_ms(now)) {
+            soonest = soonest.min(now + mt);
+        }
+        if let Some(at) = self.activity.next_timeout_ms(now) {
+            soonest = soonest.min(now + at);
+        }
         if self.reboot_cfg.mode == side2_core::RebootRecoveryMode::Eager
             && !self.pending_recoveries.is_empty()
             && self.auto_recovered_count < self.reboot_cfg.max_auto
@@ -4229,8 +4835,20 @@ impl DaemonServer {
                     drain_eventfd(self.wakeup_efd.as_raw_fd());
                     self.poll_reconnects();
                     self.poll_launches();
+                    self.poll_mesh_async();
                 } else if tw_fd == Some(efd) {
                     self.drain_transcript_watcher(true);
+                } else if self.fleet.owns_fd(efd) {
+                    self.fleet.on_event(&self.ep, efd, flags);
+                    self.drain_fleet_actions();
+                } else if self.mesh_server.as_ref().is_some_and(|m| m.owns_fd(efd)) {
+                    if let Some(mut ms) = self.mesh_server.take() {
+                        ms.handle_fd(&self.ep, efd, flags, &mut self.audit);
+                        self.mesh_server = Some(ms);
+                    }
+                } else if self.activity.owns_fd(efd) {
+                    let snap = self.build_activity_snapshot();
+                    self.activity.on_event(&self.ep, efd, flags, &|| snap.clone());
                 } else if self.masters.contains_key(&efd) {
                     self.handle_terminal_fd(efd, flags);
                 } else if self.ws_v2.owns_fd(efd) {
@@ -4245,6 +4863,8 @@ impl DaemonServer {
                         let boot_id = self.boot_id.clone();
                         let epoch = self.ws_v2.epoch;
                         let cursor = self.ws_v2.cursor;
+                        let fleet_peers = self.fleet.list_peers();
+                        let unavailable = self.unavailable.clone();
                         let pipelined = self.ws_v2.try_upgrade_client(
                             &self.ep,
                             efd,
@@ -4260,6 +4880,8 @@ impl DaemonServer {
                                     &ws,
                                     &terms,
                                     listeners,
+                                    &fleet_peers,
+                                    &unavailable,
                                 )
                             },
                         );
@@ -4291,16 +4913,32 @@ impl DaemonServer {
             }
             self.poll_reconnects();
             self.poll_launches();
+            self.poll_mesh_async();
             self.probe_local_agents();
             self.tick_reboot_recovery();
 
-            // Expire timed-out pending holder RPCs & WS idle pings
+            // Expire timed-out pending holder RPCs, fleet, mesh, activity & WS idle pings
             let now = steady_now_ms();
+            self.fleet.tick(&self.ep, now);
+            self.drain_fleet_actions();
+            if let Some(ms) = self.mesh_server.as_mut() {
+                ms.tick(&self.ep, now);
+            }
+            if self.activity.enabled() {
+                let snap = self.build_activity_snapshot();
+                self.activity.tick(now, &|| snap.clone());
+            }
             self.ws_v2.tick(&self.ep, now);
-            let (_, unwatch_paths) = self.ws_v2.cleanup_dropped(&self.ep);
+            let (_, unwatch_paths, dropped_peer_cookies) = self.ws_v2.cleanup_dropped(&self.ep);
+            self.poll_mesh_async();
             for p in unwatch_paths {
                 self.transcript_watcher.unwatch(WS_V2_TRANSCRIPT_COOKIE, &p);
             }
+            for pcookie in dropped_peer_cookies {
+                self.ws_peer_cookie_owner.remove(&pcookie);
+                self.fleet.unbind_client(&self.ep, pcookie);
+            }
+            self.drain_fleet_actions();
             let rpc_sids: Vec<SessionId> = self
                 .terminals
                 .iter()
@@ -4354,21 +4992,33 @@ impl DaemonServer {
             for cfd in drop_fds {
                 self.ep.delete(cfd);
                 if let Some(c) = self.clients.remove(&cfd) {
+                    if c.fleet_bound_peer.is_some() {
+                        self.fleet.unbind_client(&self.ep, c.cookie);
+                    }
                     self.transcript_watcher.remove_client(c.cookie);
                     for res in self.mcp.disconnected(c.cookie) {
                         self.emit_prompt_result(res);
                     }
                 }
             }
+            self.drain_fleet_actions();
 
             self.retry_late_holders();
             self.sweep_reaper();
+            self.flush_terminal_timestamps(false);
         }
+        self.flush_terminal_timestamps(true);
     }
 }
 
 impl Drop for DaemonServer {
     fn drop(&mut self) {
+        self.flush_terminal_timestamps(true);
+        self.fleet.stop(&self.ep);
+        if let Some(ms) = self.mesh_server.as_mut() {
+            ms.stop(&self.ep);
+        }
+        self.activity.stop(&self.ep);
         let _ = fs::remove_file(&self.socket_path);
     }
 }
@@ -4392,7 +5042,25 @@ pub fn run_daemon_main(args: &[String]) -> i32 {
                 "--allow-mcp-terminal-read" => cfg.allow_mcp_terminal_read = true,
                 "--no-ws-unix" => cfg.disable_ws_unix = true,
                 "--allow-cleartext-ws" => cfg.ws_v2.allow_cleartext_ws = true,
-                "--ws-v2-tls" | "--no-auto-update" => {}
+                "--ws-v2-tls" => {}
+                "--no-auto-update" => cfg.auto_update_mode = "off".into(),
+                "--mesh-listen" => {
+                    cfg.mesh_listen = next_val(&mut i, "--mesh-listen")?;
+                }
+                "--auto-update" => {
+                    cfg.auto_update_mode =
+                        parse_auto_update_mode(&next_val(&mut i, "--auto-update")?, "--auto-update")?;
+                }
+                "--update-channel" => {
+                    let ch = next_val(&mut i, "--update-channel")?;
+                    if !matches!(ch.as_str(), "stable" | "canary") {
+                        return Err(format!("invalid --update-channel '{ch}'"));
+                    }
+                    cfg.update_channel = ch;
+                }
+                "--lsp-cmd" => {
+                    let _ = next_val(&mut i, opt)?;
+                }
                 "--socket" => cfg.socket_path = PathBuf::from(next_val(&mut i, "--socket")?),
                 "--state-dir" => cfg.state_dir = PathBuf::from(next_val(&mut i, "--state-dir")?),
                 "--ws-unix" => {
@@ -4459,10 +5127,6 @@ pub fn run_daemon_main(args: &[String]) -> i32 {
                 "--log-format" => {
                     set_log_format(parse_log_format(&next_val(&mut i, "--log-format")?)?);
                 }
-                // Accept Phase 3 daemon flags cleanly as no-op for now so existing scripts work
-                "--mesh-listen" | "--lsp-cmd" | "--auto-update" | "--update-channel" => {
-                    let _ = next_val(&mut i, opt)?;
-                }
                 other => {
                     if let Some(v) = other.strip_prefix("--socket=") {
                         cfg.socket_path = PathBuf::from(v);
@@ -4504,11 +5168,17 @@ pub fn run_daemon_main(args: &[String]) -> i32 {
                         set_log_level(parse_log_level(v)?);
                     } else if let Some(v) = other.strip_prefix("--log-format=") {
                         set_log_format(parse_log_format(v)?);
-                    } else if other.starts_with("--mesh-")
-                        || other.starts_with("--auto-update=")
-                        || other.starts_with("--update-channel=")
-                    {
-                        // Phase 3 flag accepted cleanly
+                    } else if let Some(v) = other.strip_prefix("--mesh-listen=") {
+                        cfg.mesh_listen = v.to_string();
+                    } else if let Some(v) = other.strip_prefix("--auto-update=") {
+                        cfg.auto_update_mode = parse_auto_update_mode(v, "--auto-update")?;
+                    } else if let Some(v) = other.strip_prefix("--update-channel=") {
+                        if !matches!(v, "stable" | "canary") {
+                            return Err(format!("invalid --update-channel '{v}'"));
+                        }
+                        cfg.update_channel = v.to_string();
+                    } else if other.starts_with("--lsp-cmd=") {
+                        // Dropped editor LSP flag accepted cleanly
                     } else {
                         return Err(format!("unknown option {other}"));
                     }

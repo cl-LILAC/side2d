@@ -4,4 +4,13 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+libc.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+side2-core.workspace = true
+side2-crypto.workspace = true
+side2-net.workspace = true
 side2-proto.workspace = true
+side2-vt.workspace = true
