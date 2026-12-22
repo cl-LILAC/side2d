@@ -460,7 +460,8 @@ pub fn find_transcript_until(
     let h = req.harness.as_str();
     let id = req.external_session_id.as_str();
     let cwd = workspace_path(&req.cwd);
-    if (!id.is_empty() && !single_name(id))
+    if (id.is_empty() && h == "codex" && origin.is_some_and(|o| o.start_ms == 0))
+        || (!id.is_empty() && !single_name(id))
         || (id.is_empty() && cwd.is_empty())
         || !matches!(h, "claude" | "codex" | "agy")
     {
@@ -644,6 +645,7 @@ pub fn find_transcript_until(
 
     let mut matched_start = TranscriptMatch::default();
     let mut fallback = None;
+    let mut multiple_legacy = false;
     for (_, cand_path, mut cand_id) in candidates {
         if expired() {
             return TranscriptMatch::default();
@@ -728,12 +730,15 @@ pub fn find_transcript_until(
                 timestamp_ms: None,
             };
         }
-        // Legacy rollouts can lack timestamps. Keep the newest one only
-        // as a fallback after checking all candidates for a unique match.
+        // Legacy rollouts can lack timestamps. A single candidate can
+        // serve as a fallback, but mtime cannot distinguish two of them.
+        multiple_legacy |= fallback.is_some();
         fallback.get_or_insert(path);
     }
     if matched_start.timestamp_ms.is_some() {
         matched_start
+    } else if multiple_legacy {
+        TranscriptMatch::default()
     } else {
         TranscriptMatch {
             path: fallback.unwrap_or_default(),

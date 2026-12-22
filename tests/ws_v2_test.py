@@ -1175,7 +1175,19 @@ def test_ambiguous_codex_transcript_guard(exe: str, sock: str, c: UnixWsClient, 
         fake_bin.mkdir(parents=True, exist_ok=True)
         fake_codex = fake_bin / "codex"
         if not fake_codex.exists():
-            fake_codex.symlink_to("/bin/cat")
+            fake_codex.symlink_to("/bin/sh")
+
+        def launch(suffix):
+            marker = "ready-" + suffix
+            sid = c.call("terminal.create", {"cwd": str(shared_cwd), "cols": 60, "rows": 8,
+                         "argv": [str(fake_codex), "-c", f": > {marker}; read -r line"]})["payload"]["session_id"]
+            # The command name alone can be reported before exec and chdir.
+            deadline = time.monotonic() + 3
+            while not (shared_cwd / marker).exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert (shared_cwd / marker).exists()
+            return sid
+
         import datetime
         now_dt = datetime.datetime.now(datetime.timezone.utc)
         id_old = "01a29600-0000-7000-8000-00000000000e"
@@ -1189,8 +1201,24 @@ def test_ambiguous_codex_transcript_guard(exe: str, sock: str, c: UnixWsClient, 
                                     "content": [{"type": "input_text", "text": "older conversation newer mtime"}]}}),
         ]) + "\n", encoding="utf-8")
 
+        # The terminal knows the launcher's name before /proc necessarily
+        # identifies a Codex process. Keep the probe in this state by using a
+        # wrapper whose executable never becomes Codex. Neither discovery nor
+        # an explicit request may fall back to an unrelated recent write.
+        wrapper = fake_bin / "codex-wrapper"
+        wrapper.symlink_to("/bin/cat")
+        wrapped = c.call("terminal.create", {"cwd": str(shared_cwd), "cols": 60, "rows": 8,
+                         "argv": [str(wrapper)]})["payload"]["session_id"]
+        try:
+            sub = c.call("transcript.subscribe", {"session_id": wrapped, "harness": "codex"})
+            assert not sub["ok"] and sub["error"]["code"] == "not_found", sub
+            terms = {t["session_id"]: t for t in c.call("terminal.list")["payload"]["terminals"]}
+            assert not terms[wrapped].get("external_session_id"), terms[wrapped]
+        finally:
+            c.call("terminal.close", {"session_id": wrapped, "signal": "SIGTERM"})
+
         id_d = "01a296ff-0000-7000-8000-00000000000d"
-        ts_d = now_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        ts_d = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
         p_d = day_dir / f"rollout-2026-12-20T23-00-00-{id_d}.jsonl"
         p_d.write_text("\n".join([
             json.dumps({"timestamp": ts_d, "type": "session_meta",
@@ -1203,18 +1231,8 @@ def test_ambiguous_codex_transcript_guard(exe: str, sock: str, c: UnixWsClient, 
         # win the first process probe by accident, masking mtime-only matching.
         os.utime(p_d, (time.time() - 1, time.time() - 1))
         os.utime(p_old, (time.time() + 10, time.time() + 10))
-        sid_d = c.call("terminal.create", {"cwd": str(shared_cwd), "cols": 60, "rows": 8,
-                       "argv": [str(fake_codex)]})["payload"]["session_id"]
+        sid_d = launch("d")
         try:
-            # Wait until fake_codex has finished execve and chdir(shared_cwd).
-            deadline = time.time() + 3.0
-            while time.time() < deadline:
-                terms = {t["session_id"]: t for t in c.call("terminal.list")["payload"]["terminals"]}
-                td = terms.get(sid_d, {})
-                if td.get("harness") == "codex":
-                    break
-                time.sleep(0.05)
-            assert td.get("harness") == "codex", td
             sub_d = c.call("transcript.subscribe", {"session_id": sid_d, "harness": "codex"})
             assert sub_d and sub_d["ok"] and any(
                 "start-time matched prompt" in e.get("markdown", "")
@@ -1226,26 +1244,36 @@ def test_ambiguous_codex_transcript_guard(exe: str, sock: str, c: UnixWsClient, 
 
         # Two distinct conversations in the same process launch window
         # cannot safely be resolved by file modification time.
+        possible = []
         for suffix in ("e", "f"):
             ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
             cid = "ambiguous-" + suffix
             path = day_dir / f"rollout-2026-12-20T23-01-00-{cid}.jsonl"
+            possible.append((path, cid))
             path.write_text(json.dumps({"type": "session_meta",
                 "payload": {"id": cid, "timestamp": ts, "cwd": str(shared_cwd)}}) + "\n")
-        sid_e = c.call("terminal.create", {"cwd": str(shared_cwd), "cols": 60, "rows": 8,
-                       "argv": [str(fake_codex)]})["payload"]["session_id"]
+        sid_e = launch("e")
         try:
-            deadline = time.time() + 3
-            while time.time() < deadline:
-                terms = {t["session_id"]: t for t in c.call("terminal.list")["payload"]["terminals"]}
-                if terms[sid_e]["harness"] == "codex":
-                    break
-                time.sleep(.05)
-            assert terms[sid_e]["harness"] == "codex"
             ambiguous = c.call("transcript.subscribe", {"session_id": sid_e})
             assert not ambiguous["ok"] and ambiguous["error"]["code"] == "not_found", ambiguous
         finally:
             c.call("terminal.close", {"session_id": sid_e, "signal": "SIGTERM"})
+
+        # Even legacy logs without timestamps need to be unambiguous.
+        p_d.unlink()
+        for path, cid in possible:
+            path.write_text(json.dumps({"type": "session_meta",
+                "payload": {"id": cid, "cwd": str(shared_cwd)}}) + "\n")
+        legacy = launch("legacy")
+        try:
+            ambiguous = c.call("transcript.subscribe", {"session_id": legacy})
+            assert not ambiguous["ok"] and ambiguous["error"]["code"] == "not_found", ambiguous
+            possible[1][0].unlink()
+            unique = c.call("transcript.subscribe", {"session_id": legacy})
+            assert unique["ok"] and unique["payload"]["meta"]["session_id"] == possible[0][1], unique
+        finally:
+            c.call("transcript.unsubscribe", {"session_id": legacy})
+            c.call("terminal.close", {"session_id": legacy, "signal": "SIGTERM"})
     finally:
         for sid in (sid_a, sid_b):
             c.call("transcript.unsubscribe", {"session_id": sid})

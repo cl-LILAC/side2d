@@ -175,8 +175,12 @@ impl DaemonServer {
             if let Some(ag) = self.lookup_identity(other) {
                 if !ag.external.is_empty() {
                     origin.owned.insert(ag.external);
-                } else if ag.harness == "codex" && ag.start != 0 && workspace_path(&ag.cwd) == cwd {
-                    origin.competing.push(ag.start);
+                } else if ag.harness == "codex" && workspace_path(&ag.cwd) == cwd {
+                    // Another launcher may still be between fork and exec.
+                    // Its creation time can rule a match out, never claim it.
+                    origin
+                        .competing
+                        .push(if ag.start == 0 { ag.created } else { ag.start });
                 }
             }
         }
@@ -243,7 +247,25 @@ impl DaemonServer {
         if waiting.len() >= MAX_LOOKUPS {
             return Err(Problem::limit("transcript lookup queue full"));
         }
-        let identity = self.lookup_identity(sid);
+        let mut identity = self.lookup_identity(sid);
+        // A launcher's name can identify Codex before exec, leaving the
+        // foreground probe cached without a PID or process start time.
+        // Refresh it for interactive discovery, including resume IDs.
+        if !matches!(client, LookupClient::Probe)
+            && query.external_session_id.is_empty()
+            && identity.as_ref().is_some_and(|ag| {
+                ag.alive
+                    && ag.start == 0
+                    && ag.external.is_empty()
+                    && (query.harness == "codex"
+                        || (query.harness.is_empty() && ag.harness == "codex"))
+            })
+        {
+            if let Some(probe) = self.probes.get_mut(&sid) {
+                probe.next_probe_ms = 0;
+            }
+            identity = self.lookup_identity(sid);
+        }
         let mut earliest_ms = 0;
         let mut bind = false;
         let mut observed_cwd = String::new();
@@ -284,13 +306,17 @@ impl DaemonServer {
                     }
                 }
                 earliest_ms = current.created.saturating_sub(5000);
-                if query.harness == "codex"
-                    && current.start != 0
-                    && current.alive
-                    && !observed_cwd.is_empty()
-                {
-                    query.cwd.clone_from(&observed_cwd);
-                    origin = Some(self.codex_origin(sid, current.start, &observed_cwd));
+                if query.harness == "codex" && current.alive {
+                    if !observed_cwd.is_empty() {
+                        query.cwd.clone_from(&observed_cwd);
+                    }
+                    // A missing start must not disable identity checking. The
+                    // next probe can retry once the process is identifiable.
+                    origin = Some(if current.start == 0 {
+                        CodexOrigin::default()
+                    } else {
+                        self.codex_origin(sid, current.start, &query.cwd)
+                    });
                 }
             }
             bind = !matches!(client, LookupClient::Web(_))
