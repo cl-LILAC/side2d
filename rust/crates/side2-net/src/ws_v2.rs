@@ -189,11 +189,25 @@ impl WsClient {
         if self.drop_flag || data.is_empty() {
             return;
         }
-        if let Some(tls) = &mut self.tls {
-            let _ = tls.writer().write_all(data);
-            self.drain_tls_tx();
-        } else {
+        if self.tls.is_none() {
             self.queue_raw_bytes(data.to_vec());
+            return;
+        }
+        // Large transcript snapshots can exceed rustls's pending record limit.
+        // Drain after each short write so the entire WebSocket frame is queued.
+        let mut remaining = data;
+        while let Some(tls) = &mut self.tls {
+            match tls.writer().write(remaining) {
+                Ok(0) | Err(_) => {
+                    self.drop_flag = true;
+                    return;
+                }
+                Ok(n) => remaining = &remaining[n..],
+            }
+            self.drain_tls_tx();
+            if remaining.is_empty() || self.drop_flag {
+                return;
+            }
         }
     }
 

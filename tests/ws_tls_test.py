@@ -26,6 +26,33 @@ def identity(root, prefix):
     return cert, key
 
 
+def test_chat_snapshot(binary, sock, root, admin, port, context):
+    """Exercise the Android session-only Chat request on a verified WSS connection."""
+    path = root / ".claude/projects/fixture/chat.jsonl"
+    path.parent.mkdir(parents=True)
+    messages = [f"row {n}: " + "x" * 600 for n in range(250)]
+    path.write_text("".join(json.dumps({
+        "type": "user", "uuid": str(n), "message": {"role": "user", "content": text}
+    }) + "\n" for n, text in enumerate(messages)))
+    sid = admin.call("terminal.create", {"cwd": str(root), "cols": 60, "rows": 8,
+                     "argv": ["/bin/cat"]})["payload"]["session_id"]
+    subprocess.run([binary, "ctl", "--socket", sock, "register-session", sid,
+                    "--harness", "claude", "--external-id", "chat", "--cwd", root],
+                   check=True, timeout=5)
+    grant = admin.call("token.issue", {"label": "chat", "scopes": "transcript:read"})
+    client = WsClient(tcp_port=port, tls=context, bearer=grant["payload"]["token"])
+    try:
+        assert client.recv_json()["type"] == "welcome"
+        # The response is several times larger than rustls's plaintext buffer.
+        snapshot = client.call("transcript.subscribe", {"session_id": sid, "limit": 250})
+        assert snapshot["ok"], snapshot.get("error")
+        assert [e["markdown"] for e in snapshot["payload"]["entries"]] == messages
+        assert client.call("ping")["ok"]  # subsequent frames must remain aligned
+    finally:
+        client.close()
+        admin.call("terminal.close", {"session_id": sid, "signal": "SIGTERM"})
+
+
 def run(binary, root):
     sock = root / "daemon.sock"
     ws = root / "ws.sock"
@@ -159,6 +186,7 @@ def run(binary, root):
         admin = WsClient(unix_path=ws)
         assert admin.recv_json()["listeners"] == [{"address": f"{addr}:{port}", "tls": True}]
         record = admin.call("token.issue", {"label": "wss", "scopes": "workspace:read"})["payload"]
+        test_chat_snapshot(binary, sock, root, admin, port, context)
         admin.close()
         peer = WsClient(tcp_port=port, tls=context, bearer=record["token"])
         assert peer.status == 101 and peer.recv_json()["type"] == "welcome"
