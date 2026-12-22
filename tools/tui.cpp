@@ -294,6 +294,7 @@ struct RawTtyGuard {
   int in_fd{STDIN_FILENO};
   int out_fd{STDOUT_FILENO};
   termios orig{};
+  int orig_in_flags{-1};
   bool raw_active{};
   bool alt_active{};
 
@@ -306,7 +307,9 @@ struct RawTtyGuard {
       if (tcsetattr(in_fd, TCSANOW, &raw) == 0)
         raw_active = true;
     }
-    set_nonblock(in_fd);
+    orig_in_flags = fcntl(in_fd, F_GETFL, 0);
+    if (orig_in_flags >= 0)
+      fcntl(in_fd, F_SETFL, orig_in_flags | O_NONBLOCK);
     // Enter alt screen, enable bracketed paste, clear screen
     write_all_fd(out_fd, "\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[H");
     alt_active = true;
@@ -316,9 +319,16 @@ struct RawTtyGuard {
 
   void restore() {
     if (alt_active) {
-      write_all_fd(out_fd,
-                   "\x1b[0m\x1b[?25h\x1b[?2004l\x1b[?1049l");
+      const char *term = std::getenv("TERM");
+      bool no_alt = term && std::string_view(term) == "linux";
+      write_all_fd(out_fd, no_alt
+                               ? "\x1b[0m\x1b[?25h\x1b[?2004l\x1b[?1049l\x1b[2J\x1b[H"
+                               : "\x1b[0m\x1b[?25h\x1b[?2004l\x1b[?1049l");
       alt_active = false;
+    }
+    if (orig_in_flags >= 0) {
+      fcntl(in_fd, F_SETFL, orig_in_flags);
+      orig_in_flags = -1;
     }
     if (raw_active) {
       tcsetattr(in_fd, TCSANOW, &orig);

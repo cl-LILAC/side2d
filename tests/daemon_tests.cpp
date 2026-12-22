@@ -313,6 +313,35 @@ void codec(Fixture &f) {
     check(raw_bytes.size() >= compact_bytes.size() * 5,
           "compact 160x48 frame is at least 5x smaller than raw TerminalFrame");
   }
+  {
+    std::string run_priv = f.root + "/run-priv";
+    std::string run_wide = f.root + "/run-wide";
+    std::string run_link = f.root + "/run-link";
+    std::string run_miss = f.root + "/run-missing";
+    check(mkdir(run_priv.c_str(), 0700) == 0, "mkdir run_priv");
+    check(mkdir(run_wide.c_str(), 0755) == 0, "mkdir run_wide");
+    check(chmod(run_wide.c_str(), 0755) == 0, "chmod run_wide");
+    check(symlink(run_priv.c_str(), run_link.c_str()) == 0, "symlink run_link");
+    uid_t uid = geteuid();
+    check(default_socket_for("/explicit.sock", "/xdg", run_priv, uid) ==
+              "/explicit.sock",
+          "default_socket_for prefers SIDE2_SOCKET");
+    check(default_socket_for("", "/xdg", run_priv, uid) ==
+              "/xdg/side2/side2d.sock",
+          "default_socket_for uses XDG_RUNTIME_DIR");
+    check(default_socket_for(nullptr, nullptr, run_priv, uid) ==
+              run_priv + "/side2/side2d.sock",
+          "default_socket_for falls back to private /run/user/<uid>");
+    check(default_socket_for(nullptr, "", run_wide, uid) ==
+              "/tmp/side2/side2d.sock",
+          "default_socket_for rejects non-private runtime dir");
+    check(default_socket_for(nullptr, nullptr, run_link, uid) ==
+              "/tmp/side2/side2d.sock",
+          "default_socket_for rejects symlink runtime dir");
+    check(default_socket_for(nullptr, nullptr, run_miss, uid) ==
+              "/tmp/side2/side2d.sock",
+          "default_socket_for falls back to /tmp when /run/user/<uid> missing");
+  }
 }
 
 void wire_v5(Fixture &f, const std::string &daemon_exe) {
