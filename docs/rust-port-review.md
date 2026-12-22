@@ -32,16 +32,15 @@ single-line changes at 128 columns by 35 rows, excluding initial attach.
 
 | Build | Ping p50 / p95 in µs | List p50 / p95 in µs | S2F2 bytes | Full snapshots |
 |---|---:|---:|---:|---:|
-| Archived C++ binary `a7ce46246b60` | 15.37 / 23.95 | 71.72 / 166.02 | 2,960 | 0 |
-| Deployed Rust `f14d4af` | 62.35 / 69.57 | 118.27 / 145.10 | 30,160 | 40 |
-| Reviewed Rust candidate | 13.92 / 15.51 | 54.76 / 84.93 | 2,960 | 0 |
+| Archived C++ binary `a7ce46246b60` | 11.50 / 12.36 | 56.14 / 126.97 | 2,960 | 0 |
+| Deployed Rust `f14d4af` | 62.47 / 67.25 | 104.17 / 139.54 | 30,160 | 40 |
+| Reviewed Rust `4e9cf84` | 11.84 / 12.78 | 46.19 / 48.36 | 2,960 | 0 |
 
-The measured candidate preceded the final MCP workspace and build changes.
 The archived binary reports a development revision, so its digest identifies
 the measured executable. These are local round trips through a Python client.
 They include scheduling and serialization. They do not predict mobile network
 latency. In a separate 0.9-second delayed-holder test the deployed daemon used
-0.50 CPU seconds and the candidate used 0.00–0.01 seconds at the available
+0.50 CPU seconds and an earlier candidate used 0.00–0.01 seconds at the available
 timer resolution.
 
 To repeat the comparison, pass the three binary paths in the table's order.

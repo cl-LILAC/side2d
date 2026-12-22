@@ -45,6 +45,15 @@ For a WSS-only listener, supply a PEM leaf certificate followed by its
 intermediates, and a separate, unencrypted, user-owned private key with
 mode `0600`. The service key is separate from mesh credentials. The
 certificate must cover each hostname or IP used to reach this daemon.
+Include a subject key identifier and an authority key identifier in each
+issued service certificate. A matching name and trusted issuer alone can
+still fail strict client verification. Test the leaf and each configured
+address against the same public CA file your clients use before switching.
+
+```sh
+openssl verify -CAfile ca.pem -x509_strict -purpose sslserver -verify_hostname "$DNS_NAME" chain.pem
+openssl verify -CAfile ca.pem -x509_strict -purpose sslserver -verify_ip "$IP_ADDRESS" chain.pem
+```
 
 ```sh
 side2d daemon --ws-v2-tls-listen 0.0.0.0:8787 \

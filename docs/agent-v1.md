@@ -213,6 +213,9 @@ No raw tunnel is granted by `fleet:route` alone. The agent RPC terminates on
 one trusted target and cannot be nested. Older peers remain available to
 their existing clients and do not accept agent requests.
 
-See `tests/wire_golden.cpp` for compatibility assertions, `tests/agent_api_tests.cpp`
-for the scope, watch and receipt matrix and `tests/agent_ws_test.py` for local
-and routed tests with an inert terminal fixture.
+The [wire vectors](../rust/crates/side2-proto/tests/wire_golden.rs) check
+binary compatibility. The [directory tests](../rust/crates/side2-core/tests/agent_directory.rs)
+exercise grants, session identity and replay. The [prompt tests](../rust/crates/side2-vt/tests/agent_prompts.rs)
+cover empty prompts, drafts and questions. Run all three with `make test`.
+The [WebSocket tests](../tests/agent_ws_test.py) exercise receipts, local
+and routed requests with an [inert PTY fixture](../tests/agent_pty_fixture.cpp).
