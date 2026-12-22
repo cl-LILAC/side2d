@@ -348,7 +348,7 @@ impl AgentProbeState {
             // A reattached pre-upgrade holder may also have the old
             // session-end hook latched after Nanocoder has already gone.
             let nanocoder_gone = match &self.last_agent {
-                Some(old) => old.harness == "nanocoder" && old.has_exited(),
+                Some(old) => old.harness == "nanocoder" && old.released_terminal(),
                 None => self.epoch == 0 && status.harness == "nanocoder" && status.source == "hook",
             };
             if current.pid > 0 && current.harness.is_empty() && nanocoder_gone {

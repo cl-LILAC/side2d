@@ -1619,6 +1619,7 @@ def test_nanocoder(exe: str, root: Path, held: bool):
               wait) show '╭────╮' '│ Yes, execute │' '│ No, cancel execution │' '│ Press Escape to cancel │' '╰────╯' ;;
               ask) show '╭────╮' '│ Alpha │' '│ ↑/↓ to move · Enter to select · Esc to │' '│ cancel │' '╰────╯' ;;
               ready) prompt ;;
+              pause) kill -STOP "$$"; prompt ;;
               quit) exit 0 ;;
             esac
         done
@@ -1626,7 +1627,8 @@ def test_nanocoder(exe: str, root: Path, held: bool):
         (root / "nanocoder").symlink_to(script)
         shutil.copy(script, root / "cli.js")
         sid = call("terminal.create", cwd=str(root), cols=84, rows=26,
-                   argv=["/bin/sh", "-c", "node cli.js; node nanocoder --resume short; exec /bin/cat"])["session_id"]
+                   argv=["/bin/sh", "-c", "set -m; node cli.js; node nanocoder --resume short; "
+                         "read -r resume; fg; exec /bin/cat"])["session_id"]
         stack.callback(ws.call, "terminal.close", {"session_id": sid, "signal": "SIGKILL"})
 
         def send(action):
@@ -1650,6 +1652,11 @@ def test_nanocoder(exe: str, root: Path, held: bool):
         time.sleep(.45)
         assert not call("terminal.list")["terminals"][0]["harness"]
         send("quit")
+        expect("idle")
+        # Job control can return the PTY to the shell without killing the agent.
+        send("pause")
+        expect("unknown", harness="")
+        send("resume")
         expect("idle")
         # An instantaneous reply need never draw a spinner. The hook must
         # create a distinct, bounded round even on a completely static PTY.

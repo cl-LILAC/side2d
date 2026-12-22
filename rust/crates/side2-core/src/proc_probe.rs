@@ -32,6 +32,7 @@ fn boot_time_sec() -> u64 {
 }
 
 struct TtyProc {
+    stopped: bool,
     group: libc::pid_t,
     session: libc::pid_t,
     tty: i32,
@@ -42,13 +43,14 @@ fn read_tty_proc(pid: libc::pid_t) -> Option<TtyProc> {
     let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let end = raw.rfind(')')?;
     let mut fields = raw[end + 1..].split_whitespace();
-    let _state = fields.next()?;
+    let stopped = fields.next()? == "T";
     let _parent = fields.next()?;
     let group = fields.next()?.parse().ok()?;
     let session = fields.next()?.parse().ok()?;
     let tty = fields.next()?.parse().ok()?;
     let foreground = fields.next()?.parse().ok()?;
     Some(TtyProc {
+        stopped,
         group,
         session,
         tty,
@@ -168,15 +170,22 @@ pub fn session_id_from_fd_path(harness: &str, mut target_path: &str) -> String {
 }
 
 impl ForegroundAgent {
-    /// A tool borrowing the foreground does not imply that its parent
-    /// exited. Treat unreadable /proc data as inconclusive and detect PID reuse.
-    pub fn has_exited(&self) -> bool {
+    /// Called when a different foreground job is visible. Keep a live
+    /// parent while a tool borrows the TTY. A stopped job, or control
+    /// returning to the session leader, gives the terminal back to the shell.
+    /// Treat inaccessible /proc data as inconclusive.
+    pub fn released_terminal(&self) -> bool {
         if self.pid <= 0 || self.start_time_ms == 0 {
             return false;
         }
         let start = process_start_time_ms(self.pid);
         if start != 0 {
-            return start != self.start_time_ms;
+            return start != self.start_time_ms
+                || read_tty_proc(self.pid).is_some_and(|p| {
+                    p.foreground > 0
+                        && p.group != p.foreground
+                        && (p.stopped || p.foreground == p.session)
+                });
         }
         fs::metadata(format!("/proc/{}", self.pid))
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -490,10 +499,10 @@ mod tests {
             start_time_ms: process_start_time_ms(pid),
             ..Default::default()
         };
-        assert!(!agent.has_exited());
+        assert!(!agent.released_terminal());
         agent.start_time_ms += 1;
-        assert!(agent.has_exited());
+        assert!(agent.released_terminal());
         agent.start_time_ms = 0;
-        assert!(!agent.has_exited());
+        assert!(!agent.released_terminal());
     }
 }
