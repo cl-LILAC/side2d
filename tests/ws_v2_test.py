@@ -2704,6 +2704,80 @@ def test_activity_timestamps(exe: str, root: Path):
             stop_daemon(proc)
 
 
+def test_foreground_change(exe, root, held):
+    home = root / "home"
+    old = "01a295ff-0000-7000-8000-00000000000a"
+    new = "00672b55-9c2d-43b4-84df-000000000000"
+    agy = home / ".gemini/antigravity-cli"
+    history = agy / "brain" / new / ".system_generated/logs/transcript.jsonl"
+    history.parent.mkdir(parents=True)
+    history.write_text(json.dumps({"type": "USER_INPUT", "content": "new marker"}) + "\n")
+    lock = agy / "presence" / (new + ".lock")
+    lock.parent.mkdir()
+    lock.touch()
+    (lock.parent / "other.lock").touch()
+    proc, sock, ws = start_daemon(exe, root, extra_args=["--holders"] if held else [])
+    try:
+        c = UnixWsClient(ws)
+        space = c.call("space.create", {"name": "reuse", "cwd": str(home)})["payload"]
+        # Leave the shell in charge through a temporary command, then exec an
+        # agent with two conflicting descriptors. Drop one without changing PID.
+        script = """
+import os, time
+a = open('.gemini/antigravity-cli/presence/%s.lock')
+b = open('.gemini/antigravity-cli/presence/other.lock')
+while not os.path.exists('resolve'):
+    time.sleep(.02)
+b.close()
+time.sleep(20)
+""" % new
+        cmd = 'while ! test -f go; do sleep .04; done; exec -a agy "$1" -c "$2"'
+        sid = c.call("terminal.create", {
+            "cwd": str(home), "cols": 60, "rows": 8,
+            "argv": ["/bin/bash", "--norc", "-c", cmd, "shell", sys.executable, script],
+        })["payload"]["session_id"]
+        assert c.call("tab.create", {"space_id": space["space_id"], "title": "reuse",
+                                     "session_id": sid})["ok"]
+
+        def report(harness, external, state):
+            subprocess.run([exe, "ctl", "--socket", sock, "report-agent", sid,
+                            "--source", "hook", "--harness", harness,
+                            "--external-id", external, "--state", state],
+                           check=True, timeout=4, capture_output=True)
+
+        def expect(harness, external, state=None):
+            deadline = time.monotonic() + 4
+            while True:
+                agent = next(a for a in c.call("agent.list")["payload"]["agents"]
+                             if a["session_id"] == sid)
+                keep = c.call("workspace.get")["payload"]["tabs"][0]["nodes"][0]["keep"]
+                if all((a["harness"], a["external_session_id"]) == (harness, external)
+                       for a in (agent, keep)) and (state is None or agent["agent_state"] == state):
+                    return
+                assert time.monotonic() < deadline, (agent, keep)
+                time.sleep(.05)
+
+        report("codex", old, "working")
+        time.sleep(.45)
+        expect("codex", old, "working")
+        (home / "go").touch()
+        expect("agy", "", "unknown")
+        report("codex", old, "idle")
+        expect("agy", "", "unknown")
+        assert not c.call("transcript.subscribe", {"session_id": sid})["ok"]
+        (home / "resolve").touch()
+        expect("agy", new)
+        sub = c.call("transcript.subscribe", {"session_id": sid})
+        assert [e["markdown"] for e in sub["payload"]["entries"]] == ["new marker"], sub
+        report("agy", new, "idle")
+        report("codex", old, "working")
+        expect("agy", new, "idle")
+        c.call("terminal.close", {"session_id": sid, "signal": "SIGTERM"})
+        c.close()
+    finally:
+        stop_daemon(proc)
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: ws_v2_test.py <path/to/side2d>", file=sys.stderr)
@@ -2711,6 +2785,8 @@ def main():
     exe = sys.argv[1]
     root = Path(tempfile.mkdtemp(prefix="side2-wsv2-"))
     try:
+        for held in (False, True):
+            test_foreground_change(exe, root / f"change-{held}", held)
         test_gateway_capacity(exe, root / "capacity")
         test_holder_progress(exe, root / "holder")
         proc, sock, ws_sock = start_daemon(exe, root / "main")

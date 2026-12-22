@@ -546,6 +546,7 @@ pub struct AgentStatusTracker {
     external_session_id: String,
     explicit_report: Option<AgentReport>,
     hook_report: Option<AgentReport>,
+    registered: bool,
     screen_state: AgentState,
     screen_source: String,
     screen_detail: String,
@@ -564,6 +565,7 @@ impl AgentStatusTracker {
             external_session_id: String::new(),
             explicit_report: None,
             hook_report: None,
+            registered: false,
             screen_state: AgentState::Unknown,
             screen_source: String::new(),
             screen_detail: String::new(),
@@ -583,11 +585,13 @@ impl AgentStatusTracker {
     }
 
     pub fn set_identity(&mut self, harness: &str, ext_id: &str) {
-        if !harness.is_empty() {
-            self.harness = harness.to_string();
-        }
-        if !ext_id.is_empty() {
-            self.external_session_id = ext_id.to_string();
+        if self.harness != harness || self.external_session_id != ext_id {
+            let alive = self.alive;
+            *self = Self::new(self.sid);
+            self.alive = alive;
+            self.harness = harness.to_owned();
+            self.external_session_id = ext_id.to_owned();
+            self.registered = true;
         }
         self.recompute();
     }
@@ -600,6 +604,9 @@ impl AgentStatusTracker {
     pub fn apply_report(&mut self, mut r: AgentReport) {
         let is_hook = r.source.eq_ignore_ascii_case("hook");
         if is_hook {
+            if self.registered && !r.harness.is_empty() && r.harness != self.harness {
+                return;
+            }
             if let Some(prev) = &self.hook_report {
                 if r.seq > 0 && prev.seq > 0 && r.seq < prev.seq {
                     return;
