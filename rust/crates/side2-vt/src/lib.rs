@@ -3,9 +3,11 @@
 
 pub mod agent_status;
 pub mod pty;
+mod screen;
 
 pub use agent_status::*;
 pub use pty::{steady_now_ms, wall_now_ms, Terminal, SYNC_HOLD_TIMEOUT_MS};
+pub use screen::TerminalScreen;
 
 use std::ffi::c_void;
 use std::ptr::NonNull;

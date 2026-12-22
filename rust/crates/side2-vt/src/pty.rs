@@ -1,8 +1,8 @@
 //! Full PTY-backed `Terminal` integrating `libghostty-vt`, OSC 7501/133/9/BEL,
-//! semantic command block anchors, scrollback history, 32-frame delta ring,
+//! semantic command block anchors, scrollback history, 32-generation replay,
 //! render hold timeout (350ms), and `AgentStatusTracker`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::{c_void, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
@@ -10,13 +10,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use side2_proto::{
     valid_utf8, AgentReport, AgentState, AgentStatusUpdate, CommandBlockInfo, DaemonId, Generation,
-    Problem, Row, ScrollbackRows, SessionId, SignalKind, TerminalBlocks, TerminalCreate,
+    Problem, ScrollbackRows, SessionId, SignalKind, TerminalBlocks, TerminalCreate,
     TerminalFrame, TerminalKeyEvent, TerminalResize, TerminalScrollbackRead, TerminalSignal,
     TerminalSummary,
 };
 
 use crate::agent_status::{AgentStatusTracker, Osc7501Scanner};
-use crate::{VtAnchor, VtCallbacks, VtTerminal};
+use crate::{TerminalScreen, VtAnchor, VtCallbacks, VtTerminal};
 
 pub const SYNC_HOLD_TIMEOUT_MS: u64 = 350;
 
@@ -161,8 +161,7 @@ extern "C" fn cb_render_hold(ctx: *mut c_void, held: bool) {
 pub struct Terminal {
     vt: VtTerminal,
     sink: Box<CallbackSink>,
-    screen: TerminalFrame,
-    ring: VecDeque<TerminalFrame>,
+    screen: TerminalScreen,
     osc7501: Osc7501Scanner,
     agent_status: AgentStatusTracker,
     commands: VecDeque<CommandBlock>,
@@ -337,17 +336,7 @@ impl Terminal {
         let mut term = Self {
             vt,
             sink,
-            screen: TerminalFrame {
-                session_id: id,
-                generation: Generation(0),
-                is_full_snapshot: true,
-                cols: args.cols,
-                rows: args.rows,
-                active_screen: 0,
-                cursor: Default::default(),
-                changed: Vec::new(),
-            },
-            ring: VecDeque::new(),
+            screen: TerminalScreen::new(id, args.cols, args.rows),
             osc7501: Osc7501Scanner::default(),
             agent_status,
             commands: VecDeque::new(),
@@ -482,8 +471,8 @@ impl Terminal {
 
         let need_full = force
             || self.summary.generation.0 == 0
-            || self.screen.cols != self.summary.cols
-            || self.screen.rows != self.summary.rows;
+            || self.screen.current().cols != self.summary.cols
+            || self.screen.current().rows != self.summary.rows;
 
         let (meta, changed) = self.vt.capture_raw(need_full)?;
         let cursor = side2_proto::Cursor {
@@ -493,7 +482,7 @@ impl Terminal {
             style: meta.cursor_style,
         };
         if meta.dirty == 0
-            && cursor == self.screen.cursor
+            && cursor == self.screen.current().cursor
             && self.sink.signals.is_empty()
             && self.summary.generation.0 != 0
             && !need_full
@@ -514,65 +503,20 @@ impl Terminal {
             changed,
         };
 
-        if self.screen.changed.len() != self.summary.rows as usize {
-            self.screen.changed.resize_with(self.summary.rows as usize, || Row {
-                y: 0,
-                cells: Vec::new(),
-            });
-        }
-        self.screen.generation = delta.generation;
-        self.screen.is_full_snapshot = true;
-        self.screen.cols = delta.cols;
-        self.screen.rows = delta.rows;
-        self.screen.active_screen = delta.active_screen;
-        self.screen.cursor = delta.cursor;
-        for row in &delta.changed {
-            if (row.y as usize) < self.screen.changed.len() {
-                self.screen.changed[row.y as usize] = row.clone();
-            }
-        }
-
-        self.agent_status.observe_frame(&self.screen);
+        self.screen.apply(delta.clone());
+        self.agent_status.observe_frame(self.screen.current());
         if self.agent_status.status().state != AgentState::Idle {
             self.submitted_agent_message = false;
-        }
-        self.ring.push_back(delta.clone());
-        if self.ring.len() > 32 {
-            self.ring.pop_front();
         }
         Ok(Some(delta))
     }
 
     pub fn attach(&self, seen: Generation) -> TerminalFrame {
-        let front_gen = self.ring.front().map(|f| f.generation.0).unwrap_or(0);
-        if seen.0 == 0 || seen > self.summary.generation || seen.0 + 1 < front_gen {
-            return self.screen.clone();
-        }
-        let mut latest: BTreeMap<u32, &Row> = BTreeMap::new();
-        for d in &self.ring {
-            if d.generation > seen {
-                if d.is_full_snapshot {
-                    return self.screen.clone();
-                }
-                for row in &d.changed {
-                    latest.insert(row.y, row);
-                }
-            }
-        }
-        TerminalFrame {
-            session_id: self.summary.session_id,
-            generation: self.summary.generation,
-            is_full_snapshot: false,
-            cols: self.summary.cols,
-            rows: self.summary.rows,
-            active_screen: self.screen.active_screen,
-            cursor: self.screen.cursor,
-            changed: latest.into_values().cloned().collect(),
-        }
+        self.screen.attach(seen)
     }
 
     pub fn current_screen(&self) -> &TerminalFrame {
-        &self.screen
+        self.screen.current()
     }
 
     pub fn take_signals(&mut self) -> Vec<TerminalSignal> {
@@ -823,7 +767,7 @@ impl Terminal {
             || (!status.external_session_id.is_empty()
                 && status.external_session_id != req.external_session_id)
             || !self.vt.bracketed_paste_enabled()
-            || !crate::empty_agent_prompt(&self.screen, &req.harness, true)
+            || !crate::empty_agent_prompt(self.screen.current(), &req.harness, true)
         {
             return Err(refuse());
         }
