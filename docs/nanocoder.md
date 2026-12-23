@@ -85,6 +85,47 @@ that the installer supplies for clients with per-call timeout support.
 Interrupting Nanocoder can leave a card briefly visible. A resolved card
 alone cannot prove that the model received the answer.
 
+## Read saved chat in SIDE2 Remote
+
+On a host with the official npm package and Node 22 or later, install the
+optional launcher as the user running SIDE2. Use the absolute path to the
+original npm executable. For example, from the SIDE2 source tree run
+
+```sh
+tools/install-nanocoder-chat.sh /usr/bin/nanocoder /usr/bin/node
+```
+
+The launcher lives at `~/.local/bin/nanocoder`. The installer refuses to
+replace an existing program. Set `SIDE2_NANOCODER_PREFIX` to a separate
+absolute prefix if needed. Put its `bin` directory first on the daemon's
+PATH. Start a fresh Nanocoder terminal and select **Chat** in SIDE2 Remote.
+Use **Term** to type, approve tools or run `/resume`. A previously running
+process needs a fresh launch to load the observer.
+
+Chat shows the active conversation as Nanocoder saves it. The default save
+interval in 1.32.0 is 30 seconds. Unsaved changes can lag or remain absent
+when saving is disabled. A cleared session resets the view. A resumed
+session can show earlier turns. This view does not list archived sessions.
+It requires a compatible CLI, a private Linux `XDG_RUNTIME_DIR` shared with
+the daemon and the user's existing transcript read permission.
+
+The launcher imports an observer only inside a SIDE2 terminal. It checks
+the CLI's in-process conversation UUID and initialized session directory.
+It reads an owner-held, regular JSON file up to 16 MiB. It publishes only
+the recent conversation text and tool names and status in an owner-only
+runtime file under `side2-nanocoder/`. It skips system messages, reasoning,
+images, raw tool arguments and tool results. Text you type or the assistant
+repeats can still contain sensitive content. The window is limited to 480
+rows and 480 KiB. Long messages are clipped. The daemon identifies the
+foreground process by PID and start time. It never searches the project
+directory or selects a conversation by modification time.
+
+Set `SIDE2_NANOCODER_CHAT=0` before starting the CLI to opt out. You can
+also run the original npm executable directly. To uninstall, remove only
+the launcher's symlink and its two generated files under
+`~/.local/lib/side2/nanocoder/` (or the selected prefix). The npm package,
+provider settings and saved sessions remain in place.
+
 ## Boundaries
 
 Use Term for input. The [agent API](agent-v1.md) can observe activity and
@@ -93,8 +134,8 @@ indicator never authorize input. Nanocoder 1.32.0 has no reliable
 turn-finished hook. An observed round ending can mean success, cancellation
 or an error. The outcome remains unset.
 
-Chat, managed launch profiles and automatic conversation resume are
-unavailable for Nanocoder. Its hook session key can differ from the saved
+Managed launch profiles and automatic conversation resume are unavailable
+for Nanocoder. Its hook session key can differ from the saved
 conversation ID, and switching conversations need not replace the process.
 A live PTY holder can survive a daemon restart independently of conversation
 recovery. Existing profile lists need no changes.

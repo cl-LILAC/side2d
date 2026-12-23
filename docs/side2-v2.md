@@ -245,6 +245,13 @@ resolution. To answer a prompt, verify the rendered host, session, prompt_id,
 prompt_epoch and option again. Use -1 to cancel. Keep the same request_id
 when explicitly retrying the same choice. A prompt can be resolved elsewhere.
 
+For [Nanocoder](nanocoder.md), subscribe by `session_id` to the foreground
+process with `transcript:read` and, for a routed session, `fleet:route`.
+The optional launcher publishes saved conversation snapshots. Accept a
+new epoch and replace the previous entries on `reset`, even when the
+new list is empty. Do not cache the runtime path or infer a recovery ID.
+Keep input in the terminal. The chat stream is read-only.
+
 ## Uploading an image to a running shell
 
 Check for `image_upload` in the welcome capabilities. A request on the existing

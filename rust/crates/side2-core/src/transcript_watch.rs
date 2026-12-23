@@ -7,6 +7,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -91,6 +92,63 @@ fn inside(path: &Path, root: &Path) -> bool {
     path != root && path.starts_with(root)
 }
 
+// Nanocoder rewrites JSON snapshots. The launcher projects only the current
+// conversation into a private, process-specific JSONL stream. Never add the
+// session store (or a configurable project directory) to the read allowlist.
+fn nanocoder_root() -> Option<PathBuf> {
+    fn private(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0
+        })
+    }
+    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    if !runtime.is_absolute() || !private(&runtime) {
+        return None;
+    }
+    let root = fs::canonicalize(runtime).ok()?.join("side2-nanocoder");
+    private(&root).then_some(root)
+}
+
+fn projection_root(path: &Path) -> Option<PathBuf> {
+    let dir = path.parent()?;
+    if !dir.ends_with("side2-nanocoder") {
+        return None;
+    }
+    let root = nanocoder_root().filter(|root| root == dir)?;
+    let name = path.file_name()?.to_str()?;
+    let (pid, ticks) = name.strip_suffix(".jsonl")?.split_once('-')?;
+    let pid = pid.parse::<i32>().ok()?;
+    let ticks = ticks.parse::<u64>().ok()?;
+    if pid <= 0
+        || ticks == 0
+        || name != format!("{pid}-{ticks}.jsonl")
+        || crate::proc_probe::process_start_ticks(pid)? != ticks
+    {
+        return None;
+    }
+    Some(root)
+}
+
+/// Called only with a PID discovered from the live terminal's foreground
+/// group. Keep this ephemeral binding separate from the agent recovery ID.
+pub fn nanocoder_transcript(pid: i32, start_ms: u64) -> Option<TranscriptMatch> {
+    let ticks = crate::proc_probe::process_start_ticks(pid)?;
+    if pid <= 0 || start_ms == 0 || crate::proc_probe::process_start_time_ms(pid) != start_ms {
+        return None;
+    }
+    let root = nanocoder_root()?;
+    let path = root.join(format!("{pid}-{ticks}.jsonl"));
+    let _file = open_transcript_pinned(&root, &path).ok()?;
+    Some(TranscriptMatch {
+        path: TranscriptPath {
+            path: path.to_str()?.to_owned(),
+            harness: "nanocoder".into(),
+            external_session_id: String::new(),
+        },
+        timestamp_ms: None,
+    })
+}
+
 pub fn canonicalize_transcript_path(raw_path: &str) -> Result<(PathBuf, PathBuf), Problem> {
     let home = daemon_home()?;
     if raw_path.is_empty() || raw_path.contains('\0') {
@@ -101,6 +159,9 @@ pub fn canonicalize_transcript_path(raw_path: &str) -> Result<(PathBuf, PathBuf)
         return Err(Problem::invalid("invalid transcript path"));
     }
     let real = weakly_canonical(p);
+    if let Some(root) = projection_root(&real) {
+        return Ok((root, real));
+    }
     if !(inside(&real, &home.join(CLAUDE_ROOT))
         || inside(&real, &home.join(CODEX_ROOT))
         || inside(&real, &home.join(AGY_ROOT)))
@@ -195,6 +256,17 @@ fn open_transcript_pinned(home: &Path, real: &Path) -> Result<OpenedTranscript, 
     }
     if (info.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err(Problem::invalid("expected regular transcript file"));
+    }
+    // For a projection the allowlisted root is the immediate parent,
+    // unlike a transcript below HOME. Check the opened file, not its path.
+    if home == parent
+        && home.ends_with("side2-nanocoder")
+        && (info.st_uid != unsafe { libc::geteuid() }
+            || info.st_mode & 0o077 != 0
+            || info.st_nlink != 1
+            || info.st_size > 512 * 1024)
+    {
+        return Err(Problem::invalid("expected a private Nanocoder snapshot"));
     }
     Ok(OpenedTranscript { fd, info })
 }
@@ -297,8 +369,8 @@ fn read_incremental(
 }
 
 pub fn tail_transcript(req: &TranscriptTail) -> Result<TranscriptChunk, Problem> {
-    let home = daemon_home()?;
-    let (_, file) = open_transcript_or_history(&home, Path::new(&req.path), false)?;
+    let (root, path) = canonicalize_transcript_path(&req.path)?;
+    let file = open_transcript_pinned(&root, &path)?;
     let limit = req.max_bytes.clamp(1, 1_048_576) as u64;
     let file_size = file.info.st_size.max(0) as u64;
     let truncated = req.offset > file_size;
@@ -1159,7 +1231,12 @@ impl TranscriptWatcher {
                     for dir in dirs {
                         let candidate = Path::new(&dir).join(name).to_string_lossy().into_owned();
                         if let Some(subs) = self.path_subs.get_mut(&candidate) {
-                            if unlinked {
+                            // Atomic snapshots can replace each other twice
+                            // before drain and reuse the original inode.
+                            if unlinked
+                                || (ev.mask & libc::IN_MOVED_TO != 0
+                                    && Path::new(&dir).ends_with("side2-nanocoder"))
+                            {
                                 for sub in subs.values_mut() {
                                     if sub.has_identity {
                                         sub.saw_missing = true;
@@ -1235,7 +1312,26 @@ impl TranscriptWatcher {
                 self.pending_dirty.remove(&canonical);
                 continue;
             }
-            match open_transcript_pinned(&home, Path::new(&canonical)) {
+            let path = Path::new(&canonical);
+            let root = if path
+                .parent()
+                .is_some_and(|dir| dir.ends_with("side2-nanocoder"))
+            {
+                // Recheck the allowlist on every atomic replacement even
+                // when XDG_RUNTIME_DIR happens to be under HOME.
+                let Ok((root, checked)) = canonicalize_transcript_path(&canonical) else {
+                    self.pending_dirty.remove(&canonical);
+                    continue;
+                };
+                if checked != path {
+                    self.pending_dirty.remove(&canonical);
+                    continue;
+                }
+                Some(root)
+            } else {
+                None
+            };
+            match open_transcript_pinned(root.as_deref().unwrap_or(&home), path) {
                 Ok(file) => {
                     let size = file.info.st_size.max(0) as u64;
                     frontiers.push(Frontier {

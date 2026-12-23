@@ -1,4 +1,4 @@
-//! Incremental transcript reconciler for Claude Code, OpenAI Codex, and Antigravity (`agy`).
+//! Incremental transcript reconciler for Claude Code, OpenAI Codex, Antigravity and Nanocoder.
 //! Exact JSON contract parity with `daemon/transcript_parser.{hpp,cpp}`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -729,6 +729,23 @@ impl TranscriptStream {
         None
     }
 
+    fn parse_nanocoder(&mut self, obj: &Value) {
+        let field = |k: &str| obj.get(k).and_then(Value::as_str).unwrap_or_default();
+        match field("role") {
+            "meta" => self.meta.history_truncated |= obj["truncated"] == true,
+            role @ ("user" | "assistant") => {
+                self.push_text(role, field("text"), Vec::new(), "", "complete");
+            }
+            "call" if !field("name").is_empty() && !field("id").is_empty() => {
+                self.push_tool(field("name"), &Value::Null, field("id"));
+            }
+            "tool" if self.by_call.contains_key(field("id")) => {
+                self.apply_tool_result(field("id"), "", obj["failed"] == true, None, Vec::new());
+            }
+            _ => {}
+        }
+    }
+
     fn parse_claude(&mut self, obj: &Value) {
         if let Some(cwd) = obj.get("cwd").and_then(|v| v.as_str()) {
             if !cwd.is_empty() {
@@ -1285,6 +1302,7 @@ impl TranscriptStream {
             "claude" => self.parse_claude(&obj),
             "codex" => self.parse_codex(&obj),
             "agy" => self.parse_agy(&obj),
+            "nanocoder" => self.parse_nanocoder(&obj),
             _ => {}
         }
         self.cur_timestamp.clear();

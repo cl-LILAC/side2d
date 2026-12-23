@@ -58,22 +58,22 @@ fn read_tty_proc(pid: libc::pid_t) -> Option<TtyProc> {
     })
 }
 
-fn process_start_time_ms(pid: libc::pid_t) -> u64 {
+pub(crate) fn process_start_ticks(pid: libc::pid_t) -> Option<u64> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    raw[raw.rfind(')')? + 1..]
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+pub(crate) fn process_start_time_ms(pid: libc::pid_t) -> u64 {
     let btime = boot_time_sec();
     let clk = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     if btime == 0 || clk <= 0 {
         return 0;
     }
-    let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return 0;
-    };
-    let Some(end) = raw.rfind(')') else {
-        return 0;
-    };
-    let Some(tok) = raw[end + 1..].split_whitespace().nth(19) else {
-        return 0;
-    };
-    let Ok(ticks) = tok.parse::<u64>() else {
+    let Some(ticks) = process_start_ticks(pid) else {
         return 0;
     };
     btime
@@ -231,7 +231,12 @@ fn nanocoder_process(pid: libc::pid_t, args: &[&str]) -> bool {
     if name(args[0], "nanocoder") {
         return fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|p| p.ends_with("nanocoder"));
     }
-    let Some(script) = args.get(1) else {
+    // Only skip the optional observer's single Node flag. Still verify
+    // both the runtime executable and the actual npm entry point below.
+    let observer = args.get(1).is_some_and(|flag| {
+        flag.starts_with("--import=/") && flag.ends_with("/nanocoder-chat.mjs")
+    });
+    let Some(script) = args.get(if observer { 2 } else { 1 }) else {
         return false;
     };
     if !["node", "nodejs", "bun"].iter().any(|n| name(args[0], n))

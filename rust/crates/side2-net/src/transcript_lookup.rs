@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use side2_core::{
-    enforce_resource, find_transcript_until, workspace_path, CodexOrigin, TranscriptMatch,
+    enforce_resource, find_transcript_until, nanocoder_transcript, workspace_path, CodexOrigin,
+    TranscriptMatch,
 };
 use side2_proto::{
     ErrorResponse, Message, PaneKind, Problem, RequestId, SessionId, TranscriptFind, TranscriptPath,
@@ -39,6 +40,7 @@ struct Identity {
     external: String,
     cwd: String,
     start: u64,
+    nano_pid: i32,
 }
 
 struct Waiting {
@@ -56,6 +58,7 @@ struct Job {
     observed_cwd: String,
     earliest_ms: u64,
     origin: Option<CodexOrigin>,
+    nanocoder: Option<(i32, u64)>,
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
 }
@@ -65,6 +68,9 @@ impl Job {
         let expired = || self.cancelled.load(Ordering::Relaxed) || Instant::now() >= self.deadline;
         if expired() {
             return Err(Problem::io("transcript lookup timed out"));
+        }
+        if let Some((pid, start)) = self.nanocoder {
+            return Ok(nanocoder_transcript(pid, start).unwrap_or_default());
         }
         let mut matched =
             find_transcript_until(&self.query, self.earliest_ms, self.origin.as_ref(), expired);
@@ -143,7 +149,12 @@ impl DaemonServer {
             harness: status.harness,
             external: status.external_session_id,
             cwd: cwd.clone(),
-            start: if probe.process.harness == "codex" {
+            nano_pid: if probe.process.harness == "nanocoder" && !probe.process.ambiguous {
+                probe.process.pid
+            } else {
+                0
+            },
+            start: if matches!(probe.process.harness.as_str(), "codex" | "nanocoder") {
                 probe.process.start_time_ms
             } else {
                 0
@@ -272,7 +283,22 @@ impl DaemonServer {
         let mut bind = false;
         let mut observed_cwd = String::new();
         let mut origin = None;
+        let mut nanocoder = None;
         if let Some(current) = &identity {
+            if current.harness == "nanocoder" || query.harness == "nanocoder" {
+                // No directory fallback, caller-provided conversation ID, or
+                // recovery record may select a Nanocoder chat.
+                if !current.alive
+                    || current.nano_pid <= 0
+                    || current.start == 0
+                    || current.harness != "nanocoder"
+                    || (!query.harness.is_empty() && query.harness != "nanocoder")
+                    || !query.external_session_id.is_empty()
+                {
+                    return Err(Problem::missing("no active Nanocoder conversation"));
+                }
+                nanocoder = Some((current.nano_pid, current.start));
+            }
             if let Some(p) = self.probes.get(&sid).filter(|p| p.epoch != 0) {
                 // A directory match alone cannot identify a replacement agent.
                 if (!query.harness.is_empty() && query.harness != current.harness)
@@ -291,7 +317,7 @@ impl DaemonServer {
             if query.external_session_id.is_empty() && query.harness == current.harness {
                 query.external_session_id.clone_from(&current.external);
             }
-            let guess = query.external_session_id.is_empty();
+            let guess = nanocoder.is_none() && query.external_session_id.is_empty();
             observed_cwd.clone_from(&current.cwd);
             if guess {
                 if query.cwd.is_empty() {
@@ -333,7 +359,8 @@ impl DaemonServer {
                     });
                 }
             }
-            bind = !matches!(client, LookupClient::Web(_))
+            bind = nanocoder.is_none()
+                && !matches!(client, LookupClient::Web(_))
                 && current.alive
                 && current.external.is_empty()
                 && (current.harness.is_empty() || current.harness == query.harness)
@@ -342,9 +369,10 @@ impl DaemonServer {
         let id = self.lookups.next;
         self.lookups.next = id.wrapping_add(1);
         let cancelled = Arc::new(AtomicBool::new(false));
-        let guess = query.external_session_id.is_empty();
+        let guess = nanocoder.is_none() && query.external_session_id.is_empty();
         let job = Job {
             id,
+            nanocoder,
             query,
             observed_cwd,
             earliest_ms,
@@ -382,6 +410,7 @@ impl DaemonServer {
             || before.created != now.created
             || before.alive != now.alive
             || before.start != now.start
+            || before.nano_pid != now.nano_pid
             || (wait.guess && before.cwd != now.cwd)
             || (before.harness != now.harness && path.harness != now.harness)
             || (before.external != now.external && path.external_session_id != now.external)
