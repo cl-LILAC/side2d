@@ -304,26 +304,49 @@ def fixture_holder_pidfd(root: Path, sid: str):
     raise AssertionError("test holder not found")
 
 
+def track_fixture_holder(stack: ExitStack, root: Path, sid: str):
+    """Retire only this fixture's detached process, including on assertion failure."""
+    pidfd = fixture_holder_pidfd(root, sid)
+    stack.callback(os.close, pidfd)
+
+    @stack.callback
+    def finish():
+        poll = select.poll()
+        poll.register(pidfd, select.POLLIN)
+        # A holder deliberately survives a gateway exit. Do not abandon it
+        # when the temporary state and its only control socket are removed.
+        if poll.poll(100):
+            return
+        try:
+            signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        if not poll.poll(3000):
+            raise AssertionError("fixture holder did not stop")
+
+    return pidfd
+
+
+def close_fixture_terminal(client, sid, signum="SIGKILL"):
+    # Closing a running terminal signals its process. Closing the exited
+    # terminal releases its retained scrollback and detached holder.
+    stopped = client.call("terminal.close", {"session_id": sid, "signal": signum})
+    assert stopped["ok"], stopped
+    client.wait_event(lambda e: e["event"] == "terminal.exited" and e["payload"]["session_id"] == sid)
+    removed = client.call("terminal.close", {"session_id": sid})
+    assert removed["ok"], removed
+
+
 def test_holder_progress(exe: str, root: Path):
     """A slow detached holder must not pause the gateway or unrelated PTYs."""
-    import signal
     proc, _, ws = start_daemon(exe, root, extra_args=["--holders"])
     with ExitStack() as cleanup:
         cleanup.callback(stop_daemon, proc)
         c = cleanup.enter_context(closing(UnixWsClient(ws)))
         c.recv_json()
         sid = c.call("terminal.create", dict(cwd=str(root), argv=["/bin/cat"]))["payload"]["session_id"]
-        pidfd = fixture_holder_pidfd(root, sid)
-        cleanup.callback(os.close, pidfd)
-
-        def finish():
-            try:
-                signal.pidfd_send_signal(pidfd, signal.SIGCONT)
-                signal.pidfd_send_signal(pidfd, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-
-        cleanup.callback(finish)
+        pidfd = track_fixture_holder(cleanup, root, sid)
         for operation, args in (("terminal.scrollback", {}),
                                 ("terminal.resize", {"cols": 72, "rows": 24}),
                                 ("terminal.attach", {"cols": 75, "rows": 20})):
@@ -361,9 +384,7 @@ def test_holder_progress(exe: str, root: Path):
             signal.pidfd_send_signal(pidfd, signal.SIGCONT)
         assert c.call("terminal.scrollback", dict(session_id=sid))["ok"]
         assert not c.binary_frames
-        assert c.call("terminal.close", dict(session_id=sid, signal=0))["ok"]
-        c.wait_event(lambda e: e["event"] == "terminal.exited" and e["payload"]["session_id"] == sid)
-        assert c.call("terminal.close", dict(session_id=sid))["ok"]
+        close_fixture_terminal(c, sid, signum=0)
 
 
 def test_mesh_progress(exe: str, root: Path):
@@ -1629,7 +1650,9 @@ def test_nanocoder(exe: str, root: Path, held: bool):
         sid = call("terminal.create", cwd=str(root), cols=84, rows=26,
                    argv=["/bin/sh", "-c", "set -m; node cli.js; node nanocoder --resume short; "
                          "read -r resume; fg; exec /bin/cat"])["session_id"]
-        stack.callback(ws.call, "terminal.close", {"session_id": sid, "signal": "SIGKILL"})
+        if held:
+            track_fixture_holder(stack, root, sid)
+        stack.callback(close_fixture_terminal, ws, sid)
 
         def send(action):
             call("terminal.input", session_id=sid, data=action + "\n")
@@ -2675,10 +2698,9 @@ def test_prompt_v2(exe: str, root: Path):
 
 def test_activity_timestamps(exe: str, root: Path):
     proc, sock, ws_sock = start_daemon(exe, root, extra_args=["--holders"])
-    c = None
-    c2 = None
-    try:
-        c = UnixWsClient(ws_sock, protocol="side2.v2")
+    with ExitStack() as stack:
+        stack.callback(stop_daemon, proc)
+        c = stack.enter_context(closing(UnixWsClient(ws_sock, protocol="side2.v2")))
         assert c.status == 101
         _ = c.recv_json()  # welcome
 
@@ -2704,6 +2726,7 @@ def test_activity_timestamps(exe: str, root: Path):
         )
         assert tc["ok"] is True, tc
         sid = tc["payload"]["session_id"]
+        track_fixture_holder(stack, root, sid)
         created_at = tc["payload"].get("created_at_ms")
         last_act = tc["payload"].get("last_activity_ms")
         assert isinstance(created_at, int) and created_at >= before_ms, tc
@@ -2722,13 +2745,11 @@ def test_activity_timestamps(exe: str, root: Path):
         assert row.get("created_at_ms") == created_at, row
         assert row.get("last_activity_ms", 0) >= created_at, row
 
-        c2 = UnixWsClient(ws_sock, protocol="side2.v2")
-        w2 = c2.recv_json()
-        wrow = next(t for t in w2["terminals"] if t["session_id"] == sid)
-        assert wrow.get("created_at_ms") == created_at, wrow
-        assert wrow.get("last_activity_ms", 0) >= created_at, wrow
-        c2.close()
-        c2 = None
+        with closing(UnixWsClient(ws_sock, protocol="side2.v2")) as c2:
+            w2 = c2.recv_json()
+            wrow = next(t for t in w2["terminals"] if t["session_id"] == sid)
+            assert wrow.get("created_at_ms") == created_at, wrow
+            assert wrow.get("last_activity_ms", 0) >= created_at, wrow
 
         # User input + PTY output advances last_activity_ms while keeping created_at_ms fixed
         prev_act = row["last_activity_ms"]
@@ -2785,30 +2806,16 @@ def test_activity_timestamps(exe: str, root: Path):
 
         # Restart daemon and confirm persisted timestamps survive holder re-adoption
         c.close()
-        c = None
         stop_daemon(proc)
-        proc = None
         proc, sock, ws_sock = start_daemon(exe, root, extra_args=["--holders"])
-        c = UnixWsClient(ws_sock, protocol="side2.v2")
+        stack.callback(stop_daemon, proc)
+        c = stack.enter_context(closing(UnixWsClient(ws_sock, protocol="side2.v2")))
         w3 = c.recv_json()
         wrow3 = next(t for t in w3["terminals"] if t["session_id"] == sid)
         assert wrow3.get("created_at_ms") == created_at, (created_at, wrow3)
         assert wrow3.get("last_activity_ms", 0) >= persisted_act, (persisted_act, wrow3)
 
-        # Clean up holder
-        assert c.call("terminal.close", {"session_id": sid, "signal": "SIGKILL"})["ok"]
-        c.wait_event(
-            lambda e: e["event"] == "terminal.exited"
-            and e["payload"].get("session_id") == sid
-        )
-        assert c.call("terminal.close", {"session_id": sid})["ok"]
-    finally:
-        if c2 is not None:
-            c2.close()
-        if c is not None:
-            c.close()
-        if proc is not None:
-            stop_daemon(proc)
+        close_fixture_terminal(c, sid)
 
 
 def test_foreground_change(exe, root, held):
@@ -2824,8 +2831,9 @@ def test_foreground_change(exe, root, held):
     lock.touch()
     (lock.parent / "other.lock").touch()
     proc, sock, ws = start_daemon(exe, root, extra_args=["--holders"] if held else [])
-    try:
-        c = UnixWsClient(ws)
+    with ExitStack() as stack:
+        stack.callback(stop_daemon, proc)
+        c = stack.enter_context(closing(UnixWsClient(ws)))
         space = c.call("space.create", {"name": "reuse", "cwd": str(home)})["payload"]
         # Leave the shell in charge through a temporary command, then exec an
         # agent with two conflicting descriptors. Drop one without changing PID.
@@ -2843,6 +2851,9 @@ time.sleep(20)
             "cwd": str(home), "cols": 60, "rows": 8,
             "argv": ["/bin/bash", "--norc", "-c", cmd, "shell", sys.executable, script],
         })["payload"]["session_id"]
+        if held:
+            track_fixture_holder(stack, root, sid)
+        stack.callback(close_fixture_terminal, c, sid)
         assert c.call("tab.create", {"space_id": space["space_id"], "title": "reuse",
                                      "session_id": sid})["ok"]
 
@@ -2879,10 +2890,6 @@ time.sleep(20)
         report("agy", new, "idle")
         report("codex", old, "working")
         expect("agy", new, "idle")
-        c.call("terminal.close", {"session_id": sid, "signal": "SIGTERM"})
-        c.close()
-    finally:
-        stop_daemon(proc)
 
 
 def main():
