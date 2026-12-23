@@ -938,6 +938,267 @@ def test_7_optional_store_isolation(exe: Path):
     print("  [PASS] Test 7: local sessions available, failed stores disabled until repair")
 
 
+def test_8_kept_shells_and_missing_id_panes_recover(exe: Path, ctl: Path):
+    """Plain kept shells and shells whose agent ID was never discovered both recover as live shells."""
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="s2r-sh-") as td:
+        root = Path(td)
+        cwd1 = root / "proj_plain"
+        cwd2 = root / "proj_missing_id"
+        cwd1.mkdir()
+        cwd2.mkdir()
+        proc, sock, ws_sock, state = start_daemon(
+            exe, root, env_extra={"SIDE2_REBOOT_RECOVERY": "off", "SHELL": "/bin/sh"}
+        )
+        holders_dir = state / "holders"
+        try:
+            with closing(UnixWsClient(str(ws_sock))) as ws:
+                sp = ws.call("space.create", {"name": "Apps", "cwd": str(root)})
+                assert sp["ok"], sp
+                sp_id = sp["payload"]["space_id"]
+                t1 = ws.call("terminal.create", {"cols": 80, "rows": 24, "cwd": str(cwd1)})
+                assert t1["ok"], t1
+                sid1 = int(t1["payload"]["session_id"])
+                tab = ws.call(
+                    "tab.create",
+                    {
+                        "space_id": sp_id,
+                        "title": "apps",
+                        "nodes": [
+                            {
+                                "is_split": False,
+                                "kind": "terminal",
+                                "session_id": sid1,
+                                "pane_name": "plain-shell",
+                                "keep": {
+                                    "enabled": True,
+                                    "template_name": "shell",
+                                    "cwd": str(cwd1),
+                                    "argv": [],
+                                    "harness": "",
+                                    "external_session_id": "",
+                                },
+                            }
+                        ],
+                    },
+                )
+                assert tab["ok"], tab
+                tab_id = tab["payload"]["tab_id"]
+                add = ws.call(
+                    "tab.add_shell",
+                    {"tab_id": tab_id, "name": "new-ideas", "cwd": str(cwd2)},
+                )
+                assert add["ok"], add
+                sid2 = int(add["payload"]["session_id"])
+
+            # Reproduce `new-ideas` / `folio` state in persisted workspace.json (drop binary
+            # cache so the daemon reloads the edited JSON snapshot on simulated reboot).
+            stop_daemon(proc, holders_dir)
+            proc = None
+            ws_file = state / "workspace.json"
+            saved = json.loads(ws_file.read_text(encoding="utf-8"))
+            for t in saved["tabs"]:
+                for n in t["nodes"]:
+                    if n.get("session_id") == sid1:
+                        n["keep"] = {
+                            "enabled": True,
+                            "template_name": "shell",
+                            "cwd": str(cwd1),
+                            "argv": [],
+                            "harness": "",
+                            "external_session_id": "",
+                        }
+                    elif n.get("session_id") == sid2:
+                        n["keep"] = {
+                            "enabled": True,
+                            "template_name": "shell",
+                            "cwd": str(cwd2),
+                            "argv": [],
+                            "harness": "codex",
+                            "external_session_id": "",
+                        }
+            ws_file.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+            (state / "workspace").unlink(missing_ok=True)
+            simulate_reboot(None, holders_dir)
+            proc, sock, ws_sock, state = start_daemon(
+                exe,
+                root,
+                env_extra={"SIDE2_REBOOT_RECOVERY": "eager", "SHELL": "/bin/sh"},
+                extra_args=["--reboot-recovery-stagger-ms=50"],
+            )
+
+            status = wait_until(
+                lambda: (
+                    lambda s: s
+                    if len(s["recovered"]) == 2 and len(s["pending"]) == 0
+                    else None
+                )(json.loads(run_ctl(ctl, sock, "recover-sessions", "--status", "--json"))),
+                timeout=6.0,
+                msg="expected both kept shells to recover",
+            )
+            assert {int(r["session_id"]) for r in status["recovered"]} == {sid1, sid2}, status
+
+            # Both shells are alive and interactive in their saved cwds.
+            run_ctl(ctl, sock, "send", sid1, "pwd; echo SHELL1_OK\n")
+            run_ctl(ctl, sock, "send", sid2, "pwd; echo SHELL2_OK\n")
+            wait_until(
+                lambda: "SHELL1_OK" in run_ctl(ctl, sock, "read", sid1, "--lines", "12")
+                and str(cwd1) in run_ctl(ctl, sock, "read", sid1, "--lines", "12"),
+                msg="plain shell did not execute in saved cwd",
+            )
+            wait_until(
+                lambda: "SHELL2_OK" in run_ctl(ctl, sock, "read", sid2, "--lines", "12")
+                and str(cwd2) in run_ctl(ctl, sock, "read", sid2, "--lines", "12"),
+                msg="missing-id shell did not execute in saved cwd",
+            )
+
+            # Stale harness on sid2 was cleared in persisted workspace.json while keep.enabled stays true.
+            after = json.loads((state / "workspace.json").read_text(encoding="utf-8"))
+            nodes = {
+                n["session_id"]: n
+                for t in after["tabs"]
+                for n in t["nodes"]
+                if not n.get("is_split")
+            }
+            assert nodes[sid2]["keep"]["enabled"] is True, nodes[sid2]
+            assert nodes[sid2]["keep"]["harness"] == "", nodes[sid2]
+            assert nodes[sid2]["keep"]["external_session_id"] == "", nodes[sid2]
+        finally:
+            stop_daemon(proc, holders_dir)
+    print("  [PASS] Test 8: Kept plain shells and missing-ID panes recover cleanly as live shells")
+
+
+def test_9_exec_shell_survives_agent_exit_and_clears_resume(exe: Path, ctl: Path):
+    """When a resumed agent exits (clean or error), the pane drops into $SHELL and clears auto-resume."""
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="s2r-ex-") as td:
+        root = Path(td)
+        cwd1 = root / "proj_clean"
+        cwd2 = root / "proj_err"
+        cwd1.mkdir()
+        cwd2.mkdir()
+        log_file = root / "launches.jsonl"
+
+        def make_exiting_mock(path: Path, tag: str, exit_code: int) -> Path:
+            path.write_text(
+                f"""#!/usr/bin/env python3
+import json, os, sys
+with open({str(log_file)!r}, "a", encoding="utf-8") as f:
+    f.write(json.dumps({{"tag": {tag!r}, "argv": sys.argv, "cwd": os.getcwd()}}) + "\\n")
+print("EXITING_{tag.upper()}_" + (sys.argv[-1] if len(sys.argv) > 1 else ""), flush=True)
+sys.exit({exit_code})
+""",
+                encoding="utf-8",
+            )
+            path.chmod(0o755)
+            return path
+
+        mock_codex = make_exiting_mock(root / "mock-codex", "codex", 0)
+        mock_claude = make_exiting_mock(root / "mock-claude", "claude", 1)
+
+        proc, sock, ws_sock, state, sid1, sid2, orig_cwd1, orig_cwd2 = setup_two_agent_sessions(
+            exe, ctl, root
+        )
+        holders_dir = state / "holders"
+        try:
+            simulate_reboot(proc, holders_dir)
+            proc = None
+
+            env_rec = {
+                "SIDE2_REBOOT_RECOVERY": "eager",
+                "SIDE2_RESUME_BIN_CLAUDE": str(mock_claude),
+                "SIDE2_RESUME_BIN_CODEX": str(mock_codex),
+                "SHELL": "/bin/sh",
+            }
+            # Short auto-close grace so a bare exited PTY would definitely be reaped if exec-shell failed.
+            proc, sock, ws_sock, state = start_daemon(
+                exe,
+                root,
+                env_extra=env_rec,
+                extra_args=[
+                    "--reboot-recovery-stagger-ms=50",
+                    "--auto-close-grace-s=1",
+                ],
+            )
+
+            wait_until(
+                lambda: len(read_jsonl(log_file)) == 2,
+                timeout=6.0,
+                msg="expected both mock resume binaries to run",
+            )
+
+            # Wait past auto_close_grace_s (1s) to prove neither pane gets closed/reaped!
+            time.sleep(1.5)
+
+            with closing(UnixWsClient(str(ws_sock))) as ws:
+                tl = ws.call("terminal.list")
+                assert tl["ok"], tl
+                by_sid = {int(t["session_id"]): t for t in tl["payload"]["terminals"]}
+                assert set(by_sid.keys()) == {sid1, sid2}, by_sid
+                assert by_sid[sid1]["alive"] is True, by_sid[sid1]
+                assert by_sid[sid2]["alive"] is True, by_sid[sid2]
+                # Both cleared their harness/external_session_id upon returning to $SHELL.
+                assert by_sid[sid1]["harness"] == "", by_sid[sid1]
+                assert by_sid[sid1]["external_session_id"] == "", by_sid[sid1]
+                assert by_sid[sid2]["harness"] == "", by_sid[sid2]
+                assert by_sid[sid2]["external_session_id"] == "", by_sid[sid2]
+
+            # Non-zero exit printed its diagnostic banner before dropping into $SHELL.
+            scr1 = run_ctl(ctl, sock, "read", sid1, "--lines", "15")
+            assert "exited with status 1" in scr1, scr1
+
+            # Both panes are now live interactive shells in their saved directories.
+            run_ctl(ctl, sock, "send", sid1, "pwd; echo FALLBACK_1_ALIVE\n")
+            run_ctl(ctl, sock, "send", sid2, "pwd; echo FALLBACK_2_ALIVE\n")
+            wait_until(
+                lambda: "FALLBACK_1_ALIVE" in run_ctl(ctl, sock, "read", sid1, "--lines", "15")
+                and str(orig_cwd1) in run_ctl(ctl, sock, "read", sid1, "--lines", "15"),
+                msg="sid1 did not drop into interactive shell",
+            )
+            wait_until(
+                lambda: "FALLBACK_2_ALIVE" in run_ctl(ctl, sock, "read", sid2, "--lines", "15")
+                and str(orig_cwd2) in run_ctl(ctl, sock, "read", sid2, "--lines", "15"),
+                msg="sid2 did not drop into interactive shell",
+            )
+
+            # Workspace cleared auto-resume targets while retaining keep.enabled = true.
+            after = json.loads((state / "workspace.json").read_text(encoding="utf-8"))
+            nodes = {
+                n["session_id"]: n
+                for t in after["tabs"]
+                for n in t["nodes"]
+                if not n.get("is_split")
+            }
+            for sid in (sid1, sid2):
+                assert nodes[sid]["keep"]["enabled"] is True, nodes[sid]
+                assert nodes[sid]["keep"]["harness"] == "", nodes[sid]
+                assert nodes[sid]["keep"]["external_session_id"] == "", nodes[sid]
+
+            # Reboot again: cleared panes come back as plain shells (NOT re-launching the quit agents!).
+            log_file.unlink()
+            simulate_reboot(proc, holders_dir)
+            proc = None
+            proc, sock, ws_sock, state = start_daemon(
+                exe,
+                root,
+                env_extra=env_rec,
+                extra_args=["--reboot-recovery-stagger-ms=50"],
+            )
+            wait_until(
+                lambda: len(
+                    json.loads(run_ctl(ctl, sock, "recover-sessions", "--status", "--json"))[
+                        "recovered"
+                    ]
+                )
+                == 2,
+                timeout=6.0,
+                msg="expected both cleared shells to recover on second reboot",
+            )
+            time.sleep(0.25)
+            assert not log_file.exists(), "quit agents must not auto-relaunch on next reboot"
+        finally:
+            stop_daemon(proc, holders_dir)
+    print("  [PASS] Test 9: exec-shell drops to $SHELL on agent exit and clears auto-resume")
+
+
 def main(daemon_path: str):
     exe = Path(daemon_path).resolve()
     ctl = exe.with_name("side2ctl")
@@ -951,7 +1212,9 @@ def main(daemon_path: str):
     test_5_invalid_injection_external_id_rejected(exe, ctl)
     test_6_delayed_holder(exe, ctl)
     test_7_optional_store_isolation(exe)
-    print("reboot_recovery_test: ALL 7 TESTS PASSED")
+    test_8_kept_shells_and_missing_id_panes_recover(exe, ctl)
+    test_9_exec_shell_survives_agent_exit_and_clears_resume(exe, ctl)
+    print("reboot_recovery_test: ALL 9 TESTS PASSED")
 
 
 if __name__ == "__main__":

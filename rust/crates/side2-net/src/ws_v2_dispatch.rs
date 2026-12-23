@@ -24,6 +24,7 @@ use side2_proto::{
 };
 use side2_vt::{empty_agent_prompt, steady_now_ms, valid_agent_text, wall_now_ms};
 
+use crate::exec_shell::exec_shell_argv;
 use crate::holder::{HeldTerminal, ReplyTo, WsDeferredOp, WsReply};
 use crate::server::DaemonServer;
 use crate::ws_v2::{
@@ -3022,20 +3023,6 @@ impl DaemonServer {
     }
 
     fn recover_one_candidate(&mut self, cand: PendingSessionRecovery) -> bool {
-        let Some(argv) = build_resume_argv(&cand.harness, &cand.external_session_id) else {
-            self.failed_recoveries.push(SessionRecoveryRecord {
-                session_id: cand.session_id,
-                space_id: cand.space_id,
-                tab_id: cand.tab_id,
-                pane_name: cand.pane_name,
-                template_name: cand.template_name,
-                harness: cand.harness,
-                external_session_id: cand.external_session_id,
-                cwd: cand.cwd,
-                error: "invalid resume spec".into(),
-            });
-            return false;
-        };
         let Some(cwd) = resolve_recovery_cwd(&cand.cwd) else {
             self.failed_recoveries.push(SessionRecoveryRecord {
                 session_id: cand.session_id,
@@ -3050,29 +3037,70 @@ impl DaemonServer {
             });
             return false;
         };
-        if !is_executable_command(&argv[0]) {
-            self.failed_recoveries.push(SessionRecoveryRecord {
-                session_id: cand.session_id,
-                space_id: cand.space_id,
-                tab_id: cand.tab_id,
-                pane_name: cand.pane_name,
-                template_name: cand.template_name,
-                harness: cand.harness,
-                external_session_id: cand.external_session_id,
-                cwd,
-                error: format!("resume binary not executable: {}", argv[0]),
-            });
-            return false;
-        }
+        let is_resume = !cand.harness.is_empty() || !cand.external_session_id.is_empty();
+        let argv = if is_resume {
+            let Some(resume_argv) = build_resume_argv(&cand.harness, &cand.external_session_id)
+            else {
+                self.failed_recoveries.push(SessionRecoveryRecord {
+                    session_id: cand.session_id,
+                    space_id: cand.space_id,
+                    tab_id: cand.tab_id,
+                    pane_name: cand.pane_name,
+                    template_name: cand.template_name,
+                    harness: cand.harness,
+                    external_session_id: cand.external_session_id,
+                    cwd,
+                    error: "invalid resume spec".into(),
+                });
+                return false;
+            };
+            if !is_executable_command(&resume_argv[0]) {
+                self.failed_recoveries.push(SessionRecoveryRecord {
+                    session_id: cand.session_id,
+                    space_id: cand.space_id,
+                    tab_id: cand.tab_id,
+                    pane_name: cand.pane_name,
+                    template_name: cand.template_name,
+                    harness: cand.harness,
+                    external_session_id: cand.external_session_id,
+                    cwd,
+                    error: format!("resume binary not executable: {}", resume_argv[0]),
+                });
+                return false;
+            }
+            exec_shell_argv(&resume_argv)
+        } else {
+            Vec::new()
+        };
         let tc = TerminalCreate {
             cols: cand.cols,
             rows: cand.rows,
             cwd: cwd.clone(),
             argv,
         };
-        let res = self.create_terminal_with_id(cand.session_id, &tc, &cand.harness, &cand.external_session_id);
+        let res = self.create_terminal_with_id(
+            cand.session_id,
+            &tc,
+            &cand.harness,
+            &cand.external_session_id,
+        );
         match res {
             Ok(()) => {
+                if !is_resume {
+                    let reg = side2_proto::TerminalSessionRegister {
+                        session_id: cand.session_id,
+                        harness: String::new(),
+                        external_session_id: String::new(),
+                        cwd: cwd.clone(),
+                    };
+                    if let Ok(true) = self.store.register_terminal_session(&reg) {
+                        let ws = self.store.workspace().clone();
+                        self.emit(
+                            Message::WorkspaceStateUpdated(WorkspaceStateUpdated { state: ws }),
+                            None,
+                        );
+                    }
+                }
                 self.recovered_sessions.push(SessionRecoveryRecord {
                     session_id: cand.session_id,
                     space_id: cand.space_id,

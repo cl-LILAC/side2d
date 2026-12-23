@@ -170,6 +170,20 @@ pub fn session_id_from_fd_path(harness: &str, mut target_path: &str) -> String {
 }
 
 impl ForegroundAgent {
+    /// Confirmed exit of this foreground agent (PID gone or reused with a
+    /// different start time). Inaccessible `/proc` data returns `false`.
+    pub fn has_exited(&self) -> bool {
+        if self.pid <= 0 || self.start_time_ms == 0 {
+            return false;
+        }
+        let start = process_start_time_ms(self.pid);
+        if start != 0 {
+            return start != self.start_time_ms;
+        }
+        fs::metadata(format!("/proc/{}", self.pid))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }
+
     /// Called when a different foreground job is visible. Keep a live
     /// parent while a tool borrows the TTY. A stopped job, or control
     /// returning to the session leader, gives the terminal back to the shell.
@@ -178,17 +192,12 @@ impl ForegroundAgent {
         if self.pid <= 0 || self.start_time_ms == 0 {
             return false;
         }
-        let start = process_start_time_ms(self.pid);
-        if start != 0 {
-            return start != self.start_time_ms
-                || read_tty_proc(self.pid).is_some_and(|p| {
-                    p.foreground > 0
-                        && p.group != p.foreground
-                        && (p.stopped || p.foreground == p.session)
-                });
+        if self.has_exited() {
+            return true;
         }
-        fs::metadata(format!("/proc/{}", self.pid))
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        read_tty_proc(self.pid).is_some_and(|p| {
+            p.foreground > 0 && p.group != p.foreground && (p.stopped || p.foreground == p.session)
+        })
     }
 
     fn observe_id(&mut self, id: &str) {
@@ -504,10 +513,13 @@ mod tests {
             start_time_ms: process_start_time_ms(pid),
             ..Default::default()
         };
+        assert!(!agent.has_exited());
         assert!(!agent.released_terminal());
         agent.start_time_ms += 1;
+        assert!(agent.has_exited());
         assert!(agent.released_terminal());
         agent.start_time_ms = 0;
+        assert!(!agent.has_exited());
         assert!(!agent.released_terminal());
     }
 }

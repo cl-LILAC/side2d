@@ -257,7 +257,10 @@ pub fn collect_reboot_recovery_candidates(
             if node.is_split || node.kind != PaneKind::Terminal || node.session_id.0 == 0 {
                 continue;
             }
-            if node.keep.harness.is_empty() || node.keep.external_session_id.is_empty() {
+            let has_resume =
+                !node.keep.harness.is_empty() && !node.keep.external_session_id.is_empty();
+            let recover_shell = node.keep.enabled && node.keep.external_session_id.is_empty();
+            if !has_resume && !recover_shell {
                 continue;
             }
             if active_terminals.contains(&node.session_id) {
@@ -269,7 +272,9 @@ pub fn collect_reboot_recovery_candidates(
                     continue;
                 }
             }
-            if build_resume_argv(&node.keep.harness, &node.keep.external_session_id).is_none() {
+            if has_resume
+                && build_resume_argv(&node.keep.harness, &node.keep.external_session_id).is_none()
+            {
                 continue;
             }
             if !seen_sessions.insert(node.session_id) {
@@ -281,8 +286,16 @@ pub fn collect_reboot_recovery_candidates(
                 tab_id: tab.tab_id,
                 pane_name: node.pane_name.clone(),
                 template_name: node.keep.template_name.clone(),
-                harness: node.keep.harness.clone(),
-                external_session_id: node.keep.external_session_id.clone(),
+                harness: if has_resume {
+                    node.keep.harness.clone()
+                } else {
+                    String::new()
+                },
+                external_session_id: if has_resume {
+                    node.keep.external_session_id.clone()
+                } else {
+                    String::new()
+                },
                 cwd: if !node.keep.cwd.is_empty() {
                     node.keep.cwd.clone()
                 } else {
@@ -296,4 +309,142 @@ pub fn collect_reboot_recovery_candidates(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use side2_proto::{KeepSpec, SpaceState, SplitNode};
+
+    fn make_node(sid: u64, name: &str, keep: KeepSpec) -> SplitNode {
+        SplitNode {
+            is_split: false,
+            vertical: false,
+            ratio_milli: 500,
+            first: 0,
+            second: 0,
+            kind: PaneKind::Terminal,
+            session_id: SessionId(sid),
+            buffer_id: Default::default(),
+            pane_name: name.into(),
+            keep,
+        }
+    }
+
+    #[test]
+    fn collects_kept_shells_and_valid_resumes_but_rejects_invalid_external_ids() {
+        let ws = WorkspaceState {
+            workspace_rev: 1,
+            active_space_id: SpaceId(1),
+            spaces: vec![SpaceState {
+                space_id: SpaceId(1),
+                name: "apps".into(),
+                cwd: "/tmp".into(),
+                tab_order: vec![TabId(1)],
+                active_tab_id: TabId(1),
+                labels: vec![],
+                meta_json: String::new(),
+            }],
+            tabs: vec![TabState {
+                tab_id: TabId(1),
+                space_id: SpaceId(1),
+                title: "apps".into(),
+                pinned: false,
+                active_leaf: 0,
+                nodes: vec![
+                    // Valid codex resume
+                    make_node(
+                        1,
+                        "screensavers",
+                        KeepSpec {
+                            enabled: true,
+                            template_name: "shell".into(),
+                            cwd: "/tmp".into(),
+                            argv: vec![],
+                            harness: "codex".into(),
+                            external_session_id: "01a29b7b-bc04".into(),
+                        },
+                    ),
+                    // Kept shell whose codex ID was never discovered
+                    make_node(
+                        2,
+                        "new-ideas",
+                        KeepSpec {
+                            enabled: true,
+                            template_name: "shell".into(),
+                            cwd: "/tmp".into(),
+                            argv: vec![],
+                            harness: "codex".into(),
+                            external_session_id: String::new(),
+                        },
+                    ),
+                    // Plain kept shell
+                    make_node(
+                        3,
+                        "plain",
+                        KeepSpec {
+                            enabled: true,
+                            template_name: "shell".into(),
+                            cwd: "/tmp".into(),
+                            argv: vec![],
+                            harness: String::new(),
+                            external_session_id: String::new(),
+                        },
+                    ),
+                    // Non-kept transient command (e.g. agent.launch)
+                    make_node(
+                        4,
+                        "transient",
+                        KeepSpec {
+                            enabled: false,
+                            template_name: String::new(),
+                            cwd: "/tmp".into(),
+                            argv: vec![],
+                            harness: "codex".into(),
+                            external_session_id: String::new(),
+                        },
+                    ),
+                    // Invalid external_session_id injection attempt
+                    make_node(
+                        5,
+                        "evil-id",
+                        KeepSpec {
+                            enabled: true,
+                            template_name: String::new(),
+                            cwd: "/tmp".into(),
+                            argv: vec![],
+                            harness: "claude".into(),
+                            external_session_id: "--evil;rm -rf /".into(),
+                        },
+                    ),
+                    // Unknown harness with non-empty external_session_id
+                    make_node(
+                        6,
+                        "evil-harness",
+                        KeepSpec {
+                            enabled: true,
+                            template_name: String::new(),
+                            cwd: "/tmp".into(),
+                            argv: vec![],
+                            harness: "evilsh".into(),
+                            external_session_id: "safe-id".into(),
+                        },
+                    ),
+                ],
+                labels: vec![],
+                meta_json: String::new(),
+            }],
+        };
+
+        let cands = collect_reboot_recovery_candidates(&ws, &BTreeSet::new(), None);
+        let ids: Vec<u64> = cands.iter().map(|c| c.session_id.0).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(cands[0].harness, "codex");
+        assert_eq!(cands[0].external_session_id, "01a29b7b-bc04");
+        // Shell recoveries clear stale harness metadata
+        assert!(cands[1].harness.is_empty());
+        assert!(cands[1].external_session_id.is_empty());
+        assert!(cands[2].harness.is_empty());
+        assert!(cands[2].external_session_id.is_empty());
+    }
 }

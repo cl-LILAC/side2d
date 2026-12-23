@@ -55,6 +55,7 @@ use side2_vt::{
 };
 
 use crate::activity_srv::ActivityServer;
+use crate::exec_shell::{exec_shell_argv, unwrap_exec_shell_argv};
 use crate::fleet::FleetMesh;
 use crate::holder::{HeldTerminal, PumpResult, ReplyTo};
 use crate::mcp::{
@@ -342,16 +343,16 @@ impl AgentProbeState {
     fn observe_agent(&mut self, status: &AgentStatusUpdate, owned: bool) -> bool {
         let current = &self.process;
         if current.harness.is_empty() || current.start_time_ms == 0 {
-            // A Nanocoder session does not have a durable chat association.
-            // Drop it on a confirmed return to the shell, not on a failed
-            // /proc lookup or while a foreground tool borrows the terminal.
-            // A reattached pre-upgrade holder may also have the old
-            // session-end hook latched after Nanocoder has already gone.
-            let nanocoder_gone = match &self.last_agent {
-                Some(old) => old.harness == "nanocoder" && old.released_terminal(),
+            // Drop the active agent identity once we have positive evidence
+            // that the agent process exited back to a live shell (or, for
+            // Nanocoder, also when suspended to the shell). Never clear on a
+            // failed /proc lookup or while a foreground tool borrows the PTY.
+            let agent_gone = match &self.last_agent {
+                Some(old) if old.harness == "nanocoder" => old.released_terminal(),
+                Some(old) => old.has_exited(),
                 None => self.epoch == 0 && status.harness == "nanocoder" && status.source == "hook",
             };
-            if current.pid > 0 && current.harness.is_empty() && nanocoder_gone {
+            if current.pid > 0 && current.harness.is_empty() && agent_gone {
                 self.last_agent = None;
                 self.epoch += 1;
                 self.screen_harness.clear();
@@ -1158,6 +1159,39 @@ impl DaemonServer {
                 t.current_screen().generation,
             )
         };
+        if ag.source == "exec-shell"
+            && ag.detail == "returned_to_shell"
+            && ag.harness.is_empty()
+            && ag.external_session_id.is_empty()
+        {
+            let probe = self.probes.entry(sid).or_default();
+            probe.last_agent = None;
+            probe.epoch += 1;
+            probe.screen_harness.clear();
+            probe.discovered_harness.clear();
+            probe.discovered_external_id.clear();
+            probe.nanocoder_screen = None;
+            probe.nanocoder_working_until = 0;
+            probe.previous_state = AgentState::Unknown;
+            if let Some(t) = self.terminals.get_mut(&sid) {
+                t.unread = false;
+                t.attention = false;
+                let _ = t.set_agent_identity("", "");
+            }
+            for path in self.ws_v2.retire_session_transcripts(sid.0) {
+                self.transcript_watcher
+                    .unwatch(WS_V2_TRANSCRIPT_COOKIE, &path);
+            }
+            ag.state = if alive {
+                AgentState::Unknown
+            } else {
+                AgentState::Exited
+            };
+            ag.source = "unknown".into();
+            ag.detail.clear();
+            ag.seq = 0;
+            return Some(ag);
+        }
         let now = steady_now_ms();
         let probe = self.probes.entry(sid).or_default();
         if alive && now >= probe.next_probe_ms {
@@ -1331,6 +1365,15 @@ impl DaemonServer {
         turn: Option<&AgentTurnReport>,
         status_override: Option<AgentStatusUpdate>,
     ) -> Option<AgentStatusUpdate> {
+        let exec_shell_clear = status_override
+            .as_ref()
+            .or_else(|| self.terminals.get(&sid).map(|t| t.current_agent_status()))
+            .is_some_and(|st| {
+                st.source == "exec-shell"
+                    && st.detail == "returned_to_shell"
+                    && st.harness.is_empty()
+                    && st.external_session_id.is_empty()
+            });
         let ag = match status_override {
             Some(ov) => self.resolved_status_with_override(sid, ov)?,
             None => self.resolved_status(sid)?,
@@ -1397,8 +1440,9 @@ impl DaemonServer {
         probe.previous_state = ag.state;
         let new_attention = old_attention || newly_blocked;
         let direct = probe.direct;
-        let switched =
-            probe.epoch != 0 && (!ag.harness.is_empty() || probe.published_harness == "nanocoder");
+        let switched = exec_shell_clear
+            || (probe.epoch != 0
+                && (!ag.harness.is_empty() || !probe.published_harness.is_empty()));
         let proc_harness = probe.process.harness.clone();
 
         let status_changed = !probe.has_published
@@ -1426,8 +1470,9 @@ impl DaemonServer {
             );
         }
 
-        // An empty identity after leaving Nanocoder must also clear any
-        // harness kept on the pane (used as a fallback by older clients).
+        // An empty identity after returning to the shell clears any kept
+        // harness/external_session_id so reboot recovers a plain shell until
+        // a new harness is launched.
         if switched || (!ag.harness.is_empty() && !ag.external_session_id.is_empty()) {
             let reg = TerminalSessionRegister {
                 session_id: sid,
@@ -3632,7 +3677,9 @@ impl DaemonServer {
     fn check_terminal_command(req: &TerminalCreate) -> Result<(), Problem> {
         // A missing starter would otherwise create a pane that immediately
         // exits with 127. Check on the destination, including Fleet launches.
-        if req.argv == ["nanocoder"] && !side2_core::is_executable_command("nanocoder") {
+        if unwrap_exec_shell_argv(&req.argv) == ["nanocoder"]
+            && !side2_core::is_executable_command("nanocoder")
+        {
             return Err(Problem::missing(
                 "nanocoder is missing from this host's side2d PATH",
             ));
@@ -3990,6 +4037,7 @@ impl DaemonServer {
             }),
             Message::TerminalAttach(m) => {
                 let sid = m.session_id;
+                self.ensure_session_recovered(sid);
                 self.require_connection(sid)?;
                 if let Some(t) = self.terminals.get_mut(&sid) {
                     if t.has_pending_pushes() {
@@ -4359,11 +4407,16 @@ impl DaemonServer {
                 if m.pane_name.len() > 256 || !valid_utf8(m.pane_name.as_bytes()) {
                     return Err(Problem::invalid("invalid shell name"));
                 }
+                let spawn_argv = if m.keep.enabled && !m.keep.argv.is_empty() {
+                    exec_shell_argv(&m.keep.argv)
+                } else {
+                    m.keep.argv.clone()
+                };
                 let create = TerminalCreate {
                     cols: m.cols,
                     rows: m.rows,
                     cwd: m.keep.cwd.clone(),
-                    argv: m.keep.argv.clone(),
+                    argv: spawn_argv,
                 };
                 let created = self.create_terminal(&create, None)?;
                 let sid = created.session_id;
@@ -5726,5 +5779,54 @@ mod foreground_tests {
         assert!(probe.observe_agent(&status, false));
         assert_eq!(probe.discovered_external_id, "resume");
         assert!(!probe.observe_agent(&status, false));
+    }
+
+    #[test]
+    fn exit_codex_to_shell_then_launch_claude_updates_target() {
+        let mut probe = AgentProbeState::default();
+        let mut status = AgentStatusUpdate {
+            harness: "codex".into(),
+            external_session_id: "codex-1".into(),
+            state: AgentState::Idle,
+            ..Default::default()
+        };
+        // Codex running at a fake exited PID (i32::MAX does not exist -> has_exited() is true
+        // once foreground switches back to shell, while still observing it when foreground).
+        probe.process = ForegroundAgent {
+            pid: i32::MAX,
+            start_time_ms: 1000,
+            harness: "codex".into(),
+            external_session_id: "codex-1".into(),
+            ..Default::default()
+        };
+        assert!(!probe.observe_agent(&status, false));
+
+        // Failed /proc sample must NOT clear codex.
+        probe.process = ForegroundAgent::default();
+        assert!(!probe.observe_agent(&status, false));
+
+        // Confirmed exit back to live shell (pid=1, harness="") clears harness & ext id.
+        probe.process = ForegroundAgent {
+            pid: 1,
+            ..Default::default()
+        };
+        assert!(probe.observe_agent(&status, false));
+        assert!(probe.discovered_harness.is_empty());
+        assert!(probe.discovered_external_id.is_empty());
+        assert!(!probe.observe_agent(&status, false));
+
+        // Launching claude in the same shell sets claude as the new resume target.
+        status.harness.clear();
+        status.external_session_id.clear();
+        probe.process = ForegroundAgent {
+            pid: std::process::id() as i32,
+            start_time_ms: 2000,
+            harness: "claude".into(),
+            external_session_id: "claude-2".into(),
+            ..Default::default()
+        };
+        assert!(probe.observe_agent(&status, false));
+        assert_eq!(probe.discovered_harness, "claude");
+        assert_eq!(probe.discovered_external_id, "claude-2");
     }
 }

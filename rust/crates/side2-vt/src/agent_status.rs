@@ -602,6 +602,25 @@ impl AgentStatusTracker {
     }
 
     pub fn apply_report(&mut self, mut r: AgentReport) {
+        if r.source == "exec-shell"
+            && r.detail == "returned_to_shell"
+            && r.state == AgentState::Unknown
+            && r.harness.is_empty()
+            && r.external_session_id.is_empty()
+        {
+            let alive = self.alive;
+            let had_identity = !self.harness.is_empty()
+                || !self.external_session_id.is_empty()
+                || !self.resolved.harness.is_empty()
+                || !self.resolved.external_session_id.is_empty();
+            let prev = self.resolved.clone();
+            *self = Self::new(self.sid);
+            self.alive = alive;
+            self.resolved.source = "exec-shell".into();
+            self.resolved.detail = "returned_to_shell".into();
+            self.dirty = had_identity || self.resolved != prev;
+            return;
+        }
         let is_hook = r.source.eq_ignore_ascii_case("hook");
         if is_hook {
             if self.registered && !r.harness.is_empty() && r.harness != self.harness {
@@ -1105,4 +1124,28 @@ pub fn empty_agent_prompt(frame: &TerminalFrame, harness: &str, prompt_v2: bool)
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_shell_return_osc_clears_identity() {
+        let mut tracker = AgentStatusTracker::new(SessionId(7));
+        tracker.set_identity("codex", "ext-1");
+        let _ = tracker.take_changed();
+        let mut osc = Osc7501Scanner::default();
+        let reps = osc.feed(
+            SessionId(7),
+            b"\x1b]7501;state=unknown;source=exec-shell;detail=returned_to_shell\x07",
+        );
+        assert_eq!(reps.len(), 1);
+        tracker.apply_report(reps.into_iter().next().unwrap());
+        assert!(tracker.take_changed());
+        assert!(tracker.status().harness.is_empty());
+        assert!(tracker.status().external_session_id.is_empty());
+        assert_eq!(tracker.status().source, "exec-shell");
+        assert_eq!(tracker.status().detail, "returned_to_shell");
+    }
 }

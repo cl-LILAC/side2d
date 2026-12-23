@@ -13,6 +13,7 @@ use side2_proto::{
     WorkspaceStateUpdated,
 };
 
+use crate::exec_shell::exec_shell_argv;
 use crate::holder::ReplyTo;
 use crate::mcp::{mcp_response, mcp_tool_error, mcp_tool_result};
 use crate::server::DaemonServer;
@@ -399,11 +400,16 @@ impl DaemonServer {
         if title.len() > 256 {
             return Err(Problem::invalid("tab or shell name too long"));
         }
+        let spawn_argv = if keep.enabled && !keep.argv.is_empty() {
+            exec_shell_argv(&keep.argv)
+        } else {
+            keep.argv.clone()
+        };
         let req = TerminalCreate {
             cols: 80,
             rows: 24,
             cwd: keep.cwd.clone(),
-            argv: keep.argv.clone(),
+            argv: spawn_argv,
         };
         let edit = PendingEdit {
             owner,

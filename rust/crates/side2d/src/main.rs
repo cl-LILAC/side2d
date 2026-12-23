@@ -18,7 +18,7 @@ use mimalloc::MiMalloc;
 use side2_cli::{run_ctl_main, run_tui_main, run_updater_main};
 use side2_core::{default_state, run_self_check, self_check_to_json, SelfCheckOptions};
 use side2_crypto::{mesh_ping_client, serve_one_mesh_ping, HostIdentity};
-use side2_net::{run_daemon_main, run_holder_main};
+use side2_net::{run_daemon_main, run_exec_shell_main, run_holder_main};
 use side2_proto::{
     decode, encode, encode_s2f2_frame, pack_frame, unpack_frame, Hello, Message, Packet,
     RequestId, SessionId,
@@ -245,6 +245,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some("hold") => return exit_from_i32(run_holder_main(&args[2..])),
+        Some("exec-shell") => return exit_from_i32(run_exec_shell_main(&args[2..])),
         Some("ctl") => return exit_from_i32(run_ctl_main(&shifted_args(&args, 2))),
         Some("updater") => return exit_from_i32(run_updater_main(&shifted_args(&args, 2))),
         Some("tui") => return exit_from_i32(run_tui_main(&shifted_args(&args, 2))),

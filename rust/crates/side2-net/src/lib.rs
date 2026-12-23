@@ -3,6 +3,7 @@
 
 pub mod activity_srv;
 mod background;
+pub mod exec_shell;
 pub mod fleet;
 pub mod holder;
 pub mod mcp;
@@ -18,6 +19,7 @@ pub mod ws_v2_dispatch;
 pub mod ws_v2_mesh;
 
 pub use activity_srv::ActivityServer;
+pub use exec_shell::{exec_shell_argv, run_exec_shell_main, unwrap_exec_shell_argv};
 pub use fleet::{FleetAction, FleetMesh};
 pub use holder::{run_holder_main, HeldTerminal};
 pub use mesh_server::*;

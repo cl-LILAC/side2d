@@ -226,7 +226,12 @@ impl Terminal {
         let v_term = CString::new("xterm-256color").unwrap();
 
         let mut agent_status = AgentStatusTracker::new(id);
-        let exe_name = argv[0].rsplit('/').next().unwrap_or(&argv[0]);
+        let cmd_prog = if argv.len() >= 4 && argv[1] == "exec-shell" && argv[2] == "--" {
+            &argv[3]
+        } else {
+            &argv[0]
+        };
+        let exe_name = cmd_prog.rsplit('/').next().unwrap_or(cmd_prog);
         if exe_name.contains("claude") {
             agent_status.set_identity("claude", "");
         } else if exe_name.contains("codex") {
