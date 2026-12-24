@@ -63,6 +63,11 @@ struct Job {
     cancelled: Arc<AtomicBool>,
 }
 
+// This message may cross a scoped connection. Do not identify the other
+// terminal, its directory, or the guessed conversation.
+pub(crate) const AMBIGUOUS_CHAT: &str =
+    "Cannot verify this shell's saved chat. For a resumed conversation, open the original shell or use Term.";
+
 impl Job {
     fn search(&self) -> Result<TranscriptMatch, Problem> {
         let expired = || self.cancelled.load(Ordering::Relaxed) || Instant::now() >= self.deadline;
@@ -395,13 +400,17 @@ impl DaemonServer {
         Ok(())
     }
 
-    fn finish_lookup(&mut self, wait: &Waiting, found: TranscriptMatch) -> TranscriptPath {
+    fn finish_lookup(
+        &mut self,
+        wait: &Waiting,
+        found: TranscriptMatch,
+    ) -> Result<TranscriptPath, Problem> {
         let sid = wait.sid;
-        let empty = TranscriptPath::default;
+        let empty = || Ok(TranscriptPath::default());
         let current = self.lookup_identity(sid);
         let (before, now) = match (&wait.identity, current) {
             (Some(before), Some(now)) => (before, now),
-            (None, None) => return found.path,
+            (None, None) => return Ok(found.path),
             _ => return empty(),
         };
         let path = found.path;
@@ -429,6 +438,9 @@ impl DaemonServer {
                 ""
             };
             if self.transcript_conflicts(sid, &path.harness, &path.external_session_id, check_cwd) {
+                if wait.guess && path.harness == "agy" {
+                    return Err(Problem::missing(AMBIGUOUS_CHAT));
+                }
                 return empty();
             }
             if (wait.bind || found.timestamp_ms.is_some()) && now.alive && now.external.is_empty() {
@@ -445,7 +457,7 @@ impl DaemonServer {
                 self.publish_agent(sid, false);
             }
         }
-        path
+        Ok(path)
     }
 
     pub(crate) fn cancel_pending_ws_transcript_lookups(&mut self, client_id: u64, sid: u64) {
@@ -471,7 +483,7 @@ impl DaemonServer {
             let Some(wait) = self.lookups.waiting.remove(&id) else {
                 continue;
             };
-            let result = result.map(|found| self.finish_lookup(&wait, found));
+            let result = result.and_then(|found| self.finish_lookup(&wait, found));
             match wait.client {
                 LookupClient::Probe => {}
                 LookupClient::Ipc { fd, cookie, rid } => {

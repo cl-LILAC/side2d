@@ -19,6 +19,7 @@ base64 = "0.22"
 cc = "1.2"
 crc32fast = "1.4"
 ed25519-dalek = { version = "2.1", features = ["pkcs8", "pem", "rand_core"] }
+flate2 = "1.1"
 hex = "0.4"
 libc = "0.2"
 mimalloc = { version = "0.1", default-features = false }

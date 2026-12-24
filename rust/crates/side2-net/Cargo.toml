@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 base64.workspace = true
+flate2.workspace = true
 libc.workspace = true
 pem.workspace = true
 rand.workspace = true

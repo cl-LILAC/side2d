@@ -11,6 +11,7 @@ mod mcp_edits;
 mod mcp_workspace;
 pub mod mesh_server;
 pub mod server;
+mod transcript_blocks;
 mod transcript_lookup;
 pub mod unix_io;
 pub mod ws_framing;

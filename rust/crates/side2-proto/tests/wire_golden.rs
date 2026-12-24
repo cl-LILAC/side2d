@@ -1,5 +1,5 @@
-//! Exact port of C++ `tests/wire_golden.cpp` — verifies all 149 frozen opcodes,
-//! all 28 golden byte vectors, Prompt V2 roundtrips/conversions, and negative codec checks.
+//! Keep all 149 original C++ opcodes and 28 byte vectors frozen. Check new
+//! extensions separately, along with Prompt V2 conversions and negative cases.
 
 use side2_proto::*;
 
@@ -70,7 +70,9 @@ fn s2f2_text_and_space_runs_with_stream_id() {
 
 #[test]
 fn frozen_ordinals_and_caps() {
-    assert_eq!(Message::VARIANT_COUNT, 149);
+    assert_eq!(Message::VARIANT_COUNT, 150);
+    assert_eq!(WIRE_CAP_TRANSCRIPT_BLOCKS, 1 << 17);
+    assert_eq!(Message::TranscriptBlock(Default::default()).opcode(), 149);
     assert_eq!(PROTOCOL_VERSION, 1);
     assert_eq!(WIRE_CAP_PROMPT_V2, 1 << 15);
     assert_eq!(Message::Hello(Default::default()).opcode(), 0);

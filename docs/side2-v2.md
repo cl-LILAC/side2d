@@ -245,6 +245,19 @@ resolution. To answer a prompt, verify the rendered host, session, prompt_id,
 prompt_epoch and option again. Use -1 to cancel. Keep the same request_id
 when explicitly retrying the same choice. A prompt can be resolved elsewhere.
 
+For Antigravity, open the terminal that owns the conversation. If an
+inferred match belongs to another live terminal, `transcript_unverified`
+means the caller must choose a shell. Never redirect to another shell by
+matching its working directory alone. The owner prefers a complete
+`transcript_full.jsonl` alongside the compact log when their last step and
+record type agree. A literal `<truncated N bytes>` inside text can originate
+in the compact file. This is independent of the history window and cursor.
+
+A `watcher_unavailable` reply means the owning host could not establish
+file notifications. Check its inotify instance, watch and open file limits.
+After freeing resources, request the subscription again. The daemon can
+acquire its notification descriptor after startup.
+
 For [Nanocoder](nanocoder.md), subscribe by `session_id` to the foreground
 process with `transcript:read` and, for a routed session, `fleet:route`.
 The optional launcher publishes saved conversation snapshots. Accept a
@@ -374,6 +387,27 @@ CLI, key, paste and WebSocket input. The daemon accepts up to 256 deferred items
 and 4 MiB per session. Queued input is discarded if the terminal exits.
 An acknowledgement confirms acceptance by the daemon, with no guarantee
 that a process acted on the input.
+
+### Slow fleet links
+
+The hub waits four seconds for a remote attach and normally five seconds
+for a chat subscription. A validated first history block adds four seconds
+once. The gateway can report `io_error` or `io` on expiry. Retry an open
+only while the same session is selected. Keep retries bounded. A successful
+attach still needs a snapshot before the terminal is ready for input.
+
+These changes apply to the daemon link. The WebSocket client continues to
+receive ordinary `transcript.entries` and `terminal.frame` events. When both
+binary peers negotiate `WIRE_CAP_TRANSCRIPT_BLOCKS` (bit 17), a sender can
+precede an ordinary `TranscriptUpdate` with opcode 149 blocks on the same
+request ID. Each carries a u32 byte offset, a u32 total uncompressed size
+(up to 2 MiB) and length-prefixed bytes. The expected plaintext length is
+the smaller of 64 KiB and the remaining size. Equal-length payloads are raw.
+Shorter payloads are independent zlib streams that must consume exactly the
+payload and produce exactly the expected length. The final update supplies
+the original metadata with an empty data field. Only one update may be
+partially received per connection. Interactive packets can pass between
+blocks. Older peers receive the entire original update in one packet.
 
 ### Delayed operations
 

@@ -507,6 +507,7 @@ pub fn classify_message(msg: &Message) -> OpSpec {
             true,
         ),
         Message::TranscriptUpdate(_) => op("TranscriptUpdate", Read, Scope::ALL, false),
+        Message::TranscriptBlock(_) => op("TranscriptBlock", Read, Scope::ALL, false),
         Message::ImageFetch(_) => op("ImageFetch", Read, Scope::TRANSCRIPT_READ, true),
         Message::ImageData(_) => op("ImageData", Read, Scope::ALL, false),
         Message::ImageUpload(_) => op("ImageUpload", NonIdempotentWrite, Scope::TERM_WRITE, true),

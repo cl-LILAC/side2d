@@ -1,4 +1,4 @@
-//! All wire structs, IDs, enums, and the 149-variant `Message` enum.
+//! All wire structs, IDs, enums, and the `Message` enum.
 
 use crate::{ErrorCode, Problem, Reader, WireBytes, WireDecode, WireEncode, WireResult, Writer};
 
@@ -930,6 +930,13 @@ wire_struct!(TranscriptWatch {
     max_bytes: u32,
 });
 wire_struct!(TranscriptUnwatch { path: String });
+// Only sent to negotiated receivers. Offsets refer to the uncompressed
+// bytes in this update, not to the file. A shorter block uses zlib.
+wire_struct!(TranscriptBlock {
+    offset: u32,
+    size: u32,
+    data: WireBytes,
+});
 wire_struct!(TranscriptUpdate {
     path: String,
     data: WireBytes,
@@ -1284,6 +1291,8 @@ wire_messages! {
     146 => PromptV2Listing,
     147 => PromptV2Answer,
     148 => PromptV2Result,
+    // Negotiated extensions follow the frozen C++ ordinals.
+    149 => TranscriptBlock,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

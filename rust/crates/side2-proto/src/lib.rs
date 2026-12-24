@@ -42,6 +42,8 @@ pub const WIRE_CAP_AGENT_PROMPT_V2: u64 = 1 << 14;
 pub const WIRE_CAP_PROMPT_V2: u64 = 1 << 15;
 /// Peer honors MCP workspace launch options and non-terminating closes.
 pub const WIRE_CAP_MCP_WORKSPACE: u64 = 1 << 16;
+/// Receive transcript data blocks before the matching TranscriptUpdate.
+pub const WIRE_CAP_TRANSCRIPT_BLOCKS: u64 = 1 << 17;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]

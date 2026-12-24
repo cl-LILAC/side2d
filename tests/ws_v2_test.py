@@ -2818,6 +2818,109 @@ def test_activity_timestamps(exe: str, root: Path):
         close_fixture_terminal(c, sid)
 
 
+def test_resumed_chat(exe: str, root: Path):
+    # Only the original has an Antigravity presence lock. The newer shell
+    # shares its directory but must not be silently bound to the same log.
+    home = root / "owner" / "home"
+    agy = home / ".gemini/antigravity-cli"
+    cid = "01a295ff-0000-7000-8000-00000000000a"
+    lock = agy / "presence" / (cid + ".lock")
+    lock.parent.mkdir(parents=True)
+    lock.touch()
+    log = agy / "brain" / cid / ".system_generated/logs/transcript.jsonl"
+    log.parent.mkdir(parents=True)
+    with ExitStack() as stack:
+        proc, sock, ws = start_daemon(exe, root / "owner")
+        stack.callback(stop_daemon, proc)
+        owner = stack.enter_context(closing(UnixWsClient(ws)))
+        owner.recv_json()
+
+        def create(script):
+            sid = owner.call("terminal.create", {
+                "cwd": str(home), "argv": ["/bin/bash", "--norc", "-c",
+                    'exec -a agy "$1" -c "$2"', "shell", sys.executable, script],
+            })["payload"]["session_id"]
+            stack.callback(close_fixture_terminal, owner, sid)
+            return sid
+
+        original = create(f"import time; a=open({str(lock)!r}); time.sleep(60)")
+        other = create("import time; time.sleep(60)")
+        deadline = time.monotonic() + 5
+        while True:
+            agents = {a["session_id"]: a for a in owner.call("agent.list")["payload"]["agents"]}
+            if (agents.get(original, {}).get("external_session_id") == cid and
+                    agents.get(other, {}).get("harness") == "agy"):
+                break
+            assert time.monotonic() < deadline, agents
+            time.sleep(.05)
+
+        (agy / "history.jsonl").write_text(json.dumps({"workspace": str(home), "conversationId": cid}) + "\n")
+        def row(i):
+            return json.dumps({"type": "USER_INPUT", "content": f"marker {i}",
+                               "metadata": "long text " * 680}) + "\n"
+        history = "".join(row(i) for i in range(339))
+        message = "a" * 2048 + "é" * 1037 + "z" * 2048
+        clipped = message[:2048] + "\n<truncated 2074 bytes>\n" + message[-2048:]
+        def reply(text):
+            return json.dumps({"type": "PLANNER_RESPONSE", "step_index": 339, "content": text}) + "\n"
+        log.write_text(history + reply(clipped))
+        full = log.with_name("transcript_full.jsonl")
+        assert log.stat().st_size > 2 ** 21
+        params = {"session_id": original, "limit": 1}
+        for condition in ("absent", "symlink", "stale", "partial", "corrupt", "mismatch", "hardlink"):
+            if condition == "symlink":
+                unrelated = agy / "brain" / "other.jsonl"
+                unrelated.write_text(history + reply("private " + message))
+                full.symlink_to(unrelated)
+            elif condition == "stale":
+                full.write_text(history + reply("old " + message))
+                os.utime(full, (1, 1))
+            elif condition == "partial":
+                full.write_text(history + reply(message).rstrip())
+            elif condition == "corrupt":
+                full.write_text(history + reply(message) + "{bad json}\n")
+            elif condition == "mismatch":
+                full.write_text(history + reply(message).replace('"step_index": 339', '"step_index": 338'))
+            elif condition == "hardlink":
+                full.write_text(history + reply(message))
+                os.link(full, full.with_name("second-name.jsonl"))
+            compact = owner.call("transcript.subscribe", params)
+            assert compact["ok"] and compact["payload"]["entries"][-1]["markdown"] == clipped, condition
+            assert owner.call("transcript.unsubscribe", {"session_id": original})["ok"]
+            full.unlink(missing_ok=True)
+        full.write_text(history + reply(message))
+        hub, ipc, wsh = start_daemon(exe, root / "hub")
+        stack.callback(stop_daemon, hub)
+        register_peer(exe, ipc, sock)
+        gateway = stack.enter_context(closing(UnixWsClient(wsh)))
+        gateway.recv_json()
+        deadline = time.monotonic() + 5
+        while not any(p["id"] == "peer2" and p["state"] == "connected"
+                      for p in gateway.call("fleet.status")["payload"]["hosts"]):
+            assert time.monotonic() < deadline
+            time.sleep(.05)
+
+        snapshots = []
+        for client, route in [(owner, {}), (gateway, {"host": "peer2"})]:
+            err = client.call("transcript.subscribe", dict(route, session_id=other))
+            assert not err["ok"] and err["error"]["code"] == "transcript_unverified", err
+            assert cid not in str(err) and str(home) not in str(err) and "marker" not in str(err)
+            ok = client.call("transcript.subscribe", dict(route, session_id=original, limit=250))
+            assert ok["ok"], ok
+            entries = ok["payload"]["entries"]
+            assert len(entries) == 250 and entries[-1]["markdown"] == message
+            snapshots.append([e["markdown"] for e in entries])
+        assert snapshots[0] == snapshots[1]
+        with full.open("a") as out:
+            out.write(row(340))
+        for client in (owner, gateway):
+            evt = client.wait_event(lambda e: e["event"] == "transcript.entries")
+            assert "marker 340" in str(evt["payload"])
+        agents = {a["session_id"]: a for a in owner.call("agent.list")["payload"]["agents"]}
+        assert agents[original]["external_session_id"] == cid
+        assert not agents[other]["external_session_id"]
+
+
 def test_foreground_change(exe, root, held):
     home = root / "home"
     old = "01a295ff-0000-7000-8000-00000000000a"
@@ -2927,6 +3030,7 @@ def main():
         test_nanocoder(exe, root / "nh", True)
         test_fleet_metadata_before_attach(exe, root / "meta")
         test_fleet_remote_attach_and_streaming(exe, root / "fleet_remote")
+        test_resumed_chat(exe, root / "resumed")
         test_prompt_v2(exe, root / "prompt_v2")
         test_activity_timestamps(exe, root / "activity_ts")
         print("ws_v2_test: ALL CHECKS PASSED")

@@ -727,7 +727,8 @@ impl WsV2State {
         soonest.saturating_sub(now_ms)
     }
 
-    pub fn tick(&mut self, ep: &Epoll, now_ms: u64) {
+    pub fn tick(&mut self, ep: &Epoll, now_ms: u64) -> Vec<(u64, side2_proto::Packet)> {
+        let mut releases = Vec::new();
         let wall = wall_now_ms();
         let fds: Vec<RawFd> = self.clients.keys().copied().collect();
         for fd in fds {
@@ -754,6 +755,17 @@ impl WsV2State {
                 let mut expired_attaches = Vec::new();
                 let mut expired_transcripts = Vec::new();
                 for pb in c.peer_bindings.values_mut() {
+                    let mut release = |message| {
+                        let request_id = side2_proto::RequestId(pb.next_req_id);
+                        pb.next_req_id = pb.next_req_id.wrapping_add(1).max(1);
+                        releases.push((
+                            pb.peer_cookie,
+                            side2_proto::Packet {
+                                request_id,
+                                message,
+                            },
+                        ));
+                    };
                     let due: Vec<u64> = pb
                         .pending_attaches
                         .iter()
@@ -768,12 +780,16 @@ impl WsV2State {
                                 .is_some_and(|a| a.snapshot_request == k)
                             {
                                 pb.attached.remove(&p.sid);
+                                release(Message::TerminalDetach(side2_proto::TerminalDetach {
+                                    session_id: p.sid,
+                                }));
                             }
                             expired_attaches.push(p);
                         }
                     }
                     let mut empty_tr = Vec::new();
                     for (&rid, waiting) in pb.pending_transcripts.iter_mut() {
+                        let before = expired_transcripts.len();
                         waiting.retain(|r| {
                             if r.deadline_ms > 0 && now_ms >= r.deadline_ms {
                                 expired_transcripts.push(r.clone());
@@ -784,6 +800,21 @@ impl WsV2State {
                         });
                         if waiting.is_empty() {
                             empty_tr.push(rid);
+                            // A completed lookup already acquired a fleet reference.
+                            // Retain it while any coalesced request or subscription lives.
+                            if let Some(r) = expired_transcripts
+                                .get(before)
+                                .filter(|r| !r.path.is_empty())
+                            {
+                                let key = Self::peer_transcript_key(c.id, &r.peer, &r.path);
+                                if !self.transcript_path_refs.contains_key(&key) {
+                                    release(Message::TranscriptUnwatch(
+                                        side2_proto::TranscriptUnwatch {
+                                            path: r.path.clone(),
+                                        },
+                                    ));
+                                }
+                            }
                         }
                     }
                     for rid in empty_tr {
@@ -821,6 +852,7 @@ impl WsV2State {
                 self.arm_client(ep, fd);
             }
         }
+        releases
     }
 
     pub fn cleanup_dropped(&mut self, ep: &Epoll) -> (Vec<u64>, Vec<String>, Vec<u64>) {
@@ -1069,12 +1101,30 @@ impl WsV2State {
         }
     }
 
+    /// A validated first block earns a one-time grace period. A silent peer
+    /// keeps the ordinary five-second budget. Even a trickling response must
+    /// finish before the phone's twelve-second request deadline.
+    pub(crate) fn transcript_started(&mut self, fd: RawFd, peer_id: &str, rid: u64) {
+        if let Some(waiting) = self
+            .clients
+            .get_mut(&fd)
+            .and_then(|c| c.peer_bindings.get_mut(peer_id))
+            .and_then(|p| p.pending_transcripts.get_mut(&rid))
+        {
+            for r in waiting {
+                if !r.path.is_empty() {
+                    r.deadline_ms = r.deadline_ms.saturating_add(4_000);
+                }
+            }
+        }
+    }
+
     pub fn enqueue_waiting_remote_transcript_path(
         &mut self,
         fd: RawFd,
         peer_id: &str,
         path: &str,
-        req: PendingRemoteTranscript,
+        mut req: PendingRemoteTranscript,
     ) -> bool {
         if let Some(pb) = self
             .clients
@@ -1082,7 +1132,8 @@ impl WsV2State {
             .and_then(|c| c.peer_bindings.get_mut(peer_id))
         {
             for waiting in pb.pending_transcripts.values_mut() {
-                if waiting.first().is_some_and(|r| r.path == path) {
+                if let Some(active) = waiting.first().filter(|r| r.path == path) {
+                    req.deadline_ms = req.deadline_ms.max(active.deadline_ms);
                     waiting.push(req);
                     return true;
                 }
@@ -1951,6 +2002,12 @@ pub fn json_err_response(id: &Value, code: &str, msg: &str) -> Value {
 pub fn map_problem_code(p: &Problem) -> &'static str {
     if p.message.starts_with("permission_denied") {
         return "permission_denied";
+    }
+    if p.message == crate::transcript_lookup::AMBIGUOUS_CHAT {
+        return "transcript_unverified";
+    }
+    if p.message.starts_with(side2_core::WATCHER_UNAVAILABLE) {
+        return "watcher_unavailable";
     }
     if p.message == IMAGE_STORAGE_FULL {
         return "image_storage_full";
@@ -3181,4 +3238,78 @@ pub fn ws_terminal_timestamps_or_default(
     sid: SessionId,
 ) -> TerminalTimestamps {
     map.get(&sid).copied().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod remote_deadline_tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn expire_only_the_last_fleet_reader_and_bound_slow_history() {
+        let ep = Epoll::new().unwrap();
+        let mut ws = WsV2State::new(&ep, &WsV2Config::default()).unwrap();
+        let (stream, _other) = UnixStream::pair().unwrap();
+        let fd = stream.as_raw_fd();
+        ep.add(fd, epoll::EventFlags::IN).unwrap();
+        let mut client = WsClient::new(stream.into(), 7, true, None);
+        client.upgraded = true;
+        ws.clients.insert(fd, client);
+        ws.insert_peer_binding(fd, "peer", 42);
+        let sid = SessionId(3);
+        let rid = ws.next_peer_req_id(fd, "peer");
+        let attach = RemoteAttachedTerm {
+            binary_frames: false,
+            stream_id: 0,
+            snapshot_request: rid,
+        };
+        let pending = PendingRemoteAttach {
+            sid,
+            req_id: json!("term"),
+            deadline_ms: 4000,
+        };
+        ws.record_remote_attach(fd, "peer", sid, attach, pending)
+            .unwrap();
+        let watch = |path: &str, deadline_ms| PendingRemoteTranscript {
+            req_id: json!("history"),
+            sid: sid.0,
+            from_epoch: 0,
+            from_cursor: 0,
+            limit: 250,
+            harness: "agy".into(),
+            peer: "peer".into(),
+            path: path.into(),
+            deadline_ms,
+        };
+        // A silent lookup holds no upstream reference. An existing stream
+        // retains its reference even if an additional reader times out.
+        for path in ["", "active", "slow"] {
+            let id = ws.next_peer_req_id(fd, "peer");
+            ws.add_pending_remote_transcript(fd, "peer", id, watch(path, 5000));
+            if path == "slow" {
+                ws.transcript_started(fd, "peer", id);
+                assert!(ws.enqueue_waiting_remote_transcript_path(
+                    fd,
+                    "peer",
+                    path,
+                    watch(path, 5100),
+                ));
+            }
+        }
+        let key = WsV2State::peer_transcript_key(7, "peer", "active");
+        ws.transcript_path_refs.insert(key, 1);
+        let detach = ws.tick(&ep, 4000);
+        assert_eq!(detach.len(), 1);
+        assert_eq!(detach[0].0, 42);
+        assert!(matches!(&detach[0].1.message, Message::TerminalDetach(m) if m.session_id == sid));
+        assert!(ws.get_remote_attached(fd, "peer", sid).is_none());
+        assert!(ws.tick(&ep, 8999).is_empty());
+        assert_eq!(ws.pending_remote_transcript_count(fd, "peer"), 2);
+        let release = ws.tick(&ep, 9000);
+        assert_eq!(release.len(), 1);
+        assert_eq!(release[0].0, 42);
+        assert!(matches!(&release[0].1.message, Message::TranscriptUnwatch(m) if m.path == "slow"));
+        assert_eq!(ws.pending_remote_transcript_count(fd, "peer"), 0);
+        assert!(ws.tick(&ep, 10000).is_empty());
+    }
 }

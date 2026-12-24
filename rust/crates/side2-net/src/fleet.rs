@@ -55,6 +55,7 @@ const FLEET_WANTED_CAPS: u64 = WIRE_CAP_COMPACT_FRAMES
     | WIRE_CAP_TERMINAL_SEND_SIGNAL
     | WIRE_CAP_WORKSPACE_EDITS
     | side2_proto::WIRE_CAP_MCP_WORKSPACE
+    | side2_proto::WIRE_CAP_TRANSCRIPT_BLOCKS
     | WIRE_CAP_IMAGE_UPLOAD
     | WIRE_CAP_AGENT_V1
     | WIRE_CAP_AGENT_SUBMIT
@@ -64,6 +65,10 @@ const FLEET_WANTED_CAPS: u64 = WIRE_CAP_COMPACT_FRAMES
 #[derive(Debug, Clone)]
 pub enum FleetAction {
     PeerUpdated(FleetPeerInfo),
+    TranscriptStarted {
+        cookie: u64,
+        request_id: RequestId,
+    },
     ClientSend {
         cookie: u64,
         packet: Packet,
@@ -161,6 +166,7 @@ struct Peer {
     tx_offset: usize,
     tx_queued_bytes: usize,
     rx_buf: Vec<u8>,
+    transcript_rx: crate::transcript_blocks::TranscriptReceiver,
     stderr_buf: Vec<u8>,
     want_write: bool,
 
@@ -224,6 +230,7 @@ impl Peer {
             tx_offset: 0,
             tx_queued_bytes: 0,
             rx_buf: Vec::new(),
+            transcript_rx: Default::default(),
             stderr_buf: Vec::new(),
             want_write: false,
             targets,
@@ -1171,6 +1178,7 @@ impl FleetMesh {
         peer.state = FleetPeerState::Connecting;
         peer.phase = HandshakePhase::WaitHelloV5;
         peer.rx_buf.clear();
+        peer.transcript_rx = Default::default();
         peer.stderr_buf.clear();
         peer.tx_queue.clear();
         peer.tx_offset = 0;
@@ -1287,6 +1295,11 @@ impl FleetMesh {
 
         for pkt in packets {
             self.handle_peer_packet(ep, id, pkt);
+            // A protocol failure may have torn down the peer. The rest of
+            // this read belongs to the retired connection, including EOF.
+            if !self.fd_to_peer.contains_key(&fd) {
+                return;
+            }
         }
 
         if let Some(reason) = eof_err {
@@ -1355,6 +1368,7 @@ impl FleetMesh {
         peer.tx_offset = 0;
         peer.tx_queued_bytes = 0;
         peer.rx_buf.clear();
+        peer.transcript_rx = Default::default();
         peer.want_write = false;
         peer.ping_inflight = false;
         peer.session_refs.clear();
@@ -1455,6 +1469,36 @@ impl FleetMesh {
             return;
         };
         peer.last_seen_ms = now;
+
+        let negotiated = peer.phase == HandshakePhase::Connected
+            && peer.capabilities & side2_proto::WIRE_CAP_TRANSCRIPT_BLOCKS != 0;
+        let first = match &pkt.message {
+            Message::TranscriptBlock(b) if b.offset == 0 && pkt.request_id.0 != 0 => {
+                Some(pkt.request_id)
+            }
+            _ => None,
+        };
+        let pkt = match peer.transcript_rx.accept(pkt, negotiated) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                if let Some(PendingRoute::Client {
+                    cookie,
+                    orig_req_id,
+                    ..
+                }) = first.and_then(|id| peer.pending.get(&id))
+                {
+                    self.actions.push_back(FleetAction::TranscriptStarted {
+                        cookie: *cookie,
+                        request_id: *orig_req_id,
+                    });
+                }
+                return;
+            }
+            Err(reason) => {
+                self.handle_peer_io_error(ep, id, reason);
+                return;
+            }
+        };
 
         // Handle heartbeat Pong directly.
         if let Message::Pong(p) = &pkt.message {

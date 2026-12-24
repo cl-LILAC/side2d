@@ -85,6 +85,7 @@ const SUPPORTED_WIRE_CAPS: u64 = WIRE_CAP_COMPACT_FRAMES
     | WIRE_CAP_TERMINAL_SEND_SIGNAL
     | WIRE_CAP_WORKSPACE_EDITS
     | side2_proto::WIRE_CAP_MCP_WORKSPACE
+    | side2_proto::WIRE_CAP_TRANSCRIPT_BLOCKS
     | WIRE_CAP_IMAGE_UPLOAD
     | WIRE_CAP_PROMPT_V2
     | WIRE_CAP_AGENT_V1;
@@ -229,6 +230,7 @@ struct Client {
     last_frame_ms: u64,
     incoming: Vec<u8>,
     outgoing: VecDeque<(Rc<Vec<u8>>, usize)>,
+    transcripts: crate::transcript_blocks::TranscriptQueue,
     queued: usize,
     attached: BTreeSet<SessionId>,
     last_sent: BTreeMap<SessionId, Generation>,
@@ -258,6 +260,7 @@ impl Client {
             last_frame_ms: 0,
             incoming: Vec::new(),
             outgoing: VecDeque::new(),
+            transcripts: Default::default(),
             queued: 0,
             attached: BTreeSet::new(),
             last_sent: BTreeMap::new(),
@@ -813,7 +816,7 @@ impl DaemonServer {
             if !c.closing {
                 flags |= epoll::EventFlags::IN;
             }
-            if !c.outgoing.is_empty() {
+            if !c.outgoing.is_empty() || !c.transcripts.is_empty() {
                 flags |= epoll::EventFlags::OUT;
             }
             let _ = self.ep.modify(fd, flags);
@@ -843,7 +846,7 @@ impl DaemonServer {
             c.drop_flag = true;
             return;
         }
-        if blob.len() > QUEUE_LIMIT.saturating_sub(c.queued) {
+        if blob.len() > QUEUE_LIMIT.saturating_sub(c.queued + c.transcripts.bytes()) {
             c.drop_flag = true;
             return;
         }
@@ -852,6 +855,33 @@ impl DaemonServer {
         c.outgoing.push_back((blob, 0));
         if was_empty {
             self.arm_client_fd(fd);
+        }
+    }
+
+    fn enqueue_reply(&mut self, fd: RawFd, request_id: RequestId, message: Message) {
+        let message = match message {
+            Message::TranscriptUpdate(update) => {
+                let Some(c) = self.clients.get_mut(&fd) else {
+                    return;
+                };
+                if c.capabilities & side2_proto::WIRE_CAP_TRANSCRIPT_BLOCKS != 0 {
+                    let room = QUEUE_LIMIT.saturating_sub(c.queued + c.transcripts.bytes());
+                    if c.drop_flag || !c.transcripts.push(request_id, update, room) {
+                        c.drop_flag = true;
+                        return;
+                    }
+                    self.arm_client_fd(fd);
+                    return;
+                }
+                Message::TranscriptUpdate(update)
+            }
+            other => other,
+        };
+        if let Ok(raw) = encode(&Packet {
+            request_id,
+            message,
+        }) {
+            self.enqueue_to(fd, Rc::new(raw));
         }
     }
 
@@ -4536,9 +4566,7 @@ impl DaemonServer {
                     .get(&cfd)
                     .map(|c| c.cookie)
                     .ok_or_else(|| Problem::io("client gone"))?;
-                let upd = self
-                    .transcript_watcher
-                    .watch(cookie, &m.path, m.offset, m.max_bytes)?;
+                let upd = self.watch_transcript(cookie, &m.path, m.offset, m.max_bytes)?;
                 Message::TranscriptUpdate(upd)
             }
             Message::TranscriptUnwatch(m) => {
@@ -4663,7 +4691,7 @@ impl DaemonServer {
         if n == 0 {
             if let Some(c) = self.clients.get_mut(&cfd) {
                 c.closing = true;
-                if c.outgoing.is_empty() {
+                if c.outgoing.is_empty() && c.transcripts.is_empty() {
                     c.drop_flag = true;
                 }
             }
@@ -4893,12 +4921,7 @@ impl DaemonServer {
             }
             match self.handle_request(cfd, pkt.message) {
                 Ok((reply, replay_from)) => {
-                    if let Ok(raw) = encode(&Packet {
-                        request_id: rid,
-                        message: reply,
-                    }) {
-                        self.enqueue_to(cfd, Rc::new(raw));
-                    }
+                    self.enqueue_reply(cfd, rid, reply);
                     if let Some(seq) = replay_from {
                         self.replay_events_to_client(cfd, seq);
                     }
@@ -4924,6 +4947,22 @@ impl DaemonServer {
             let Some(c) = self.clients.get_mut(&cfd) else {
                 return;
             };
+            // Never interrupt a partially written frame. Stage at most one
+            // history block per writable event, behind interactive traffic.
+            if c.outgoing.is_empty() && !c.transcripts.is_empty() {
+                if c.caller.expires_at_ms != 0 && wall_now_ms() >= c.caller.expires_at_ms {
+                    c.drop_flag = true;
+                    return;
+                }
+                if let Some(packet) = c.transcripts.next_packet() {
+                    let Ok(raw) = encode(&packet) else {
+                        c.drop_flag = true;
+                        return;
+                    };
+                    c.queued += raw.len();
+                    c.outgoing.push_back((Rc::new(raw), 0));
+                }
+            }
             while let Some((buf, off)) = c.outgoing.front_mut() {
                 let slice = &buf[*off..];
                 let n = unsafe {
@@ -4956,7 +4995,7 @@ impl DaemonServer {
                     drained = true;
                 }
             }
-            if c.closing && c.outgoing.is_empty() {
+            if c.closing && c.outgoing.is_empty() && c.transcripts.is_empty() {
                 c.drop_flag = true;
             }
         }
@@ -5147,6 +5186,19 @@ impl DaemonServer {
         }
     }
 
+    pub(crate) fn watch_transcript(
+        &mut self,
+        cookie: u64,
+        path: &str,
+        offset: u64,
+        max_bytes: u32,
+    ) -> Result<side2_proto::TranscriptUpdate, Problem> {
+        self.transcript_watcher
+            .ensure_registered(|fd| self.ep.add(fd, epoll::EventFlags::IN))?;
+        self.transcript_watcher
+            .watch(cookie, path, offset, max_bytes)
+    }
+
     fn drain_transcript_watcher(&mut self, poll_inotify: bool) {
         let updates = if poll_inotify {
             self.transcript_watcher.drain()
@@ -5166,12 +5218,7 @@ impl DaemonServer {
                 .find(|(_, c)| c.cookie == cookie && c.ready && !c.drop_flag && !c.closing)
                 .map(|(&fd, _)| fd);
             if let Some(cfd) = target_fd {
-                if let Ok(raw) = encode(&Packet {
-                    request_id: RequestId(0),
-                    message: Message::TranscriptUpdate(upd),
-                }) {
-                    self.enqueue_to(cfd, Rc::new(raw));
-                }
+                self.enqueue_reply(cfd, RequestId(0), Message::TranscriptUpdate(upd));
             }
         }
     }
@@ -5320,7 +5367,10 @@ impl DaemonServer {
                 let snap = self.build_activity_snapshot();
                 self.activity.push(now, snap);
             }
-            self.ws_v2.tick(&self.ep, now);
+            for (cookie, packet) in self.ws_v2.tick(&self.ep, now) {
+                self.fleet.forward_from_client(&self.ep, cookie, packet);
+            }
+            self.drain_fleet_actions();
             self.ws_v2.flush_terminal_frames(
                 &self.ep,
                 &self.terminals,

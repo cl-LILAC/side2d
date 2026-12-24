@@ -600,6 +600,11 @@ impl DaemonServer {
                 FleetAction::PeerUpdated(peer) => {
                     self.emit(Message::FleetPeerUpdated(FleetPeerUpdated { peer }), None);
                 }
+                FleetAction::TranscriptStarted { cookie, request_id } => {
+                    if let Some((fd, _, peer)) = self.ws_peer_cookie_owner.get(&cookie) {
+                        self.ws_v2.transcript_started(*fd, peer, request_id.0);
+                    }
+                }
                 FleetAction::ClientSend { cookie, packet } => {
                     if let Some((wfd, cid, peer_id)) = self.ws_peer_cookie_owner.get(&cookie).cloned()
                     {
@@ -688,6 +693,21 @@ impl DaemonServer {
                 cfd,
                 client_id,
                 &json_err_response(&r.req_id, "io", "peer disconnected during transcript subscription"),
+            );
+        }
+    }
+
+    fn abandon_failed_snapshot(&mut self, cfd: RawFd, peer_id: &str, sid: SessionId) {
+        // The fleet counts observation from the moment the attach is sent.
+        // Drop just this binding's interest, even if the peer refused it.
+        if let Some((cookie, _)) = self.ws_v2.detach_remote_term(cfd, peer_id, sid) {
+            self.fleet.forward_from_client(
+                &self.ep,
+                cookie,
+                Packet {
+                    request_id: RequestId(0),
+                    message: Message::TerminalDetach(TerminalDetach { session_id: sid }),
+                },
             );
         }
     }
@@ -806,15 +826,26 @@ impl DaemonServer {
                                 self.drain_fleet_actions();
                             }
                             _ => {
+                                let (code, message) = match &pkt.message {
+                                    Message::ErrorResponse(e)
+                                        if e.message
+                                            == crate::transcript_lookup::AMBIGUOUS_CHAT =>
+                                    {
+                                        (
+                                            "transcript_unverified",
+                                            crate::transcript_lookup::AMBIGUOUS_CHAT,
+                                        )
+                                    }
+                                    Message::ErrorResponse(e) if e.code == ErrorCode::Io => {
+                                        ("io", "remote transcript lookup failed")
+                                    }
+                                    _ => ("not_found", "no transcript found for peer session"),
+                                };
                                 self.ws_v2.send_client_json_if_id(
                                     &self.ep,
                                     cfd,
                                     client_id,
-                                    &json_err_response(
-                                        &r.req_id,
-                                        "not_found",
-                                        "no transcript found for peer session",
-                                    ),
+                                    &json_err_response(&r.req_id, code, message),
                                 );
                             }
                         }
@@ -869,15 +900,25 @@ impl DaemonServer {
                                 }
                             }
                             _ => {
+                                // Only forward known, path-free diagnostics across a scoped route.
+                                let (code, message) = match &pkt.message {
+                                    Message::ErrorResponse(e)
+                                        if matches!(
+                                            e.message.as_str(),
+                                            side2_core::WATCHER_UNAVAILABLE
+                                                | side2_core::WATCHER_CAPACITY
+                                                | side2_core::WATCH_LIMIT
+                                        ) =>
+                                    {
+                                        ("watcher_unavailable", e.message.as_str())
+                                    }
+                                    _ => ("io", "remote transcript watch failed"),
+                                };
                                 self.ws_v2.send_client_json_if_id(
                                     &self.ep,
                                     cfd,
                                     client_id,
-                                    &json_err_response(
-                                        &r.req_id,
-                                        "io",
-                                        "remote transcript watch failed",
-                                    ),
+                                    &json_err_response(&r.req_id, code, message),
                                 );
                                 if !self
                                     .ws_v2
@@ -937,7 +978,7 @@ impl DaemonServer {
                             );
                             self.send_remote_frame_to_ws(cfd, client_id, peer_id, &attached, &frame);
                         } else {
-                            self.ws_v2.detach_remote_term(cfd, peer_id, pending.sid);
+                            self.abandon_failed_snapshot(cfd, peer_id, pending.sid);
                             self.ws_v2.send_client_json_if_id(
                                 &self.ep,
                                 cfd,
@@ -966,7 +1007,7 @@ impl DaemonServer {
                 if let Some((pending, _)) =
                     self.ws_v2.take_pending_remote_attach(cfd, peer_id, req_id_num)
                 {
-                    self.ws_v2.detach_remote_term(cfd, peer_id, pending.sid);
+                    self.abandon_failed_snapshot(cfd, peer_id, pending.sid);
                     let code = map_problem_code(&Problem::new(err.code, err.message.clone()));
                     self.ws_v2.send_client_json_if_id(
                         &self.ep,

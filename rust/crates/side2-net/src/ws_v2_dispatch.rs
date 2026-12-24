@@ -2410,7 +2410,7 @@ impl DaemonServer {
         let initial = if already_watched {
             None
         } else {
-            Some(self.transcript_watcher.watch(
+            Some(self.watch_transcript(
                 WS_V2_TRANSCRIPT_COOKIE,
                 &canon,
                 side2_core::RECENT_OFFSET,

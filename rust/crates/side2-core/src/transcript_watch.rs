@@ -443,6 +443,54 @@ fn stat_mtime_ms(st: &libc::stat) -> u64 {
     }
 }
 
+#[derive(serde::Deserialize, PartialEq)]
+struct AgyStep {
+    step_index: u64,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+/// Compare the last complete record, not file sizes (the two encodings
+/// differ). Bound I/O to the usual tail window and skip large JSON fields.
+fn agy_last_step(log: &OpenedTranscript) -> Option<AgyStep> {
+    let n = usize::try_from(log.info.st_size).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let mut len = 8192.min(n);
+    loop {
+        let mut buf = vec![0u8; len];
+        let used = unsafe {
+            libc::pread(
+                log.fd.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                len,
+                (n - len) as libc::off_t,
+            )
+        };
+        if used != len as isize || buf.pop() != Some(b'\n') {
+            return None;
+        }
+        if let Some(i) = buf.iter().rposition(|&b| b == b'\n') {
+            return serde_json::from_slice(&buf[i + 1..]).ok();
+        }
+        if len == n {
+            return serde_json::from_slice(&buf).ok();
+        }
+        if len >= MAX_CHUNK_BYTES as usize {
+            return None;
+        }
+        len = (len * 2).min(n);
+    }
+}
+
+fn agy_full_is_current(compact: &OpenedTranscript, full: &OpenedTranscript) -> bool {
+    full.info.st_uid == compact.info.st_uid
+        && full.info.st_nlink == 1
+        && stat_mtime_ms(&full.info) >= stat_mtime_ms(&compact.info)
+        && agy_last_step(compact).is_some_and(|step| agy_last_step(full) == Some(step))
+}
+
 fn read_first_json_line(fd: RawFd) -> Option<serde_json::Value> {
     let mut buf = [0u8; 8192];
     let mut line = Vec::new();
@@ -658,15 +706,23 @@ pub fn find_transcript_until(
             }
         }
     } else {
-        // agy
+        // Sort conversations by the ordinary activity log. The larger
+        // companion should never change which conversation wins.
+        let mut add_agy = |cid: &str| {
+            let dir = home.join(AGY_ROOT).join(cid).join(".system_generated/logs");
+            let compact = dir.join("transcript.jsonl");
+            let candidate = if fs::symlink_metadata(&compact)
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                dir.join("transcript_full.jsonl")
+            } else {
+                compact
+            };
+            add(candidate, cid.to_string());
+        };
         if !id.is_empty() {
             if single_name(id) {
-                add(
-                    home.join(AGY_ROOT)
-                        .join(id)
-                        .join(".system_generated/logs/transcript.jsonl"),
-                    id.to_string(),
-                );
+                add_agy(id);
             }
         } else if let Ok((_, hist)) = open_transcript_or_history(&home, &home.join(AGY_HISTORY), true)
         {
@@ -701,12 +757,7 @@ pub fn find_transcript_until(
                         && workspace_path(ws) == cwd
                         && seen.insert(cid.to_string())
                     {
-                        add(
-                            home.join(AGY_ROOT)
-                                .join(cid)
-                                .join(".system_generated/logs/transcript.jsonl"),
-                            cid.to_string(),
-                        );
+                        add_agy(cid);
                     }
                 }
             }
@@ -722,11 +773,34 @@ pub fn find_transcript_until(
         if expired() {
             return TranscriptMatch::default();
         }
-        let Ok((real, file)) = open_transcript_or_history(&home, &cand_path, false) else {
+        let opened = if h == "agy" {
+            // A symlink to another conversation must never inherit this ID.
+            open_transcript_pinned(&home, &cand_path).map(|file| (cand_path, file))
+        } else {
+            open_transcript_or_history(&home, &cand_path, false)
+        };
+        let Ok((mut real, file)) = opened else {
             continue;
         };
         if stat_mtime_ms(&file.info) < earliest_ms {
             break;
+        }
+        if h == "agy"
+            && real.ends_with("transcript_full.jsonl")
+            && (file.info.st_nlink != 1 || agy_last_step(&file).is_none())
+        {
+            continue;
+        }
+        if h == "agy" && real.ends_with("transcript.jsonl") {
+            // The compact log replaces the middle of long replies with a byte
+            // count. Use the same conversation's full JSONL when it has
+            // caught up. Older clients may only have the compact file.
+            let full_path = real.with_file_name("transcript_full.jsonl");
+            if let Ok(full) = open_transcript_pinned(&home, &full_path) {
+                if agy_full_is_current(&file, &full) {
+                    real = full_path;
+                }
+            }
         }
         if h == "codex" && (id.is_empty() || cand_id != id) {
             let mut matched = String::new();
@@ -849,14 +923,40 @@ pub struct TranscriptWatcher {
     round_robin_cursor: String,
 }
 
+pub const WATCHER_UNAVAILABLE: &str = "Chat watcher unavailable";
+pub const WATCHER_CAPACITY: &str =
+    "Chat watcher unavailable: check the host's inotify instance and file descriptor limits";
+pub const WATCH_LIMIT: &str = "Chat watcher unavailable: check the host's inotify watch limit";
+
+fn open_inotify() -> Result<OwnedFd, Problem> {
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        return Err(Problem::io(match err.raw_os_error() {
+            Some(libc::EMFILE | libc::ENFILE) => WATCHER_CAPACITY,
+            _ => WATCHER_UNAVAILABLE,
+        }));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn watch_error() -> Problem {
+    Problem::io(
+        if io::Error::last_os_error().raw_os_error() == Some(libc::ENOSPC) {
+            WATCH_LIMIT
+        } else {
+            "cannot watch transcript directory"
+        },
+    )
+}
+
 impl TranscriptWatcher {
     pub fn new() -> Self {
-        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
-        let inotify_fd = if fd >= 0 {
-            Some(unsafe { OwnedFd::from_raw_fd(fd) })
-        } else {
-            None
-        };
+        let inotify_fd = open_inotify()
+            .map_err(|e| {
+                eprintln!("side2d: {}. Retrying on the next subscription.", e.message);
+            })
+            .ok();
         Self {
             inotify_fd,
             path_subs: BTreeMap::new(),
@@ -866,6 +966,20 @@ impl TranscriptWatcher {
             pending_dirty: BTreeSet::new(),
             round_robin_cursor: String::new(),
         }
+    }
+
+    /// Retry after startup resource pressure. Only publish the descriptor
+    /// once the event loop is listening, so a failed registration can retry.
+    pub fn ensure_registered(
+        &mut self,
+        register: impl FnOnce(RawFd) -> Result<(), Problem>,
+    ) -> Result<(), Problem> {
+        if self.inotify_fd.is_none() {
+            let fd = open_inotify()?;
+            register(fd.as_raw_fd())?;
+            self.inotify_fd = Some(fd);
+        }
+        Ok(())
     }
 
     pub fn raw_fd(&self) -> Option<RawFd> {
@@ -883,13 +997,13 @@ impl TranscriptWatcher {
     fn acquire_dir_watch(&mut self, dir: &str) -> Result<(), Problem> {
         let ifd = self
             .raw_fd()
-            .ok_or_else(|| Problem::io("inotify unavailable"))?;
+            .ok_or_else(|| Problem::io(WATCHER_UNAVAILABLE))?;
         let cdir = CString::new(dir).map_err(|_| Problem::invalid("invalid dir path"))?;
         if let Some(dw) = self.dir_watches.get_mut(dir) {
             if dw.wd < 0 {
                 let wd = unsafe { libc::inotify_add_watch(ifd, cdir.as_ptr(), WATCH_MASK) };
                 if wd < 0 {
-                    return Err(Problem::io("cannot watch transcript directory"));
+                    return Err(watch_error());
                 }
                 dw.wd = wd;
                 self.wd_to_dirs
@@ -902,7 +1016,7 @@ impl TranscriptWatcher {
         }
         let wd = unsafe { libc::inotify_add_watch(ifd, cdir.as_ptr(), WATCH_MASK) };
         if wd < 0 {
-            return Err(Problem::io("cannot watch transcript directory"));
+            return Err(watch_error());
         }
         self.dir_watches
             .insert(dir.to_string(), DirWatch { wd, refs: 1 });
@@ -1012,7 +1126,7 @@ impl TranscriptWatcher {
         max_bytes: u32,
     ) -> Result<TranscriptUpdate, Problem> {
         if self.inotify_fd.is_none() {
-            return Err(Problem::io("inotify unavailable"));
+            return Err(Problem::io(WATCHER_UNAVAILABLE));
         }
         let (home, real) = canonicalize_transcript_path(path)?;
         let canonical = real.to_string_lossy().into_owned();
@@ -1471,5 +1585,29 @@ impl TranscriptWatcher {
 impl Default for TranscriptWatcher {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn watcher_recovers_without_leaking_or_double_registering() {
+        let mut w = TranscriptWatcher::new();
+        w.inotify_fd.take();
+        assert!(w
+            .ensure_registered(|_| Err(Problem::io("poll failure")))
+            .is_err());
+        assert!(w.raw_fd().is_none());
+        let mut registered = None;
+        w.ensure_registered(|fd| {
+            registered = Some(fd);
+            Ok(())
+        })
+        .unwrap();
+        assert!(registered.is_some());
+        assert_eq!(w.raw_fd(), registered);
+        w.ensure_registered(|_| panic!("registered twice")).unwrap();
     }
 }
