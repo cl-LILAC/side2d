@@ -60,12 +60,14 @@ def simulate(role, cid, filename):
             out.write(data)
 
 
-if __name__ == "__main__" and len(sys.argv) == 4:
-    simulate(*sys.argv[1:])
+if __name__ == "__main__" and len(sys.argv) == 5 and sys.argv[1] == "--simulate":
+    simulate(*sys.argv[2:])
     sys.exit(0)
 
 from mcp_test_client import Bridge
-from ws_v2_test import UnixWsClient, register_peer, start_daemon, stop_daemon
+from ws_v2_test import (
+    UnixWsClient, register_peer, start_daemon, stop_daemon, track_fixture_holder,
+)
 
 
 def wait(fn, timeout=10):
@@ -119,13 +121,27 @@ def run(exe, root, held=False, routed=False, guards=False, disabled=False):
         def listing():
             return {int(s["session_id"]): s for s in tool(m, "list_terminals")["terminals"]}
 
+        # Retain a pidfd fallback in case a failed assertion or a lost daemon
+        # connection prevents normal teardown through the test socket.
+        held_processes = stack.enter_context(ExitStack())
+
         def cleanup():
+            # A close on a live terminal only signals the child. Close the
+            # exited records too, before the temporary state directory goes
+            # away and the detached holders can no longer be reached.
+            for sid, session in listing().items():
+                if session["alive"]:
+                    ok(local, "terminal.close", session_id=str(sid), signal="SIGKILL")
+            wait(lambda: not any(s["alive"] for s in listing().values()))
             for sid in listing():
-                local.call("terminal.close", dict(session_id=str(sid), signal="SIGKILL"))
+                ok(local, "terminal.close", session_id=str(sid))
+            if held:
+                holders = root / "state" / "holders"
+                wait(lambda: not any(holders.glob("term-*.sock")))
         stack.callback(cleanup)
 
         def spawn(cid, role, n, space=False):
-            argv = [str(agy), "-I", str(Path(__file__).resolve()), role, cid,
+            argv = [str(agy), "-I", str(Path(__file__).resolve()), "--simulate", role, cid,
                     f"cli-20261224_{n:06d}.log"]
             if role == "writer" and held and n == 2:
                 # A real job-control shell keeps the successor as its foreground job.
@@ -135,6 +151,8 @@ def run(exe, root, held=False, routed=False, guards=False, disabled=False):
                 result = tool(m, "create_space", name="fixture", **args)
             else:
                 result = tool(m, "create_tab", space_name="fixture", **args)
+            if held:
+                track_fixture_holder(held_processes, root, result["session_id"])
             wait((base / f"{cid}-{role}").exists)
             return int(result["session_id"])
 
@@ -151,6 +169,9 @@ def run(exe, root, held=False, routed=False, guards=False, disabled=False):
         transcript = chat(cid)
         old = spawn(cid, "old", 1, space=True)
         wait(lambda: listing()[old]["agent_status"]["external_session_id"] == cid)
+        if routed:
+            wait(lambda: any(p["id"] == "peer2" and p["state"] == "connected"
+                             for p in ok(client, "fleet.status")["hosts"]))
         original = ok(client, "transcript.subscribe", session_id=str(old), limit=250, **peer)
         assert len(original["entries"]) == 250
         # The CLI updater can rename the original binary while it is running.
