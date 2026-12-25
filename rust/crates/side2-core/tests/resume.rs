@@ -5,6 +5,7 @@ use side2_proto::{
 };
 use std::collections::BTreeSet;
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 
 const ID: &str = "01a295ff-0000-7000-8000-00000000000a";
@@ -14,9 +15,15 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new(name: &str) -> (Self, WorkspaceStore) {
-        let path = std::env::temp_dir().join(format!("side2-resume-{}-{name}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        let mut store = WorkspaceStore::open(&path).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "side2-resume-{}-{name}",
+            side2_crypto::random_hex(6)
+        ));
+        // WorkspaceStore rejects existing state directories with group or
+        // other permissions. Keep the fixture private even under umask 0022.
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let dir = Self(path);
+        let mut store = WorkspaceStore::open(&dir.0).unwrap();
         store
             .space_create(
                 &SpaceCreate {
@@ -27,7 +34,7 @@ impl Fixture {
                 true,
             )
             .unwrap();
-        (Self(path), store)
+        (dir, store)
     }
 }
 
