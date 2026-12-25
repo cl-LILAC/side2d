@@ -40,6 +40,7 @@ const MAX_PEER_TX_QUEUE: usize = 16 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 4096;
 const PING_INTERVAL_MS: u64 = 10_000;
 const PING_TIMEOUT_MS: u64 = 20_000;
+const HANDSHAKE_STEP_TIMEOUT_MS: u64 = 20_000;
 const INITIAL_BACKOFF_MS: u32 = 1_000;
 const MAX_BACKOFF_MS: u32 = 30_000;
 const KILL_GRACE_MS: u64 = 500;
@@ -136,7 +137,7 @@ enum PendingRoute {
         expect_prompt_v2_list: bool,
         expect_prompt_v2_result: bool,
     },
-    Handshake,
+    Handshake { deadline_ms: u64 },
 }
 
 struct Peer {
@@ -282,6 +283,15 @@ impl Peer {
         let id = RequestId(self.next_req_id);
         self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
         id
+    }
+
+    fn begin_handshake_step(&mut self, phase: HandshakePhase) -> RequestId {
+        self.phase = phase;
+        let request_id = self.alloc_req_id();
+        let deadline_ms = steady_now_ms().saturating_add(HANDSHAKE_STEP_TIMEOUT_MS);
+        self.pending
+            .insert(request_id, PendingRoute::Handshake { deadline_ms });
+        request_id
     }
 
     fn enqueue(&mut self, ep: &Epoll, pkt: &Packet) -> bool {
@@ -990,7 +1000,7 @@ impl FleetMesh {
         let ids: Vec<String> = self.peers.keys().cloned().collect();
         for id in ids {
             let mut do_connect = false;
-            let mut do_timeout = false;
+            let mut timeout_reason = None;
             let mut expired_rpcs: Vec<(u64, Problem)> = Vec::new();
 
             if let Some(peer) = self.peers.get_mut(&id) {
@@ -1009,18 +1019,20 @@ impl FleetMesh {
                     do_connect = true;
                 }
 
-                // Expire timed-out internal RPCs.
+                // Only a matching handshake reply starts a new deadline.
+                // Unrelated terminal activity cannot keep a stalled peer alive.
                 let mut dead_reqs = Vec::new();
                 for (&req_id, route) in &peer.pending {
-                    if let PendingRoute::InternalRpc {
-                        call_id,
-                        deadline_ms,
-                        ..
-                    } = route
-                    {
-                        if now_ms >= *deadline_ms {
-                            dead_reqs.push((req_id, *call_id));
+                    match route {
+                        PendingRoute::InternalRpc {
+                            call_id,
+                            deadline_ms,
+                            ..
+                        } if now_ms >= *deadline_ms => dead_reqs.push((req_id, *call_id)),
+                        PendingRoute::Handshake { deadline_ms } if now_ms >= *deadline_ms => {
+                            timeout_reason = Some("fleet handshake timeout");
                         }
+                        _ => {}
                     }
                 }
                 for (req_id, call_id) in dead_reqs {
@@ -1032,7 +1044,7 @@ impl FleetMesh {
                 if peer.state == FleetPeerState::Connected {
                     if peer.ping_inflight {
                         if now_ms.saturating_sub(peer.ping_sent_ms) >= PING_TIMEOUT_MS {
-                            do_timeout = true;
+                            timeout_reason = Some("heartbeat timeout");
                         }
                     } else if peer.next_ping_ms > 0 && now_ms >= peer.next_ping_ms {
                         if (peer.capabilities & WIRE_CAP_HEARTBEAT) != 0 {
@@ -1064,8 +1076,8 @@ impl FleetMesh {
                     reply: Err(prob),
                 });
             }
-            if do_timeout {
-                self.handle_peer_io_error(ep, &id, "heartbeat timeout");
+            if let Some(reason) = timeout_reason {
+                self.handle_peer_io_error(ep, &id, reason);
             } else if do_connect {
                 self.connect_peer(ep, &id);
             }
@@ -1099,7 +1111,9 @@ impl FleetMesh {
                 }
             }
             for route in p.pending.values() {
-                if let PendingRoute::InternalRpc { deadline_ms, .. } = route {
+                if let PendingRoute::InternalRpc { deadline_ms, .. }
+                | PendingRoute::Handshake { deadline_ms } = route
+                {
                     consider(deadline_ms.saturating_sub(now_ms));
                 }
             }
@@ -1176,7 +1190,6 @@ impl FleetMesh {
         peer.active_target = target;
         peer.transport = transport;
         peer.state = FleetPeerState::Connecting;
-        peer.phase = HandshakePhase::WaitHelloV5;
         peer.rx_buf.clear();
         peer.transcript_rx = Default::default();
         peer.stderr_buf.clear();
@@ -1191,8 +1204,7 @@ impl FleetMesh {
         self.fd_to_peer.insert(efd, (id.to_string(), true));
         self.pid_to_peer.insert(pid, id.to_string());
 
-        let req = peer.alloc_req_id();
-        peer.pending.insert(req, PendingRoute::Handshake);
+        let req = peer.begin_handshake_step(HandshakePhase::WaitHelloV5);
         let _ = peer.enqueue(
             ep,
             &Packet {
@@ -1405,7 +1417,7 @@ impl FleetMesh {
                         },
                     });
                 }
-                PendingRoute::Handshake => {}
+                PendingRoute::Handshake { .. } => {}
             }
         }
 
@@ -1517,9 +1529,19 @@ impl FleetMesh {
             return;
         }
 
-        // Handshake progression.
+        // Owners can publish updates immediately after Hello. A push has
+        // request ID zero and must never consume a capabilities or snapshot
+        // reply. In particular, losing ServerCapabilities disables Chat for
+        // the entire connection even though the peer looks connected.
         if peer.phase != HandshakePhase::Connected {
-            self.handle_handshake_packet(ep, id, pkt);
+            if pkt.request_id.0 == 0 {
+                self.handle_peer_push(id, pkt);
+            } else if matches!(
+                peer.pending.get(&pkt.request_id),
+                Some(PendingRoute::Handshake { .. })
+            ) {
+                self.handle_handshake_packet(ep, id, pkt);
+            }
             return;
         }
 
@@ -1548,9 +1570,8 @@ impl FleetMesh {
                     peer.daemon_id = w.daemon_id;
                     peer.protocol_version = w.version;
                     peer.terminals = w.terminals;
-                    peer.phase = HandshakePhase::WaitNegotiate;
-                    let req = peer.alloc_req_id();
-                    peer.pending.insert(req, PendingRoute::Handshake);
+                    peer.capabilities = 0;
+                    let req = peer.begin_handshake_step(HandshakePhase::WaitNegotiate);
                     let _ = peer.enqueue(
                         ep,
                         &Packet {
@@ -1565,9 +1586,7 @@ impl FleetMesh {
                     );
                 }
                 Message::ErrorResponse(e) if e.code == ErrorCode::Version => {
-                    peer.phase = HandshakePhase::WaitHelloV4;
-                    let req = peer.alloc_req_id();
-                    peer.pending.insert(req, PendingRoute::Handshake);
+                    let req = peer.begin_handshake_step(HandshakePhase::WaitHelloV4);
                     let _ = peer.enqueue(
                         ep,
                         &Packet {
@@ -1583,7 +1602,7 @@ impl FleetMesh {
                     let msg = e.message;
                     self.handle_peer_io_error(ep, id, &msg);
                 }
-                _ => {}
+                _ => self.handle_peer_io_error(ep, id, "invalid fleet hello reply"),
             },
             HandshakePhase::WaitHelloV4 => match pkt.message {
                 Message::Welcome(w) => {
@@ -1594,9 +1613,7 @@ impl FleetMesh {
                     self.send_handshake_workspace(ep, id);
                 }
                 Message::ErrorResponse(e) if e.code == ErrorCode::Version => {
-                    peer.phase = HandshakePhase::WaitHelloV1;
-                    let req = peer.alloc_req_id();
-                    peer.pending.insert(req, PendingRoute::Handshake);
+                    let req = peer.begin_handshake_step(HandshakePhase::WaitHelloV1);
                     let _ = peer.enqueue(
                         ep,
                         &Packet {
@@ -1612,7 +1629,7 @@ impl FleetMesh {
                     let msg = e.message;
                     self.handle_peer_io_error(ep, id, &msg);
                 }
-                _ => {}
+                _ => self.handle_peer_io_error(ep, id, "invalid fleet hello reply"),
             },
             HandshakePhase::WaitHelloV1 => match pkt.message {
                 Message::Welcome(w) => {
@@ -1626,7 +1643,7 @@ impl FleetMesh {
                     let msg = e.message;
                     self.handle_peer_io_error(ep, id, &msg);
                 }
-                _ => {}
+                _ => self.handle_peer_io_error(ep, id, "invalid fleet hello reply"),
             },
             HandshakePhase::WaitNegotiate => {
                 if let Message::ServerCapabilities(sc) = pkt.message {
@@ -1638,9 +1655,7 @@ impl FleetMesh {
                 if let Message::WorkspaceState(ws) = pkt.message {
                     peer.workspace = ws;
                 }
-                peer.phase = HandshakePhase::WaitAgents;
-                let req = peer.alloc_req_id();
-                peer.pending.insert(req, PendingRoute::Handshake);
+                let req = peer.begin_handshake_step(HandshakePhase::WaitAgents);
                 let _ = peer.enqueue(
                     ep,
                     &Packet {
@@ -1656,9 +1671,7 @@ impl FleetMesh {
                         peer.agent_statuses.insert(item.session_id, item);
                     }
                 }
-                peer.phase = HandshakePhase::WaitPrompts;
-                let req = peer.alloc_req_id();
-                peer.pending.insert(req, PendingRoute::Handshake);
+                let req = peer.begin_handshake_step(HandshakePhase::WaitPrompts);
                 let msg = if (peer.capabilities & WIRE_CAP_PROMPT_V2) != 0 {
                     Message::PromptsV2Read(PromptsV2Read {})
                 } else {
@@ -1721,9 +1734,7 @@ impl FleetMesh {
 
     fn send_handshake_workspace(&mut self, ep: &Epoll, id: &str) {
         if let Some(peer) = self.peers.get_mut(id) {
-            peer.phase = HandshakePhase::WaitWorkspace;
-            let req = peer.alloc_req_id();
-            peer.pending.insert(req, PendingRoute::Handshake);
+            let req = peer.begin_handshake_step(HandshakePhase::WaitWorkspace);
             let _ = peer.enqueue(
                 ep,
                 &Packet {
@@ -1770,7 +1781,7 @@ impl FleetMesh {
         }
 
         match route {
-            PendingRoute::Handshake => {}
+            PendingRoute::Handshake { .. } => {}
             PendingRoute::Client {
                 cookie,
                 orig_req_id,
@@ -1930,6 +1941,12 @@ impl FleetMesh {
                 peer_changed = true;
             }
             _ => {}
+        }
+
+        // Keep changes since the last snapshot, but publish the initial
+        // mirror only once the remaining handshake replies have arrived.
+        if peer.phase != HandshakePhase::Connected {
+            return;
         }
 
         // Fan out push event to bound clients based on subscription & capability filters.
@@ -2448,3 +2465,6 @@ fn resolve_fleet_config_path() -> Option<PathBuf> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests;

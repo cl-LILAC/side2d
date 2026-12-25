@@ -19,6 +19,10 @@ checks. A bearer token over TCP does not grant desktop access.
 - `fleet.peer.upsert`, `fleet.peer.remove` and `fleet.peer.reconnect`
   operate on the local hub and take a `peer_id`. Upsert also accepts
   `ssh`, `label` and `auto_connect`. Read the result with `fleet.status`.
+  Wait for `connected` before routing a request. During setup the hub applies
+  live updates separately from the replies that enable Chat and populate the
+  workspace. If a setup reply takes more than 20 seconds the hub drops the
+  incomplete connection and uses its normal reconnect policy.
 - Subscribe to a remote transcript by session ID through the local hub.
   The peer resolves the path. The hub releases watches on disconnect and
   retires subscriptions for a removed session even if its log is still growing.
