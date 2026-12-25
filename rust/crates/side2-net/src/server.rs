@@ -5,6 +5,8 @@
 //! replay ring + compact frames + lag coalescing, agent status + attention/unread
 //! indicators, and dead-terminal reaping.
 
+mod resume;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io;
@@ -475,6 +477,7 @@ pub struct DaemonServer {
     pub(crate) state_dir: PathBuf,
     pub(crate) use_holders: bool,
     reap: ReapConfig,
+    resumes: resume::ResumeQueue,
     pub(crate) store: WorkspaceStore,
     pub(crate) auth: AuthStore,
     pub(crate) audit: AuditLog,
@@ -697,6 +700,7 @@ impl DaemonServer {
             state_dir: abs_state,
             use_holders: cfg.use_holders,
             reap: cfg.reap,
+            resumes: Default::default(),
             store,
             auth,
             audit,
@@ -3367,6 +3371,10 @@ impl DaemonServer {
             self.probes.remove(&sid);
             self.exited_local.remove(&sid);
             self.ws_v2.remove_terminal_from_all(sid);
+            for path in self.ws_v2.retire_session_transcripts(sid.0) {
+                self.transcript_watcher
+                    .unwatch(WS_V2_TRANSCRIPT_COOKIE, &path);
+            }
             self.record_terminal_live(sid);
             for c in self.clients.values_mut() {
                 c.attached.remove(&sid);
@@ -3424,6 +3432,7 @@ impl DaemonServer {
             return;
         }
         self.last_reap_ms = now;
+        self.queue_resumes(now);
         let cands: Vec<ReapCandidate> = self
             .terminals
             .values()
@@ -5265,6 +5274,7 @@ impl DaemonServer {
                 } else if efd == self.wakeup_efd.as_raw_fd() {
                     drain_eventfd(self.wakeup_efd.as_raw_fd());
                     self.poll_lookups();
+                    self.poll_resumes();
                     self.poll_images();
                     self.poll_reconnects();
                     self.poll_launches();

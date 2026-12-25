@@ -1199,6 +1199,45 @@ sys.exit({exit_code})
     print("  [PASS] Test 9: exec-shell drops to $SHELL on agent exit and clears auto-resume")
 
 
+def test_10_one_resume_per_conversation(exe: Path, ctl: Path):
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="s2r-duplicate-") as td:
+        root = Path(td)
+        launches = root / "agy.jsonl"
+        mock = make_mock_resume_bin(root / "mock-agy", "agy", launches)
+        proc, sock, _, state, first, second, cwd1, cwd2 = setup_two_agent_sessions(exe, ctl, root)
+        holders = state / "holders"
+        conversation = "01a295ff-0000-7000-8000-00000000000a"
+        try:
+            for sid, cwd in ((first, cwd1), (second, cwd2)):
+                run_ctl(ctl, sock, "register-session", sid, "--harness", "agy",
+                        "--external-id", conversation, "--cwd", str(cwd))
+            for _ in range(2):
+                simulate_reboot(proc, holders)
+                proc = None
+                proc, sock, _, state = start_daemon(
+                    exe, root,
+                    env_extra={"SIDE2_REBOOT_RECOVERY": "eager", "SIDE2_RESUME_BIN_AGY": str(mock)},
+                    extra_args=["--reboot-recovery-stagger-ms=100"],
+                )
+
+                def finished():
+                    status = json.loads(run_ctl(ctl, sock, "recover-sessions", "--status", "--json"))
+                    return status if status["recovered"] and not status["pending"] else None
+
+                result = wait_until(finished)
+                assert not result["failed"], result
+                assert [int(s["session_id"]) for s in result["recovered"]] == [first], result
+                wait_until(lambda: launches.is_file() and read_jsonl(launches))
+                records = read_jsonl(launches)
+                assert len(records) == 1 and records[0]["argv"] == [str(mock), "--resume", conversation]
+                launches.unlink()
+                saved = json.loads((state / "workspace.json").read_text())
+                assert [n["session_id"] for tab in saved["tabs"] for n in tab["nodes"]] == [first]
+        finally:
+            stop_daemon(proc, holders)
+        print("Test 10 PASS: duplicate conversation started once across consecutive reboots")
+
+
 def main(daemon_path: str):
     exe = Path(daemon_path).resolve()
     ctl = exe.with_name("side2ctl")
@@ -1214,7 +1253,8 @@ def main(daemon_path: str):
     test_7_optional_store_isolation(exe)
     test_8_kept_shells_and_missing_id_panes_recover(exe, ctl)
     test_9_exec_shell_survives_agent_exit_and_clears_resume(exe, ctl)
-    print("reboot_recovery_test: ALL 9 TESTS PASSED")
+    test_10_one_resume_per_conversation(exe, ctl)
+    print("reboot_recovery_test: ALL 10 TESTS PASSED")
 
 
 if __name__ == "__main__":

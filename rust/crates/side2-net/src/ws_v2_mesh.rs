@@ -712,6 +712,52 @@ impl DaemonServer {
         }
     }
 
+    // When a session disappears its file can still be active on another
+    // terminal. Release only this binding's interest, including queued
+    // requests. The last subscriber for a file owns its upstream unwatch.
+    fn unsubscribe_peer_transcripts(
+        &mut self,
+        cfd: RawFd,
+        client_id: u64,
+        peer: &str,
+        sub_id: u64,
+        sid: u64,
+        path: &str,
+    ) -> usize {
+        let (removed, mut unwatches) = self
+            .ws_v2
+            .unsubscribe_remote_transcripts(client_id, peer, sub_id, sid, path);
+        if sub_id == 0 && sid != 0 {
+            if let Some((_, cancelled, paths)) =
+                self.ws_v2.cancel_remote_transcript_requests(cfd, peer, sid)
+            {
+                for r in cancelled {
+                    self.ws_v2.send_client_json_if_id(
+                        &self.ep,
+                        cfd,
+                        client_id,
+                        &json_err_response(&r.req_id, "cancelled", "subscription cancelled"),
+                    );
+                }
+                unwatches.extend(paths);
+            }
+        }
+        if let Some(cookie) = self.ws_v2.get_peer_binding_cookie(cfd, peer) {
+            for path in unwatches {
+                let rid = self.ws_v2.next_peer_req_id(cfd, peer);
+                self.fleet.forward_from_client(
+                    &self.ep,
+                    cookie,
+                    Packet {
+                        request_id: RequestId(rid),
+                        message: Message::TranscriptUnwatch(TranscriptUnwatch { path }),
+                    },
+                );
+            }
+        }
+        removed
+    }
+
     fn handle_ws_peer_packet(
         &mut self,
         cfd: RawFd,
@@ -1024,7 +1070,24 @@ impl DaemonServer {
             | Message::AgentStatusUpdate(_)
             | Message::PromptV2Opened(_)
             | Message::PromptV2Result(_) => {
-                let _ = peer_cookie;
+                if let Message::TerminalLifecycleEvent(event) = &pkt.message {
+                    if event.kind == side2_proto::TerminalLifecycleKind::Removed {
+                        let sid = event.session_id;
+                        self.unsubscribe_peer_transcripts(cfd, client_id, peer_id, 0, sid.0, "");
+                        if let Some((_, cancelled)) =
+                            self.ws_v2.detach_remote_term(cfd, peer_id, sid)
+                        {
+                            for p in cancelled {
+                                self.ws_v2.send_client_json_if_id(
+                                    &self.ep,
+                                    cfd,
+                                    client_id,
+                                    &json_err_response(&p.req_id, "cancelled", "terminal removed"),
+                                );
+                            }
+                        }
+                    }
+                }
                 let Some((id, caller)) = self.ws_v2.client_info(cfd) else {
                     return;
                 };
@@ -2210,55 +2273,15 @@ impl DaemonServer {
             let sub_id = p_u64_def(req, "subscription_id", 0);
             let sid = p_u64_def(req, "session_id", 0);
             let req_path = p_str_def(req, "path", "");
-            if sub_id == 0 && sid != 0 {
-                if let Some((pcookie, cancelled, unwatches)) =
-                    self.ws_v2
-                        .cancel_remote_transcript_requests(cfd, target_host, sid)
-                {
-                    for r in cancelled {
-                        self.ws_v2.send_client_json(
-                            &self.ep,
-                            cfd,
-                            &json_err_response(&r.req_id, "cancelled", "subscription cancelled"),
-                        );
-                    }
-                    for path in unwatches {
-                        let rid = self.ws_v2.next_peer_req_id(cfd, target_host);
-                        self.fleet.forward_from_client(
-                            &self.ep,
-                            pcookie,
-                            Packet {
-                                request_id: RequestId(rid),
-                                message: Message::TranscriptUnwatch(TranscriptUnwatch { path }),
-                            },
-                        );
-                    }
-                    self.drain_fleet_actions();
-                }
-            }
-            let (removed, unwatches) = self.ws_v2.unsubscribe_remote_transcripts(
+            let removed = self.unsubscribe_peer_transcripts(
+                cfd,
                 client_id,
                 target_host,
                 sub_id,
                 sid,
                 &req_path,
             );
-            if !unwatches.is_empty() {
-                if let Some(pcookie) = self.ws_v2.get_peer_binding_cookie(cfd, target_host) {
-                    for path in unwatches {
-                        let rid = self.ws_v2.next_peer_req_id(cfd, target_host);
-                        self.fleet.forward_from_client(
-                            &self.ep,
-                            pcookie,
-                            Packet {
-                                request_id: RequestId(rid),
-                                message: Message::TranscriptUnwatch(TranscriptUnwatch { path }),
-                            },
-                        );
-                    }
-                    self.drain_fleet_actions();
-                }
-            }
+            self.drain_fleet_actions();
             self.ws_v2.send_client_json(
                 &self.ep,
                 cfd,

@@ -1194,10 +1194,212 @@ impl WorkspaceStore {
         if sid.0 == 0 {
             return Ok(false);
         }
-        let mut next: Option<WorkspaceState> = None;
+        if !self.workspace.tabs.iter().any(|t| {
+            t.nodes
+                .iter()
+                .any(|n| !n.is_split && n.kind == PaneKind::Terminal && n.session_id == sid)
+        }) {
+            return Ok(false);
+        }
+        let mut next = self.workspace.clone();
+        Self::remove_session_panes(&mut next, sid);
+        self.commit_workspace(next)?;
+        Ok(true)
+    }
+
+    /// Reboot recovery is ordered with the selected workspace first. Reserve
+    /// a conversation for a surviving holder, then a pinned tab, then the first
+    /// recovery. Only a missing terminal can be removed by this path. Plain
+    /// kept shells, aliases, and multiple views of one PTY are left alone.
+    pub fn consolidate_pending_resumes(
+        &mut self,
+        pending: &mut Vec<crate::PendingSessionRecovery>,
+        live: &BTreeSet<SessionId>,
+    ) -> Result<usize, Problem> {
+        #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
+        enum Priority {
+            Live,
+            Pinned,
+            Pending,
+        }
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let order: BTreeMap<_, _> = pending
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.session_id, i))
+            .collect();
+        let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let mut refs = BTreeMap::<_, usize>::new();
+        for tab in &self.workspace.tabs {
+            for n in &tab.nodes {
+                let sid = n.session_id;
+                if n.is_split || n.kind != PaneKind::Terminal || sid.0 == 0 {
+                    continue;
+                }
+                *refs.entry(sid).or_default() += 1;
+                let k = &n.keep;
+                if !matches!(k.harness.as_str(), "agy" | "claude" | "codex")
+                    || !crate::proc_probe::conversation_uuid(&k.external_session_id)
+                {
+                    continue;
+                }
+                let rank = if live.contains(&sid) {
+                    Priority::Live
+                } else if tab.pinned {
+                    Priority::Pinned
+                } else {
+                    Priority::Pending
+                };
+                groups
+                    .entry((&k.harness, &k.external_session_id))
+                    .or_default()
+                    .push((
+                        rank,
+                        order.get(&sid).copied(),
+                        sid,
+                        tab.space_id,
+                        tab.tab_id,
+                    ));
+            }
+        }
+        let mut duplicates = BTreeMap::new();
+        for entries in groups.values_mut().filter(|g| g.len() > 1) {
+            // A socket may still be recovering, or a session may have several
+            // workspace references. Neither can be inferred to be disposable.
+            if entries.iter().any(|&(rank, pos, sid, _, _)| {
+                refs[&sid] != 1 || (pos.is_none() && rank != Priority::Live)
+            }) {
+                continue;
+            }
+            entries.sort_unstable();
+            let (_, _, owner, space, tab) = entries[0];
+            for &(rank, _, sid, _, _) in &entries[1..] {
+                if rank == Priority::Pending {
+                    duplicates.insert(sid, (space, tab, owner));
+                }
+            }
+        }
+        if duplicates.is_empty() {
+            return Ok(0);
+        }
+        let mut next = self.workspace.clone();
+        for (&old, &to) in &duplicates {
+            Self::follow_and_remove(&mut next, old, to);
+        }
+        // Even if persistence fails, avoid starting two processes in this
+        // recovery pass. The saved workspace can be retried at next boot.
+        pending.retain(|r| !duplicates.contains_key(&r.session_id));
+        self.commit_workspace(next)?;
+        Ok(duplicates.len())
+    }
+
+    /// Commit a verified conversation takeover in one revision. A write
+    /// failure must leave the old recovery entry and its holder untouched.
+    /// The old holder may already have been detached from every tab.
+    pub fn handoff_terminal(
+        &mut self,
+        old: SessionId,
+        target: &TerminalSessionRegister,
+    ) -> Result<bool, Problem> {
+        let sid = target.session_id;
+        let id = &target.external_session_id;
+        if sid == old
+            || sid.0 == 0
+            || old.0 == 0
+            || id.is_empty()
+            || id.len() > 256
+            || target.harness.is_empty()
+            || target.harness.len() > 64
+            || target.cwd.len() > 4096
+        {
+            return Err(Problem::invalid("invalid conversation handoff"));
+        }
+        let mut next = self.workspace.clone();
+        let mut destination = None;
+        for tab in &mut next.tabs {
+            for node in &mut tab.nodes {
+                if node.is_split || node.kind != PaneKind::Terminal {
+                    continue;
+                }
+                let keep = &mut node.keep;
+                if node.session_id != old && node.session_id != sid {
+                    if keep.external_session_id == *id {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                if (!keep.harness.is_empty() && keep.harness != target.harness)
+                    || (!keep.external_session_id.is_empty() && keep.external_session_id != *id)
+                    || (node.session_id == old && tab.pinned)
+                {
+                    return Ok(false);
+                }
+                if node.session_id == sid {
+                    if destination.is_some() {
+                        return Ok(false);
+                    }
+                    destination = Some((tab.space_id, tab.tab_id));
+                    keep.enabled = true;
+                    keep.harness.clone_from(&target.harness);
+                    keep.external_session_id.clone_from(id);
+                    if !target.cwd.is_empty() {
+                        keep.cwd.clone_from(&target.cwd);
+                    }
+                }
+            }
+        }
+        let Some((space_id, tab_id)) = destination else {
+            return Ok(false);
+        };
+        Self::follow_and_remove(&mut next, old, (space_id, tab_id, sid));
+        self.commit_workspace(next)?;
+        Ok(true)
+    }
+
+    fn follow_and_remove(
+        next: &mut WorkspaceState,
+        old: SessionId,
+        (space_id, tab_id, sid): (SpaceId, TabId, SessionId),
+    ) {
+        // Follow an active disappearing tab inside its own space. Never
+        // change the selected space, or another tab the user was viewing.
+        for space in &mut next.spaces {
+            if space.space_id == space_id
+                && next.tabs.iter().any(|t| {
+                    t.tab_id == space.active_tab_id
+                        && !t.nodes.is_empty()
+                        && t.nodes.iter().all(|n| {
+                            n.is_split || (n.kind == PaneKind::Terminal && n.session_id == old)
+                        })
+                })
+            {
+                space.active_tab_id = tab_id;
+            }
+        }
+        if let Some(tab) = next.tabs.iter_mut().find(|t| t.tab_id == tab_id) {
+            let shell = |n: &SplitNode| !n.is_split && n.kind == PaneKind::Terminal;
+            if tab
+                .nodes
+                .get(tab.active_leaf as usize)
+                .is_some_and(|n| shell(n) && n.session_id == old)
+            {
+                if let Some(index) = tab
+                    .nodes
+                    .iter()
+                    .position(|n| shell(n) && n.session_id == sid)
+                {
+                    tab.active_leaf = index as u32;
+                }
+            }
+        }
+        Self::remove_session_panes(next, old);
+    }
+
+    fn remove_session_panes(ws: &mut WorkspaceState, sid: SessionId) {
         loop {
-            let cur = next.as_ref().unwrap_or(&self.workspace);
-            let found_tab = cur.tabs.iter().position(|tab| {
+            let found_tab = ws.tabs.iter().position(|tab| {
                 tab.nodes
                     .iter()
                     .any(|n| !n.is_split && n.kind == PaneKind::Terminal && n.session_id == sid)
@@ -1205,7 +1407,6 @@ impl WorkspaceStore {
             let Some(ti) = found_tab else {
                 break;
             };
-            let ws = next.get_or_insert_with(|| self.workspace.clone());
             flatten_tab_nodes(&mut ws.tabs[ti]);
             let Some(ni) = ws.tabs[ti]
                 .nodes
@@ -1239,10 +1440,5 @@ impl WorkspaceStore {
                 }
             }
         }
-        if let Some(ws) = next {
-            self.commit_workspace(ws)?;
-            return Ok(true);
-        }
-        Ok(false)
     }
 }

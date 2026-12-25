@@ -20,8 +20,16 @@ checks. A bearer token over TCP does not grant desktop access.
   operate on the local hub and take a `peer_id`. Upsert also accepts
   `ssh`, `label` and `auto_connect`. Read the result with `fleet.status`.
 - Subscribe to a remote transcript by session ID through the local hub.
-  The peer resolves the path. The hub releases watches on disconnect.
+  The peer resolves the path. The hub releases watches on disconnect and
+  retires subscriptions for a removed session even if its log is still growing.
+- A `terminal.removed` event with cause `conversation_resumed` closes a
+  stopped Antigravity instance after a verified handoff. An open client can
+  follow the unique live session on that host with the same harness and
+  external conversation ID. Attach and subscribe with its new terminal ID.
+  Never forward pending input, paste or Enter events to a replacement.
 
 Use decimal strings for 64-bit IDs and revisions. Run
 `python3 tests/ws_v2_test.py build/side2d` to exercise the desktop operations,
 including remote edits, revision conflicts and restricted access.
+Run `python3 tests/agent_resume_test.py dist/side2d` with `side2ctl` beside
+the binary for a direct and routed conversation handoff using synthetic PTYs.

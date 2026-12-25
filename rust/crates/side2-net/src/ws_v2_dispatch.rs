@@ -3019,6 +3019,7 @@ impl DaemonServer {
             &active,
             hdir.as_deref(),
         );
+        self.consolidate_recovery();
         self.next_recovery_ms = steady_now_ms();
     }
 

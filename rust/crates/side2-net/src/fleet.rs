@@ -1896,6 +1896,10 @@ impl FleetMesh {
                         peer.terminals.retain(|t| t.session_id != ev.session_id);
                         peer.statuses.remove(&ev.session_id);
                         peer.agent_statuses.remove(&ev.session_id);
+                        peer.session_refs.remove(&ev.session_id);
+                        for client in peer.clients.values_mut() {
+                            client.attached_sessions.remove(&ev.session_id);
+                        }
                     }
                     side2_proto::TerminalLifecycleKind::Detached => {}
                 }

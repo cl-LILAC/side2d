@@ -1,11 +1,14 @@
 //! Linux `/proc` foreground agent process discovery matching `daemon/agent_status.cpp`.
 
+mod agy;
+pub use agy::{AgyLog, AgyStream};
+
 use std::fs;
 use std::os::fd::RawFd;
 use std::path::Path;
 use std::sync::OnceLock;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForegroundAgent {
     pub harness: String,
     pub external_session_id: String,
@@ -13,6 +16,17 @@ pub struct ForegroundAgent {
     pub pid: libc::pid_t,
     pub ambiguous: bool,
     pub start_time_ms: u64,
+}
+
+pub(crate) fn conversation_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
 }
 
 fn boot_time_sec() -> u64 {
