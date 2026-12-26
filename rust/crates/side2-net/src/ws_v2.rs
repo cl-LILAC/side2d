@@ -2,6 +2,7 @@
 //! `--ws-v2-tls-listen`), JSON serializers, `S2F2` binary frame streaming, cursor/epoch
 //! resume, `transcript.subscribe`/`entries`, `token.*`, `image.upload`, and `agent.v1`.
 
+use std::rc::Rc;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs};
@@ -401,7 +402,7 @@ pub struct WsV2State {
     pub transcript_path_refs: BTreeMap<String, usize>,
     pub epoch: u64,
     pub cursor: u64,
-    event_ring: VecDeque<(u64, Message)>,
+    event_ring: VecDeque<(u64, Rc<Message>)>,
 }
 
 fn is_loopback_ip(ip: IpAddr) -> bool {
@@ -1484,7 +1485,7 @@ impl WsV2State {
         (count, unwatches)
     }
 
-    pub fn record_event(&mut self, msg: Message) -> u64 {
+    pub fn record_event(&mut self, msg: Rc<Message>) -> u64 {
         self.cursor += 1;
         let seq = self.cursor;
         self.event_ring.push_back((seq, msg));
@@ -1526,6 +1527,9 @@ impl WsV2State {
                 }
             }
         }
+        // Clients that see the whole event share one encoded frame. Only a
+        // client limited to some spaces or sessions gets its own copy.
+        let mut shared_frame: Option<Vec<u8>> = None;
         let fds: Vec<RawFd> = self.clients.keys().copied().collect();
         for fd in fds {
             let mut sent = false;
@@ -1541,7 +1545,10 @@ impl WsV2State {
                     filter_event_workspace(&mut filtered, msg, &c.caller);
                     c.send_json(&filtered);
                 } else {
-                    c.send_json(&ev);
+                    let frame = shared_frame.get_or_insert_with(|| {
+                        encode_ws_frame(WS_OP_TEXT, ev.to_string().as_bytes())
+                    });
+                    c.queue_plain_bytes(frame);
                 }
                 sent = true;
             }
@@ -1954,7 +1961,7 @@ impl WsV2State {
         }
     }
 
-    pub fn resume_ring(&self, req_epoch: u64, req_cursor: u64) -> (bool, Vec<(u64, Message)>) {
+    pub fn resume_ring(&self, req_epoch: u64, req_cursor: u64) -> (bool, Vec<(u64, Rc<Message>)>) {
         let oldest = self.event_ring.front().map(|(s, _)| *s).unwrap_or(0);
         let resync = req_epoch != self.epoch
             || req_cursor > self.cursor
@@ -1962,7 +1969,7 @@ impl WsV2State {
         if resync {
             return (true, Vec::new());
         }
-        let items: Vec<(u64, Message)> = self
+        let items: Vec<(u64, Rc<Message>)> = self
             .event_ring
             .iter()
             .filter(|(s, _)| *s > req_cursor)

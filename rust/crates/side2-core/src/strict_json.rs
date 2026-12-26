@@ -34,6 +34,7 @@ enum ParseErr {
 }
 
 struct JsonParser<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
     max_depth: usize,
@@ -42,6 +43,7 @@ struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     fn new(input: &'a str, max_depth: usize) -> Self {
         Self {
+            src: input,
             bytes: input.as_bytes(),
             pos: 0,
             max_depth,
@@ -252,12 +254,19 @@ impl<'a> JsonParser<'a> {
                     }
                 }
             } else {
-                // Decode valid UTF-8 char directly from the source str.
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| ParseErr::Syntax("invalid UTF-8 in JSON string".into()))?;
-                let ch = rest.chars().next().unwrap();
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                // Copy the run of plain text up to the next quote, escape or
+                // control character in one step. The input is a `str`, and
+                // those are all ASCII, so the run ends on a character
+                // boundary and needs no further validation.
+                let start = self.pos;
+                while self.pos < self.bytes.len() {
+                    let c = self.bytes[self.pos];
+                    if c == b'"' || c == b'\\' || c < 0x20 {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                out.push_str(&self.src[start..self.pos]);
             }
         }
         Err(ParseErr::Syntax("unterminated JSON string".into()))
@@ -439,5 +448,37 @@ mod tests {
             canonical_json_string(&r3.value),
             r#"{"a":{"b":2,"d":4},"z":1}"#
         );
+    }
+
+    #[test]
+    fn strings_decode_like_serde_json() {
+        for text in [
+            r#""""#,
+            r#""plain""#,
+            r#""caf\u00e9 \ud83d\ude00 tab\there \"quoted\" back\\slash""#,
+            "\"multi-byte \u{e9} \u{4e16}\u{754c} \u{1f600} right before the quote \u{1f600}\"",
+            r#""\/\b\f\n\r""#,
+        ] {
+            let r = parse_json_strict(text, 1 << 20, 4);
+            assert!(r.ok, "{text}: {}", r.error);
+            let expected: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(r.value, expected, "{text}");
+        }
+        for bad in ["\"unterminated", "\"line\nbreak\"", r#""\x""#, r#""\ud800""#, r#""\udc00""#] {
+            assert!(!parse_json_strict(bad, 1 << 20, 4).ok, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_long_string_parses_in_linear_time() {
+        // 4 MiB took minutes when each character re-validated the rest of
+        // the input.
+        let body = "x\u{e9}".repeat(4 << 20 >> 1);
+        let text = format!("{{\"data\":\"{body}\"}}");
+        let started = std::time::Instant::now();
+        let r = parse_json_strict(&text, 16 << 20, 4);
+        assert!(r.ok, "{}", r.error);
+        assert_eq!(r.value["data"].as_str().unwrap().len(), body.len());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
     }
 }

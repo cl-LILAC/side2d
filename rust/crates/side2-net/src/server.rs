@@ -234,6 +234,9 @@ struct Client {
     max_queued_bytes: u32,
     last_frame_ms: u64,
     incoming: Vec<u8>,
+    /// Start of the unread part of `incoming`. Requests are consumed by
+    /// moving this, and the buffer is compacted once per read.
+    incoming_pos: usize,
     outgoing: VecDeque<(Rc<Vec<u8>>, usize)>,
     transcripts: crate::transcript_blocks::TranscriptQueue,
     queued: usize,
@@ -264,6 +267,7 @@ impl Client {
             max_queued_bytes: 1024 * 1024,
             last_frame_ms: 0,
             incoming: Vec::new(),
+            incoming_pos: 0,
             outgoing: VecDeque::new(),
             transcripts: Default::default(),
             queued: 0,
@@ -494,6 +498,15 @@ fn mcp_tool_reads_only(name: &str) -> bool {
     )
 }
 
+/// One entry of the IPC replay ring. The bytes are the ones first sent, so
+/// a replay neither clones nor encodes the message again.
+struct ReplayEvent {
+    seq: u64,
+    lifecycle: bool,
+    config: bool,
+    bytes: Rc<Vec<u8>>,
+}
+
 struct ContextJob {
     owner: u64,
     rid: RequestId,
@@ -632,7 +645,8 @@ pub struct DaemonServer {
     dead_since_ms: BTreeMap<SessionId, u64>,
     exited_local: BTreeMap<SessionId, TerminalExited>,
     next_event_seq: u64,
-    event_ring: VecDeque<(u64, Message)>,
+    /// Events a reconnecting IPC client can be sent again, already encoded.
+    event_ring: VecDeque<ReplayEvent>,
     last_reap_ms: u64,
     last_probe_ms: u64,
 }
@@ -1001,11 +1015,24 @@ impl DaemonServer {
     }
 
     pub(crate) fn emit(&mut self, msg: Message, attached_filter: Option<SessionId>) {
+        // The message is encoded once and shared: by every IPC client, by
+        // the IPC replay ring, and (as the message) by the WebSocket ring.
+        let blob = side2_proto::encode_message(RequestId(0), &msg).ok().map(Rc::new);
+        let is_lifecycle = matches!(msg, Message::TerminalLifecycleEvent(_));
+        let is_config = matches!(msg, Message::ConfigChanged(_));
+        let msg = Rc::new(msg);
         let mut seq = 0u64;
         if Self::should_replay_event(&msg) {
             self.next_event_seq += 1;
             seq = self.next_event_seq;
-            self.event_ring.push_back((seq, msg.clone()));
+            if let Some(bytes) = &blob {
+                self.event_ring.push_back(ReplayEvent {
+                    seq,
+                    lifecycle: is_lifecycle,
+                    config: is_config,
+                    bytes: bytes.clone(),
+                });
+            }
             while self.event_ring.len() > MAX_EVENT_RING {
                 self.event_ring.pop_front();
             }
@@ -1021,13 +1048,10 @@ impl DaemonServer {
             );
             self.agent_dir.event(&msg);
         }
-        let Ok(raw) = encode(&Packet {
-            request_id: RequestId(0),
-            message: msg.clone(),
-        }) else {
+        let Some(blob) = blob else {
             return;
         };
-        let blob = Rc::new(raw);
+        let msg: &Message = &msg;
         let seq_blob = if seq > 0 {
             encode(&Packet {
                 request_id: RequestId(0),
@@ -1038,8 +1062,6 @@ impl DaemonServer {
         } else {
             None
         };
-        let is_lifecycle = matches!(msg, Message::TerminalLifecycleEvent(_));
-        let is_config = matches!(msg, Message::ConfigChanged(_));
         let is_prompt_v2 = matches!(msg, Message::PromptV2Opened(_) | Message::PromptV2Result(_));
         let is_prompt_v1 = matches!(msg, Message::PromptOpened(_) | Message::PromptResult(_));
         let is_fleet = matches!(msg, Message::FleetPeerUpdated(_));
@@ -1085,27 +1107,16 @@ impl DaemonServer {
             return;
         }
         let mut last_sent_seq = resume_seq;
-        let to_send: Vec<(u64, Message)> = self
+        let to_send: Vec<(u64, Rc<Vec<u8>>)> = self
             .event_ring
             .iter()
-            .filter(|(seq, _)| *seq > resume_seq)
-            .cloned()
+            .filter(|ev| ev.seq > resume_seq)
+            .filter(|ev| !ev.lifecycle || (caps & WIRE_CAP_LIFECYCLE_EVENTS) != 0)
+            .filter(|ev| !ev.config || config_capable)
+            .map(|ev| (ev.seq, ev.bytes.clone()))
             .collect();
-        for (seq, ev) in to_send {
-            if matches!(ev, Message::TerminalLifecycleEvent(_))
-                && (caps & WIRE_CAP_LIFECYCLE_EVENTS) == 0
-            {
-                continue;
-            }
-            if matches!(ev, Message::ConfigChanged(_)) && !config_capable {
-                continue;
-            }
-            if let Ok(raw) = encode(&Packet {
-                request_id: RequestId(0),
-                message: ev,
-            }) {
-                self.enqueue_to(fd, Rc::new(raw));
-            }
+        for (seq, bytes) in to_send {
+            self.enqueue_to(fd, bytes);
             if let Ok(raw) = encode(&Packet {
                 request_id: RequestId(0),
                 message: Message::EventSeqMarker(EventSeqMarker { seq }),
@@ -1114,7 +1125,7 @@ impl DaemonServer {
             }
             last_sent_seq = seq;
         }
-        if let Some(&(back_seq, _)) = self.event_ring.back() {
+        if let Some(back_seq) = self.event_ring.back().map(|ev| ev.seq) {
             if back_seq > last_sent_seq {
                 if let Ok(raw) = encode(&Packet {
                     request_id: RequestId(0),
@@ -4403,7 +4414,7 @@ impl DaemonServer {
                     m.max_queued_bytes.clamp(64 * 1024, 8 * 1024 * 1024)
                 };
                 let caps = c.capabilities;
-                let oldest = self.event_ring.front().map(|(s, _)| *s).unwrap_or(0);
+                let oldest = self.event_ring.front().map(|ev| ev.seq).unwrap_or(0);
                 let replay_gap = m.resume_event_seq > 0
                     && (caps & WIRE_CAP_EVENT_REPLAY) != 0
                     && (m.resume_event_seq > self.next_event_seq
@@ -5070,6 +5081,10 @@ impl DaemonServer {
         }
 
         if let Some(c) = self.clients.get_mut(&cfd) {
+            if c.incoming_pos > 0 {
+                c.incoming.drain(..c.incoming_pos);
+                c.incoming_pos = 0;
+            }
             c.incoming.extend_from_slice(&buf[..n as usize]);
         }
         self.process_client_requests(cfd);
@@ -5091,21 +5106,23 @@ impl DaemonServer {
                 let Some(c) = self.clients.get_mut(&cfd) else {
                     return;
                 };
-                if c.drop_flag || c.closing || c.incoming.len() < 4 {
+                let unread = &c.incoming[c.incoming_pos..];
+                if c.drop_flag || c.closing || unread.len() < 4 {
                     None
                 } else {
-                    match payload_size(&c.incoming[..4]) {
+                    match payload_size(&unread[..4]) {
                         Ok(s) => {
                             let sz = s as usize;
-                            if c.incoming.len() - 4 < sz {
+                            if unread.len() - 4 < sz {
                                 None
                             } else {
-                                let decoded = decode(&c.incoming[4..4 + sz]);
-                                c.incoming.drain(..4 + sz);
+                                let decoded = decode(&unread[4..4 + sz]);
+                                c.incoming_pos += 4 + sz;
                                 Some(Ok(decoded))
                             }
                         }
                         Err(e) => {
+                            c.incoming_pos = 0;
                             c.incoming.clear();
                             c.closing = true;
                             Some(Err(e))

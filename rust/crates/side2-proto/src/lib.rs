@@ -419,11 +419,17 @@ impl<T: WireDecode> WireDecode for Vec<T> {
 }
 
 pub fn encode(packet: &Packet) -> WireResult<Vec<u8>> {
+    encode_message(packet.request_id, &packet.message)
+}
+
+/// Encode a message the caller does not own, without cloning it into a
+/// `Packet`.
+pub fn encode_message(request_id: RequestId, message: &Message) -> WireResult<Vec<u8>> {
     let mut w = Writer::new();
     w.put_u32(0)?;
-    w.put_u16(packet.message.opcode())?;
-    w.put(&packet.request_id)?;
-    packet.message.encode_body(&mut w)?;
+    w.put_u16(message.opcode())?;
+    w.put(&request_id)?;
+    message.encode_body(&mut w)?;
     let n = (w.out.len() - 4) as u32;
     w.out[0..4].copy_from_slice(&n.to_be_bytes());
     Ok(w.out)
