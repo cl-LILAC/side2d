@@ -37,11 +37,32 @@ if ! command -v zig >/dev/null 2>&1; then
   hash -r
 fi
 
+# The source tree and each built library carry a stamp naming what they were
+# made from. Without it, changing GHOSTTY_REV above left the old source and
+# the old library in place and the build went on using them.
+# A tree or library from before stamps existed has none. It is taken to be
+# the current revision, once, and stamped: rebuilding every existing cache
+# would cost a download and a full zig build for no change.
+stamp_matches() {
+  local file=$1 want=$2
+  if [[ ! -f "$file" ]]; then
+    echo "Note: $file missing; assuming the cache beside it is $want" >&2
+    printf '%s\n' "$want" > "$file"
+    return 0
+  fi
+  [[ "$(cat -- "$file")" == "$want" ]]
+}
+
 GHOSTTY_SRC="$TOOLS/src/ghostty"
+if [[ -f "$GHOSTTY_SRC/build.zig" ]] && ! stamp_matches "$GHOSTTY_SRC/.side2-rev" "$GHOSTTY_REV"; then
+  echo "Ghostty source is not revision $GHOSTTY_REV; fetching it again"
+  rm -rf "$GHOSTTY_SRC"
+fi
 if [[ ! -f "$GHOSTTY_SRC/build.zig" ]]; then
-  fetch ghostty.tar.gz "https://codeload.github.com/ghostty-org/ghostty/tar.gz/$GHOSTTY_REV" "$GHOSTTY_SHA"
+  fetch "ghostty-$GHOSTTY_REV.tar.gz" "https://codeload.github.com/ghostty-org/ghostty/tar.gz/$GHOSTTY_REV" "$GHOSTTY_SHA"
   mkdir -p "$GHOSTTY_SRC"
-  tar -xzf "$TOOLS/downloads/ghostty.tar.gz" --strip-components=1 -C "$GHOSTTY_SRC"
+  tar -xzf "$TOOLS/downloads/ghostty-$GHOSTTY_REV.tar.gz" --strip-components=1 -C "$GHOSTTY_SRC"
+  printf '%s\n' "$GHOSTTY_REV" > "$GHOSTTY_SRC/.side2-rev"
 fi
 
 export ZIG_GLOBAL_CACHE_DIR="$TOOLS/zig-cache"
@@ -49,9 +70,13 @@ export ZIG_GLOBAL_CACHE_DIR="$TOOLS/zig-cache"
 build_one() {
   local zig_target=$1
   local out_prefix="$TOOLS/ghostty-vt/$zig_target"
+  local built_from="$GHOSTTY_REV zig-$ZIG_VER simd=$SIMD_FLAG"
   if [[ "${SIDE2_REBUILD_GHOSTTY:-0}" != "1" ]] && [[ -f "$out_prefix/lib/libghostty-vt.a" ]] && [[ -f "$out_prefix/include/ghostty/vt.h" ]]; then
-    echo "Cached libghostty-vt.a already present for $zig_target ($out_prefix/lib/libghostty-vt.a)"
-    return 0
+    if stamp_matches "$out_prefix/.built-from" "$built_from"; then
+      echo "Cached libghostty-vt.a already present for $zig_target ($out_prefix/lib/libghostty-vt.a)"
+      return 0
+    fi
+    echo "Cached libghostty-vt.a for $zig_target was built from '$(cat -- "$out_prefix/.built-from")', not '$built_from'; rebuilding"
   fi
 
   local zig_args=(-Demit-lib-vt -Doptimize=ReleaseFast -Dcpu=baseline "-Dtarget=$zig_target" -j4)
@@ -67,6 +92,7 @@ build_one() {
   mkdir -p "$out_prefix/lib" "$out_prefix/include"
   cp -f "$GHOSTTY_SRC/zig-out/lib/libghostty-vt.a" "$out_prefix/lib/libghostty-vt.a"
   cp -a "$GHOSTTY_SRC/zig-out/include/." "$out_prefix/include/"
+  printf '%s\n' "$built_from" > "$out_prefix/.built-from"
   ls -lh "$out_prefix/lib/libghostty-vt.a"
 }
 

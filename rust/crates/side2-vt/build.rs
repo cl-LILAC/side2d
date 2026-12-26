@@ -32,6 +32,18 @@ fn main() {
         );
     }
 
+    // The library and its headers live outside the crate. Without these,
+    // replacing them left cargo linking the objects it had already built.
+    println!(
+        "cargo:rerun-if-changed={}",
+        lib_dir.join("libghostty-vt.a").display()
+    );
+    println!("cargo:rerun-if-changed={}", inc_dir.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        vt_dir.join(".built-from").display()
+    );
+
     cc::Build::new()
         .file("c/side2_vt_shim.c")
         .include(&inc_dir)
