@@ -125,5 +125,6 @@ When a fleet link drops, a request that had not left this host fails with "disco
 - **[docs/ACTIVITY.md](docs/ACTIVITY.md)** — Read-only `.activity` socket and optional HTTPS delivery
 - **[docs/rust-port-review.md](docs/rust-port-review.md)** — Rust port audit, compatibility notes, and local latency benchmarks
 - **[docs/PHONE_PROTOCOL.md](docs/PHONE_PROTOCOL.md)** — Historical reference for the retired `side2.phone.v1` bridge
-- **[ARCHITECTURE.md](ARCHITECTURE.md)** & **[SPEC.md](SPEC.md)** — Original system specification and Phases 1–4 modernization plan
+- **[ARCHITECTURE.md](ARCHITECTURE.md)** — How the daemon is built: processes, the event loop, interfaces, state on disk, and what is promised but not implemented
+- **[docs/history/](docs/history/README.md)** — Original specification, the Phases 1–4 modernization plan, delegation briefs and spikes
 - **[docs/architecture-visual-guide.html](docs/architecture-visual-guide.html)** — Interactive architecture diagram
