@@ -587,7 +587,7 @@ impl HolderServer {
         }
 
         let mut offset = 0usize;
-        while self.running && self.incoming.len() - offset >= 4 {
+        while self.running && self.incoming.len().saturating_sub(offset) >= 4 {
             let sz = match payload_size(&self.incoming[offset..offset + 4]) {
                 Ok(s) => s as usize,
                 Err(_) => {
@@ -607,6 +607,11 @@ impl HolderServer {
             };
             offset += 4 + sz;
             self.handle_packet(pkt);
+            if self.client.is_none() {
+                // The reply overflowed the output queue and dropped the
+                // client, which also discarded the rest of `incoming`.
+                return;
+            }
         }
         if offset > 0 {
             self.incoming.drain(..offset);
@@ -845,6 +850,68 @@ impl Drop for HolderServer {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.sock_path);
         let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+#[cfg(test)]
+mod holder_server_tests {
+    use super::*;
+    use side2_proto::TerminalList;
+
+    /// A reply that overflows the output queue drops the client in the middle
+    /// of a batch of pipelined requests. The holder must survive that: it owns
+    /// the PTY, so a panic here ends the user's session.
+    #[test]
+    fn dropping_the_client_mid_batch_does_not_abort_the_holder() {
+        let dir = std::env::temp_dir().join(format!("s2-holder-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sock = dir.join("term-1.sock");
+        let create = TerminalCreate {
+            cols: 80,
+            rows: 24,
+            cwd: String::new(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+        };
+        let mut holder =
+            HolderServer::new(sock, SessionId(1), &create, DaemonId(1), "").expect("holder");
+
+        let mut fds = [0 as RawFd; 2];
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        holder.client = Some(theirs);
+        // The daemon is not reading: the output queue is already at its limit.
+        holder.outgoing.push_back(vec![0u8; HOLDER_OUT_LIMIT]);
+
+        let mut wire = Vec::new();
+        for id in 1..=3u64 {
+            wire.extend(
+                encode(&Packet {
+                    request_id: RequestId(id),
+                    message: Message::TerminalList(TerminalList {}),
+                })
+                .unwrap(),
+            );
+        }
+        let sent = unsafe {
+            libc::send(ours.as_raw_fd(), wire.as_ptr().cast(), wire.len(), libc::MSG_NOSIGNAL)
+        };
+        assert_eq!(sent as usize, wire.len());
+
+        holder.read_client();
+
+        assert!(holder.client.is_none(), "client should have been dropped");
+        assert!(holder.incoming.is_empty() && holder.outgoing.is_empty());
+        assert!(holder.running);
+        drop(holder);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

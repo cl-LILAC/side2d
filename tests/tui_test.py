@@ -33,9 +33,9 @@ def run_ctl(ctl, sock, *args):
     return res.stdout.strip()
 
 
-def read_until(fd, needle, buf, timeout=4.0):
+def read_until(fd, needle, buf, timeout=4.0, start=0):
     deadline = time.monotonic() + timeout
-    while needle not in buf and time.monotonic() < deadline:
+    while needle not in buf[start:] and time.monotonic() < deadline:
         r, _, _ = select.select([fd], [], [], 0.05)
         if r:
             try:
@@ -45,7 +45,7 @@ def read_until(fd, needle, buf, timeout=4.0):
             if not chunk:
                 break
             buf += chunk.decode("utf-8", errors="replace")
-    assert needle in buf, f"did not observe {needle!r} in TUI output (len={len(buf)}):\n{buf[-600:]}"
+    assert needle in buf[start:], f"did not observe {needle!r} in TUI output (len={len(buf)}):\n{buf[-600:]}"
     return buf
 
 
@@ -78,7 +78,9 @@ def run(daemon_path):
             )
             run_ctl(
                 ctl, sock, "tab", "new", "--space", sp1, "--title", "BetaTab", "--cwd", str(tmp),
-                "--cmd", "/bin/sh", "-c", "printf 'TUI_BETA_READY\\n'; sleep 30"
+                "--cmd", "/bin/sh", "-c",
+                "i=1; while [ $i -le 600 ]; do echo LINE_$i; i=$((i+1)); done; "
+                "printf 'TUI_BETA_READY\\n'; sleep 30"
             )
             # Re-create/select so AlphaTab & BetaTab both exist; find AlphaTab's session_id
             terms = run_ctl(ctl, sock, "term-list")
@@ -120,6 +122,27 @@ def run(daemon_path):
                 buf = read_until(master_fd, "BetaTab", buf)
                 buf = read_until(master_fd, "TUI_BETA_READY", buf)
 
+                # Scroll mode shows the rows just above the live screen, even
+                # when the history is longer than one read returns. Arrow and
+                # paging keys are escape sequences and must not leave the mode.
+                assert "LINE_560" not in buf, "history row visible before scrolling"
+                os.write(master_fd, b"\x1d[")
+                buf = read_until(master_fd, "[SCROLL", buf)
+                # The rows arrive shortly after the mode is entered, and a
+                # page up before then has nothing to move over.
+                for attempt in range(20):
+                    os.write(master_fd, b"\x1b[5~")
+                    try:
+                        buf = read_until(master_fd, "LINE_560", buf, timeout=0.25)
+                        break
+                    except AssertionError:
+                        if attempt == 19:
+                            raise
+                mark = len(buf)
+                os.write(master_fd, b"\x1b[A")
+                buf = read_until(master_fd, "[SCROLL", buf, start=mark)
+                os.write(master_fd, b"q")
+
                 # Switch to AlphaTab via Ctrl+] p
                 os.write(master_fd, b"\x1dp")
                 buf = read_until(master_fd, "TUI_ALPHA_READY", buf)
@@ -148,6 +171,33 @@ def run(daemon_path):
                 if tui.poll() is None:
                     tui.terminate()
                     tui.wait(timeout=5)
+
+            # A signal ends the TUI through the same restore path as a detach.
+            master_fd, slave_fd = pty.openpty()
+            slave_check_fd = os.dup(slave_fd)
+            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+            cooked = termios.tcgetattr(slave_check_fd)
+            tui_sig = subprocess.Popen(
+                [str(daemon), "tui", "--socket", str(sock), "--ascii"],
+                stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, env=tui_env, close_fds=True,
+            )
+            os.close(slave_fd)
+            try:
+                sbuf = read_until(master_fd, "SPACES @local", "")
+                assert termios.tcgetattr(slave_check_fd)[3] != cooked[3], "TUI did not enter raw mode"
+                tui_sig.send_signal(signal.SIGTERM)
+                rc = tui_sig.wait(timeout=5)
+                assert rc == 128 + signal.SIGTERM, f"TUI exited with {rc} after SIGTERM"
+                read_until(master_fd, "\x1b[?1049l", sbuf, timeout=1.0)
+                assert termios.tcgetattr(slave_check_fd)[3] == cooked[3], "terminal left in raw mode"
+                flags = fcntl.fcntl(slave_check_fd, fcntl.F_GETFL)
+                assert not (flags & os.O_NONBLOCK), f"O_NONBLOCK leaked after SIGTERM: {flags:#x}"
+            finally:
+                os.close(slave_check_fd)
+                os.close(master_fd)
+                if tui_sig.poll() is None:
+                    tui_sig.kill()
+                    tui_sig.wait(timeout=5)
 
             # Daemon and both PTYs must still be running after detach!
             after = run_ctl(ctl, sock, "term-list")

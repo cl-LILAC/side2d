@@ -13,7 +13,8 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use side2_core::{default_socket, flatten_tab_nodes};
@@ -34,6 +35,118 @@ extern "C" fn on_sigwinch(_: libc::c_int) {
     WINCH_FLAG.store(true, Ordering::SeqCst);
 }
 
+/// Signal that asked the TUI to stop, or 0. The main loop sees it after
+/// `poll` is interrupted and leaves through the normal path, so the terminal
+/// is put back the same way as on a detach.
+static EXIT_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_exit_signal(sig: libc::c_int) {
+    EXIT_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+/// Terminal state to put back when the TUI ends.
+#[derive(Clone, Copy)]
+struct SavedTty {
+    fd: RawFd,
+    termios: libc::termios,
+    flags: libc::c_int,
+    is_linux_term: bool,
+}
+
+/// Set while the terminal is in raw mode on the alternate screen. The panic
+/// hook reads it: release builds abort on panic, so `Drop` never runs there.
+static SAVED_TTY: Mutex<Option<SavedTty>> = Mutex::new(None);
+
+/// Put the terminal back. Does nothing if it was already restored.
+fn restore_tty() {
+    let saved = match SAVED_TTY.lock() {
+        Ok(mut slot) => slot.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    let Some(saved) = saved else {
+        return;
+    };
+    unsafe {
+        let _ = libc::tcsetattr(saved.fd, libc::TCSANOW, &saved.termios);
+        if saved.flags >= 0 {
+            let _ = libc::fcntl(saved.fd, libc::F_SETFL, saved.flags);
+        }
+    }
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(b"\x1b[?25h\x1b[0m\x1b[?1049l");
+    if saved.is_linux_term {
+        let _ = out.write_all(b"\x1b[2J\x1b[H");
+    }
+    let _ = out.flush();
+}
+
+/// A key in scroll or sidebar mode. Arrow and paging keys arrive as escape
+/// sequences, which must not be read as a bare Escape followed by letters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavKey {
+    Byte(u8),
+    Escape,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    /// An escape sequence with no meaning here.
+    Ignored,
+}
+
+/// Read one key from the start of `buf`, returning it and its length in
+/// bytes. `buf` must not be empty. An Escape that ends the buffer is the
+/// Escape key: terminals send a sequence in one write.
+fn parse_nav_key(buf: &[u8]) -> (NavKey, usize) {
+    if buf[0] != 0x1b {
+        return (NavKey::Byte(buf[0]), 1);
+    }
+    match buf.get(1) {
+        None => (NavKey::Escape, 1),
+        Some(b'[') => {
+            // CSI: parameter and intermediate bytes, then one final byte.
+            let mut end = 2;
+            while end < buf.len() && !(0x40..=0x7e).contains(&buf[end]) {
+                end += 1;
+            }
+            if end >= buf.len() {
+                return (NavKey::Ignored, buf.len());
+            }
+            let key = match (&buf[2..end], buf[end]) {
+                (b"", b'A') => NavKey::Up,
+                (b"", b'B') => NavKey::Down,
+                (b"", b'H') | (b"1", b'~') | (b"7", b'~') => NavKey::Home,
+                (b"", b'F') | (b"4", b'~') | (b"8", b'~') => NavKey::End,
+                (b"5", b'~') => NavKey::PageUp,
+                (b"6", b'~') => NavKey::PageDown,
+                _ => NavKey::Ignored,
+            };
+            (key, end + 1)
+        }
+        Some(b'O') => match buf.get(2) {
+            Some(b'A') => (NavKey::Up, 3),
+            Some(b'B') => (NavKey::Down, 3),
+            Some(b'H') => (NavKey::Home, 3),
+            Some(b'F') => (NavKey::End, 3),
+            Some(_) => (NavKey::Ignored, 3),
+            None => (NavKey::Ignored, 2),
+        },
+        // Alt+key: Escape, then the key on its own.
+        Some(_) => (NavKey::Escape, 1),
+    }
+}
+
+/// The request for the newest scrollback rows of a terminal `cols` wide that
+/// has `total` rows of history. The server returns at most 32768 cells a
+/// read, counted from `start_row`, so the read has to start near the end.
+fn scroll_tail_request(total: u64, cols: u16) -> (u32, u32) {
+    let per_read = (32768 / u64::from(cols.max(1))).max(1);
+    let start = total.saturating_sub(per_read).min(u64::from(u32::MAX));
+    (start as u32, per_read as u32)
+}
+
 fn tui_help() -> &'static str {
     "SIDE2 Console TUI — terminal rescue client for side2d\n\
 Usage: side2d tui [options]\n\
@@ -49,17 +162,13 @@ Keybindings (prefix Ctrl+]):\n\
   n / p   Next / previous tab\n\
   N / P   Next / previous space\n\
   b       Toggle spaces sidebar\n\
+  s       Focus the sidebar (j/k or arrows, Enter to open, Esc to leave)\n\
+  [       Scroll back (j/k, arrows, PgUp/PgDn, g/G; q or Esc returns)\n\
   ?       Toggle shortcuts help overlay\n\
   d / q   Detach cleanly\n"
 }
 
-struct TermGuard {
-    fd: RawFd,
-    orig_termios: libc::termios,
-    orig_flags: libc::c_int,
-    is_linux_term: bool,
-    active: bool,
-}
+struct TermGuard;
 
 impl TermGuard {
     fn enter(fd: RawFd) -> Option<Self> {
@@ -77,41 +186,24 @@ impl TermGuard {
         let is_linux_term = std::env::var("TERM")
             .map(|t| t == "linux")
             .unwrap_or(false);
+        if let Ok(mut slot) = SAVED_TTY.lock() {
+            *slot = Some(SavedTty {
+                fd,
+                termios: orig,
+                flags: orig_flags,
+                is_linux_term,
+            });
+        }
         let mut out = io::stdout().lock();
         let _ = out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
         let _ = out.flush();
-        Some(Self {
-            fd,
-            orig_termios: orig,
-            orig_flags,
-            is_linux_term,
-            active: true,
-        })
-    }
-
-    fn leave(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        unsafe {
-            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig_termios);
-            if self.orig_flags >= 0 {
-                let _ = libc::fcntl(self.fd, libc::F_SETFL, self.orig_flags);
-            }
-        }
-        let mut out = io::stdout().lock();
-        let _ = out.write_all(b"\x1b[?25h\x1b[0m\x1b[?1049l");
-        if self.is_linux_term {
-            let _ = out.write_all(b"\x1b[2J\x1b[H");
-        }
-        let _ = out.flush();
+        Some(Self)
     }
 }
 
 impl Drop for TermGuard {
     fn drop(&mut self) {
-        self.leave();
+        restore_tty();
     }
 }
 
@@ -184,6 +276,8 @@ struct TuiState {
     scroll_offset: usize,
     scroll_total: usize,
     scroll_rows: Vec<String>,
+    /// A read that only asks for the history length is outstanding.
+    scroll_probe: bool,
     notice: Option<(String, Instant)>,
     show_help: bool,
     prefix_pending: bool,
@@ -665,7 +759,15 @@ fn run_tui_inner(args: &[String]) -> Result<i32, Problem> {
 
     unsafe {
         libc::signal(libc::SIGWINCH, on_sigwinch as *const () as libc::sighandler_t);
+        for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
+            libc::signal(sig, on_exit_signal as *const () as libc::sighandler_t);
+        }
     }
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_tty();
+        previous_hook(info);
+    }));
 
     let (cols, rows) = query_winsize(stdin_fd);
     let mut terminals = BTreeMap::new();
@@ -686,6 +788,7 @@ fn run_tui_inner(args: &[String]) -> Result<i32, Problem> {
         scroll_offset: 0,
         scroll_total: 0,
         scroll_rows: Vec::new(),
+        scroll_probe: false,
         notice: None,
         show_help: false,
         prefix_pending: false,
@@ -733,6 +836,10 @@ fn run_tui_inner(args: &[String]) -> Result<i32, Problem> {
     let mut should_exit = false;
 
     while !should_exit {
+        let sig = EXIT_SIGNAL.load(Ordering::SeqCst);
+        if sig != 0 {
+            return Ok(128 + sig);
+        }
         if WINCH_FLAG.swap(false, Ordering::SeqCst) {
             let (c, r) = query_winsize(stdin_fd);
             state.cols = c;
@@ -822,7 +929,23 @@ fn run_tui_inner(args: &[String]) -> Result<i32, Problem> {
                             dirty = true;
                         }
                         Message::ScrollbackRows(sb) => {
-                            if state.active_session == Some(sb.session_id) {
+                            if state.active_session == Some(sb.session_id) && state.scroll_probe {
+                                // The probe only asked how much history
+                                // there is. Now read its newest rows.
+                                state.scroll_probe = false;
+                                state.scroll_total = sb.total as usize;
+                                let (start_row, max_rows) =
+                                    scroll_tail_request(sb.total, state.screen_cols);
+                                send_ipc_msg(
+                                    ipc_fd,
+                                    &mut state,
+                                    Message::TerminalScrollbackRead(TerminalScrollbackRead {
+                                        session_id: sb.session_id,
+                                        start_row,
+                                        max_rows,
+                                    }),
+                                );
+                            } else if state.active_session == Some(sb.session_id) {
                                 state.scroll_total = sb.total as usize;
                                 state.scroll_rows = sb.rows.iter().map(row_text).collect();
                                 if state.scroll_mode {
@@ -876,7 +999,11 @@ fn run_tui_inner(args: &[String]) -> Result<i32, Problem> {
                 should_exit = true;
             } else if n > 0 {
                 let mut forward = Vec::new();
-                for &b in &raw_buf[..n as usize] {
+                let input = &raw_buf[..n as usize];
+                let mut pos = 0usize;
+                while pos < input.len() {
+                    let b = input[pos];
+                    pos += 1;
                     if state.show_help {
                         state.show_help = false;
                         state.prefix_pending = false;
@@ -884,35 +1011,49 @@ fn run_tui_inner(args: &[String]) -> Result<i32, Problem> {
                         continue;
                     }
                     if state.scroll_mode && !state.prefix_pending {
-                        match b {
-                            0x1d => {
+                        let (key, used) = parse_nav_key(&input[pos - 1..]);
+                        pos += used - 1;
+                        let page = usize::from(state.pane_dims().1.max(2)) - 1;
+                        match key {
+                            NavKey::Byte(0x1d) => {
                                 state.prefix_pending = true;
                                 dirty = true;
                             }
-                            b'q' | 0x1b => {
+                            NavKey::Byte(b'q') | NavKey::Escape => {
                                 state.scroll_mode = false;
                                 state.scroll_want_top = false;
                                 state.scroll_offset = 0;
                                 dirty = true;
                             }
-                            b'g' => {
+                            NavKey::Byte(b'g') | NavKey::Home => {
                                 state.scroll_want_top = true;
                                 state.scroll_offset = state.scroll_rows.len();
                                 dirty = true;
                             }
-                            b'G' => {
+                            NavKey::Byte(b'G') | NavKey::End => {
                                 state.scroll_want_top = false;
                                 state.scroll_offset = 0;
                                 dirty = true;
                             }
-                            b'k' => {
+                            NavKey::Byte(b'k') | NavKey::Up => {
                                 state.scroll_want_top = false;
                                 state.scroll_offset = (state.scroll_offset + 1).min(state.scroll_rows.len());
                                 dirty = true;
                             }
-                            b'j' => {
+                            NavKey::Byte(b'j') | NavKey::Down => {
                                 state.scroll_want_top = false;
                                 state.scroll_offset = state.scroll_offset.saturating_sub(1);
+                                dirty = true;
+                            }
+                            NavKey::PageUp | NavKey::Byte(0x02) => {
+                                state.scroll_want_top = false;
+                                state.scroll_offset =
+                                    (state.scroll_offset + page).min(state.scroll_rows.len());
+                                dirty = true;
+                            }
+                            NavKey::PageDown | NavKey::Byte(0x06) => {
+                                state.scroll_want_top = false;
+                                state.scroll_offset = state.scroll_offset.saturating_sub(page);
                                 dirty = true;
                             }
                             _ => {}
@@ -921,28 +1062,30 @@ fn run_tui_inner(args: &[String]) -> Result<i32, Problem> {
                     }
                     if state.sidebar_focus && !state.prefix_pending {
                         let entries = state.sidebar_entries();
-                        match b {
-                            0x1d => {
+                        let (key, used) = parse_nav_key(&input[pos - 1..]);
+                        pos += used - 1;
+                        match key {
+                            NavKey::Byte(0x1d) => {
                                 state.prefix_pending = true;
                                 dirty = true;
                             }
-                            0x1b => {
+                            NavKey::Escape => {
                                 state.sidebar_focus = false;
                                 dirty = true;
                             }
-                            b'j' => {
+                            NavKey::Byte(b'j') | NavKey::Down => {
                                 if !entries.is_empty() {
                                     state.sidebar_cursor = (state.sidebar_cursor + 1) % entries.len();
                                     dirty = true;
                                 }
                             }
-                            b'k' => {
+                            NavKey::Byte(b'k') | NavKey::Up => {
                                 if !entries.is_empty() {
                                     state.sidebar_cursor = (state.sidebar_cursor + entries.len() - 1) % entries.len();
                                     dirty = true;
                                 }
                             }
-                            b'\r' | b'\n' => {
+                            NavKey::Byte(b'\r') | NavKey::Byte(b'\n') => {
                                 if let Some(entry) = entries.get(state.sidebar_cursor) {
                                     match *entry {
                                         SidebarEntry::Space(sp_id) => {
@@ -1018,10 +1161,11 @@ fn run_tui_inner(args: &[String]) -> Result<i32, Problem> {
                                         &mut state,
                                         Message::TerminalScrollbackRead(TerminalScrollbackRead {
                                             session_id: sid,
-                                            start_row: 0,
-                                            max_rows: 10_000,
+                                            start_row: u32::MAX,
+                                            max_rows: 0,
                                         }),
                                     );
+                                    state.scroll_probe = true;
                                 }
                                 dirty = true;
                             }
@@ -1165,4 +1309,41 @@ fn run_tui_inner(args: &[String]) -> Result<i32, Problem> {
     // Explicitly detach before TermGuard drops
     let _ = connect_unix_local; // silence any unused import if refactored
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrow_keys_are_not_read_as_escape() {
+        assert_eq!(parse_nav_key(b"\x1b[A"), (NavKey::Up, 3));
+        assert_eq!(parse_nav_key(b"\x1b[Bj"), (NavKey::Down, 3));
+        assert_eq!(parse_nav_key(b"\x1bOA"), (NavKey::Up, 3));
+        assert_eq!(parse_nav_key(b"\x1b[5~"), (NavKey::PageUp, 4));
+        assert_eq!(parse_nav_key(b"\x1b[6~"), (NavKey::PageDown, 4));
+        assert_eq!(parse_nav_key(b"\x1b[H"), (NavKey::Home, 3));
+        assert_eq!(parse_nav_key(b"\x1b[4~"), (NavKey::End, 4));
+        // Sequences with no meaning here are consumed whole.
+        assert_eq!(parse_nav_key(b"\x1b[1;5Cq"), (NavKey::Ignored, 6));
+        assert_eq!(parse_nav_key(b"\x1b[200~"), (NavKey::Ignored, 6));
+        assert_eq!(parse_nav_key(b"\x1b[1;"), (NavKey::Ignored, 4));
+    }
+
+    #[test]
+    fn a_lone_escape_is_the_escape_key() {
+        assert_eq!(parse_nav_key(b"\x1b"), (NavKey::Escape, 1));
+        assert_eq!(parse_nav_key(b"\x1bq"), (NavKey::Escape, 1));
+        assert_eq!(parse_nav_key(b"q\x1b"), (NavKey::Byte(b'q'), 1));
+    }
+
+    #[test]
+    fn scrollback_is_read_from_its_newest_rows() {
+        // 80 columns: 409 rows fit in one read.
+        assert_eq!(scroll_tail_request(100, 80), (0, 409));
+        assert_eq!(scroll_tail_request(409, 80), (0, 409));
+        assert_eq!(scroll_tail_request(5_000, 80), (4_591, 409));
+        assert_eq!(scroll_tail_request(0, 80), (0, 409));
+        assert_eq!(scroll_tail_request(10, 0), (0, 32768));
+    }
 }

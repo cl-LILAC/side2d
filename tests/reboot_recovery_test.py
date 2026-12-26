@@ -25,7 +25,7 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 class UnixWsClient:
     """Minimal stdlib RFC 6455 client over AF_UNIX for side2.v2."""
 
-    def __init__(self, sock_path: str, timeout: float = 5.0):
+    def __init__(self, sock_path: str, timeout: float = 5.0, bearer: str = ""):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(timeout)
         self.sock.connect(sock_path)
@@ -39,6 +39,8 @@ class UnixWsClient:
             "Sec-WebSocket-Version: 13",
             "Sec-WebSocket-Protocol: side2.v2",
         ]
+        if bearer:
+            headers.append(f"Authorization: Bearer {bearer}")
         self.sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode())
         head = b""
         while b"\r\n\r\n" not in head:
@@ -534,6 +536,25 @@ def test_2_lazy_on_attach_and_ctl_recovery(exe: Path, ctl: Path):
             assert len(st["pending"]) == 2, st
             assert st["recovered"] == [], st
             assert not claude_log.exists() and not codex_log.exists()
+
+            # A caller that may only read cannot start a pending session.
+            reader = json.loads(
+                run_ctl(
+                    ctl, sock, "token", "issue", "reader",
+                    "--scopes", "workspace:read,term:read", "--json",
+                )
+            )
+            ws = UnixWsClient(str(ws_sock), bearer=reader["token"])
+            try:
+                denied = ws.call("terminal.attach", {"session_id": sid1})
+                assert not denied["ok"], denied
+                assert "term:write" in denied["error"]["message"], denied
+            finally:
+                ws.close()
+            time.sleep(0.3)
+            st = json.loads(run_ctl(ctl, sock, "recover-sessions", "--status", "--json"))
+            assert len(st["pending"]) == 2 and st["recovered"] == [], st
+            assert not claude_log.exists(), "a read-only attach started a session"
 
             # Send terminal.attach for session 1 via ws.sock -> recovers sid1 on demand!
             ws = UnixWsClient(str(ws_sock))

@@ -46,6 +46,9 @@ pub struct ReapCandidate {
     pub session_id: SessionId,
     pub alive: bool,
     pub exit_status: i32,
+    /// A client sent this terminal a signal, so a signal exit is a requested
+    /// close and not an outside kill.
+    pub signalled_by_client: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -129,11 +132,15 @@ pub fn reconcile_dead_timestamps(
     dirty || dead.len() != before
 }
 
+/// `protect_signal_exit` marks a kept pane that died from a signal nobody
+/// asked the daemon to send (a shutdown, an outside `kill`). Its keep spec is
+/// what reboot recovery resumes from, so it is not treated as a clean exit.
 pub fn evaluate_reap_policy(
     cfg: &ReapConfig,
     referenced: bool,
     exit_status: i32,
     age_ms: u64,
+    protect_signal_exit: bool,
 ) -> Option<ReapPaneAction> {
     let secs_to_ms = |s: u64| s.saturating_mul(1000);
     if !referenced {
@@ -142,8 +149,13 @@ pub fn evaluate_reap_policy(
         }
         return None;
     }
+    let clean = if protect_signal_exit {
+        exit_status == 0
+    } else {
+        is_clean_exit_status(exit_status)
+    };
     let auto_close = cfg.auto_close_exited == AutoCloseExited::All
-        || (cfg.auto_close_exited == AutoCloseExited::Clean && is_clean_exit_status(exit_status));
+        || (cfg.auto_close_exited == AutoCloseExited::Clean && clean);
     if auto_close {
         if age_ms >= secs_to_ms(cfg.auto_close_grace_s) {
             return Some(ReapPaneAction::ClosePane);
@@ -174,10 +186,14 @@ pub fn plan_reap_sweep(
     }
 
     let mut referenced = BTreeSet::new();
+    let mut kept = BTreeSet::new();
     for tab in &workspace.tabs {
         for n in &tab.nodes {
             if !n.is_split && n.kind == PaneKind::Terminal && n.session_id.0 != 0 {
                 referenced.insert(n.session_id);
+                if n.keep.enabled {
+                    kept.insert(n.session_id);
+                }
             }
         }
     }
@@ -198,9 +214,14 @@ pub fn plan_reap_sweep(
             ts
         };
         let age_ms = now_ms.saturating_sub(ts);
-        if let Some(action) =
-            evaluate_reap_policy(cfg, referenced.contains(&t.session_id), t.exit_status, age_ms)
-        {
+        let protect_signal_exit = kept.contains(&t.session_id) && !t.signalled_by_client;
+        if let Some(action) = evaluate_reap_policy(
+            cfg,
+            referenced.contains(&t.session_id),
+            t.exit_status,
+            age_ms,
+            protect_signal_exit,
+        ) {
             to_reap.push(ReapDecision {
                 session_id: t.session_id,
                 pane_action: action,
@@ -208,4 +229,69 @@ pub fn plan_reap_sweep(
         }
     }
     (to_reap, dirty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use side2_proto::{KeepSpec, SplitNode, TabState};
+
+    fn workspace(kept: bool) -> WorkspaceState {
+        WorkspaceState {
+            tabs: vec![TabState {
+                nodes: vec![SplitNode {
+                    kind: PaneKind::Terminal,
+                    session_id: SessionId(7),
+                    keep: KeepSpec {
+                        enabled: kept,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Decision for one dead terminal, well past the auto-close grace period.
+    fn decide(kept: bool, exit_status: i32, signalled_by_client: bool) -> Option<ReapPaneAction> {
+        let cand = ReapCandidate {
+            session_id: SessionId(7),
+            alive: false,
+            exit_status,
+            signalled_by_client,
+        };
+        let mut dead = BTreeMap::from([(SessionId(7), 1_000)]);
+        let (decisions, _) = plan_reap_sweep(
+            &ReapConfig::default(),
+            &workspace(kept),
+            &[cand],
+            &mut dead,
+            1_000 + 60_000,
+        );
+        decisions.first().map(|d| d.pane_action)
+    }
+
+    #[test]
+    fn kept_pane_survives_a_signal_nobody_requested() {
+        let sigterm = 128 + libc::SIGTERM;
+        let sighup = 128 + libc::SIGHUP;
+        // An outside kill or a shutdown: the keep spec must stay for recovery.
+        assert_eq!(decide(true, sigterm, false), None);
+        assert_eq!(decide(true, sighup, false), None);
+        // A client closed it, or the program exited by itself: close the pane.
+        assert_eq!(decide(true, sighup, true), Some(ReapPaneAction::ClosePane));
+        assert_eq!(decide(true, 0, false), Some(ReapPaneAction::ClosePane));
+    }
+
+    #[test]
+    fn panes_without_a_keep_spec_close_as_before() {
+        let sigterm = 128 + libc::SIGTERM;
+        assert_eq!(decide(false, sigterm, false), Some(ReapPaneAction::ClosePane));
+        assert_eq!(decide(false, 0, false), Some(ReapPaneAction::ClosePane));
+        // A crash is never a clean exit.
+        assert_eq!(decide(false, 1, false), None);
+        assert_eq!(decide(true, 1, true), None);
+    }
 }

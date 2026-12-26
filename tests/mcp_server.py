@@ -188,6 +188,12 @@ def run(daemon):
             if any("ECHO:hello_mcp_agent" in line for line in r["visible_lines"]): break
             import time;time.sleep(.02)
         assert any("ECHO:hello_mcp_agent" in line for line in r["visible_lines"]),r
+        # The program exits on the first byte of text, before the Enter that
+        # follows it is due. The reply must not claim the line was submitted.
+        gone_sid=int(subprocess.check_output([ctl,"--socket",sock,"term-new","/bin/sh","-c","stty raw; dd bs=1 count=1 >/dev/null 2>&1"]))
+        import time;time.sleep(.3)
+        lost=m.tool("side2_terminal_send",session_id=gone_sid,text="x",submit=True)
+        assert lost["isError"] and "outcome_unknown" in lost["structuredContent"]["message"],lost
         subprocess.run([ctl,"--socket",sock,"report-agent",str(sid),"--state","idle","--source","hook","--harness","claude"],check=True,stdout=subprocess.DEVNULL)
         safe_ok=m.tool("side2_terminal_send",session_id=sid,text="ping",submit=True,safe=True)
         assert not safe_ok["isError"] and safe_ok["structuredContent"]["submitted"],safe_ok

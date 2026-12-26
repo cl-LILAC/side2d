@@ -177,6 +177,9 @@ fn exec_shell_in_place(shell: &str) -> ! {
         if let Ok(c_sh) = CString::new(candidate) {
             let ptrs = [c_sh.as_ptr(), std::ptr::null()];
             unsafe {
+                // The Rust runtime ignores SIGPIPE and exec preserves that.
+                // A shell and its pipelines expect the default action.
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                 libc::execvp(c_sh.as_ptr(), ptrs.as_ptr());
             }
         }

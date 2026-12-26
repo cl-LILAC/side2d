@@ -93,7 +93,10 @@ pub fn create_signalfd() -> Result<OwnedFd, Problem> {
     unsafe {
         let mut mask: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut mask);
-        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGCHLD, libc::SIGPIPE] {
+        // SIGPIPE is deliberately absent. The Rust runtime ignores it, so a
+        // write to a closed pipe fails with EPIPE; routing it here would
+        // make one such write look like a shutdown request.
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGCHLD] {
             libc::sigaddset(&mut mask, sig);
         }
         if libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {

@@ -24,7 +24,8 @@ use side2_core::{
     allows_host, allows_session, authorize_message, default_config_dir,
     default_socket, default_state, direct_agent, enforce_resource, flatten_split_nodes, has_scopes,
     hash_file_streaming, holder_pty_child, init_log_from_env, load_agent_profiles,
-    load_dead_timestamps, load_terminal_timestamps, log_info, log_warn, parse_auto_close_mode,
+    load_dead_timestamps, load_terminal_timestamps, log_error, log_info, log_warn,
+    parse_auto_close_mode,
     parse_log_format, parse_log_level, parse_reboot_recovery_mode, parse_reboot_recovery_uint,
     parse_ttl_seconds, plan_reap_sweep, probe_foreground_agent, read_config_file,
     read_config_manifest, reconcile_dead_timestamps, reconcile_terminal_timestamps,
@@ -465,9 +466,45 @@ struct ContextJob {
     output: Vec<u8>,
 }
 
+/// A caller whose reply is held until its input has really been delivered.
+pub(crate) struct SubmitWaiter {
+    /// Cookie of the IPC client that made the MCP call.
+    owner: u64,
+    rid: RequestId,
+    rpc_id: Value,
+    /// Tool result to send once delivery succeeds.
+    data: Value,
+}
+
+struct QueuedInput {
+    input: TerminalInput,
+    waiter: Option<SubmitWaiter>,
+}
+
+/// Text has been written and its Enter is due shortly. Agent TUIs need the
+/// gap to take the text in before the Enter arrives.
 struct PendingEnter {
     due: u64,
-    following: VecDeque<TerminalInput>,
+    /// Told the outcome when the Enter is sent or cannot be.
+    waiter: Option<SubmitWaiter>,
+    following: VecDeque<QueuedInput>,
+}
+
+const RECONNECT_RETRY_FIRST_MS: u64 = 250;
+const RECONNECT_RETRY_MAX_MS: u64 = 5_000;
+
+#[derive(Clone, Copy)]
+struct ReconnectRetry {
+    due_ms: u64,
+    delay_ms: u64,
+}
+
+/// Delay before the next reconnect attempt, given the delay used last time.
+fn next_reconnect_delay_ms(previous: Option<u64>) -> u64 {
+    match previous {
+        None => RECONNECT_RETRY_FIRST_MS,
+        Some(ms) => ms.saturating_mul(2).min(RECONNECT_RETRY_MAX_MS),
+    }
 }
 
 pub struct DaemonServer {
@@ -529,6 +566,11 @@ pub struct DaemonServer {
     launch_rx: mpsc::Receiver<LaunchResult>,
     reconnecting: BTreeSet<SessionId>,
     reconnect_queue: VecDeque<SessionId>,
+    /// Holders whose last reconnect failed transiently: when to try again,
+    /// and the delay that was used (doubled on each further failure).
+    reconnect_retry: BTreeMap<SessionId, ReconnectRetry>,
+    /// Terminals a client has sent a signal to. See `ReapCandidate`.
+    signalled_by_client: BTreeSet<SessionId>,
     running: bool,
     next_client_cookie: u64,
     clients: BTreeMap<RawFd, Client>,
@@ -753,6 +795,8 @@ impl DaemonServer {
             launch_rx,
             reconnecting: BTreeSet::new(),
             reconnect_queue: VecDeque::new(),
+            reconnect_retry: BTreeMap::new(),
+            signalled_by_client: BTreeSet::new(),
             running: true,
             next_client_cookie: 1,
             clients: BTreeMap::new(),
@@ -1569,7 +1613,7 @@ impl DaemonServer {
     }
 
     fn record_terminal_dead(&mut self, sid: SessionId) {
-        self.pending_enters.remove(&sid);
+        self.fail_pending_submit(sid, "terminal exited");
         if let std::collections::btree_map::Entry::Vacant(entry) = self.dead_since_ms.entry(sid) {
             entry.insert(wall_now_ms());
             save_dead_timestamps(&self.state_dir, &self.dead_since_ms);
@@ -1584,6 +1628,7 @@ impl DaemonServer {
                 session_id: t.summary.session_id,
                 alive: t.summary.alive,
                 exit_status: t.summary.exit_status,
+                signalled_by_client: false,
             })
             .collect();
         if reconcile_dead_timestamps(&mut self.dead_since_ms, &cands, wall_now_ms()) {
@@ -2521,6 +2566,7 @@ impl DaemonServer {
             return;
         }
 
+        let mut reply_deferred = false;
         let res: Result<Value, Problem> = (|| match name {
             "side2_fleet_status" => self.fleet_directory_json(&caller),
             "list_buffers" => {
@@ -2589,19 +2635,32 @@ impl DaemonServer {
                 let append = submit && !text.ends_with('\r');
                 let sent = text.len() + usize::from(append);
                 let bytes = text.as_bytes().to_vec();
-                self.terminal_input(
-                    sid,
-                    if append {
-                        TerminalInput::Submit(bytes)
-                    } else {
-                        TerminalInput::Bytes(bytes)
-                    },
-                )?;
-                Ok(json!({
-                    "session_id": sid.0,
-                    "bytes_sent": sent,
-                    "submitted": submit,
-                }))
+                // The reply waits for delivery: a submit's Enter is sent a
+                // little after its text, and either can queue behind an
+                // earlier submit to the same terminal.
+                let waiter = SubmitWaiter {
+                    owner,
+                    rid,
+                    rpc_id: rpc_id.clone(),
+                    data: json!({
+                        "session_id": sid.0,
+                        "bytes_sent": sent,
+                        "submitted": submit,
+                    }),
+                };
+                let input = if append {
+                    TerminalInput::Submit(bytes)
+                } else {
+                    TerminalInput::Bytes(bytes)
+                };
+                match self.terminal_input_for(sid, input, Some(waiter)) {
+                    Ok(Some(done)) => Ok(done.data),
+                    Ok(None) => {
+                        reply_deferred = true;
+                        Ok(Value::Null)
+                    }
+                    Err((e, _)) => Err(e),
+                }
             }
             "side2_register_session" => {
                 if !has_scopes(&caller, Scope::WORKSPACE_WRITE) {
@@ -2699,6 +2758,9 @@ impl DaemonServer {
             _ => Err(Problem::invalid(format!("unknown tool: {name}"))),
         })();
 
+        if reply_deferred {
+            return;
+        }
         match res {
             Ok(data) => send_resp(self, mcp_response(&rpc_id, mcp_tool_result(data, false))),
             Err(e) => send_resp(self, mcp_tool_error(&rpc_id, &e)),
@@ -3158,7 +3220,7 @@ impl DaemonServer {
     }
 
     fn schedule_reconnect_holder(&mut self, sid: SessionId) {
-        self.pending_enters.remove(&sid);
+        self.fail_pending_submit(sid, "holder disconnected");
         let is_held = self.terminals.get(&sid).is_some_and(|t| t.is_held());
         if !is_held {
             return;
@@ -3198,9 +3260,62 @@ impl DaemonServer {
                         let failed = t.fail_pending_rpcs(ErrorCode::Io, &e.message);
                         self.send_rpc_replies(sid, failed);
                     }
+                    self.schedule_reconnect_retry(sid);
                 }
             }
         }
+    }
+
+    /// A transient reconnect failure leaves the terminal alive with no
+    /// connection, so nothing else would ever trigger another attempt.
+    fn schedule_reconnect_retry(&mut self, sid: SessionId) {
+        let waiting = self
+            .terminals
+            .get(&sid)
+            .is_some_and(|t| t.is_held() && t.raw_fd().is_none() && t.summary.alive);
+        if !waiting {
+            self.reconnect_retry.remove(&sid);
+            return;
+        }
+        let delay_ms = next_reconnect_delay_ms(self.reconnect_retry.get(&sid).map(|r| r.delay_ms));
+        self.reconnect_retry.insert(
+            sid,
+            ReconnectRetry {
+                due_ms: steady_now_ms() + delay_ms,
+                delay_ms,
+            },
+        );
+    }
+
+    fn retry_reconnects(&mut self, now: u64) {
+        if self.reconnect_retry.is_empty() {
+            return;
+        }
+        let due: Vec<SessionId> = self
+            .reconnect_retry
+            .iter()
+            .filter(|(_, r)| now >= r.due_ms)
+            .map(|(&sid, _)| sid)
+            .collect();
+        for sid in due {
+            let waiting = self
+                .terminals
+                .get(&sid)
+                .is_some_and(|t| t.is_held() && t.raw_fd().is_none() && t.summary.alive);
+            if !waiting {
+                self.reconnect_retry.remove(&sid);
+                continue;
+            }
+            // Keep the entry (and its delay) until an attempt succeeds, but
+            // do not fire again while this attempt is running.
+            if let Some(r) = self.reconnect_retry.get_mut(&sid) {
+                r.due_ms = u64::MAX;
+            }
+            if !self.reconnecting.contains(&sid) && !self.reconnect_queue.contains(&sid) {
+                self.reconnect_queue.push_back(sid);
+            }
+        }
+        self.pump_reconnect_queue();
     }
 
     fn poll_reconnects(&mut self) {
@@ -3258,6 +3373,7 @@ impl DaemonServer {
             }
             self.reconnecting.remove(&sid);
             if let Some(mut fresh) = res.terminal {
+                self.reconnect_retry.remove(&sid);
                 if let Some(old) = self.terminals.get_mut(&sid) {
                     if old.raw_fd().is_some() {
                         continue;
@@ -3303,12 +3419,14 @@ impl DaemonServer {
                     .map(|t| t.fail_pending_rpcs(ErrorCode::Io, "holder disconnected"))
                     .unwrap_or_default();
                 self.send_rpc_replies(sid, failed);
+                self.schedule_reconnect_retry(sid);
             }
         }
         self.pump_reconnect_queue();
     }
 
     fn mark_holder_gone(&mut self, sid: SessionId) {
+        self.reconnect_retry.remove(&sid);
         if let Some(old_fd) = self.terminals.get(&sid).and_then(|t| t.raw_fd()) {
             self.ep.delete(old_fd);
             self.masters.remove(&old_fd);
@@ -3368,7 +3486,9 @@ impl DaemonServer {
         pane_action: ReapPaneAction,
         cause: &str,
     ) {
-        self.pending_enters.remove(&sid);
+        self.fail_pending_submit(sid, "terminal closed");
+        self.reconnect_retry.remove(&sid);
+        self.signalled_by_client.remove(&sid);
         if let Some(mut t) = self.terminals.remove(&sid) {
             if let Some(fd) = t.raw_fd() {
                 self.ep.delete(fd);
@@ -3435,6 +3555,10 @@ impl DaemonServer {
     }
 
     fn sweep_reaper(&mut self) {
+        // Processes dying around a shutdown are not exits to act on.
+        if !self.running {
+            return;
+        }
         let now = steady_now_ms();
         if self.last_reap_ms > 0 && now.saturating_sub(self.last_reap_ms) < 500 {
             return;
@@ -3448,6 +3572,7 @@ impl DaemonServer {
                 session_id: t.summary.session_id,
                 alive: t.summary.alive,
                 exit_status: t.summary.exit_status,
+                signalled_by_client: self.signalled_by_client.contains(&t.summary.session_id),
             })
             .collect();
         let (decisions, dirty) = plan_reap_sweep(
@@ -3531,34 +3656,106 @@ impl DaemonServer {
         sid: SessionId,
         input: TerminalInput,
     ) -> Result<(), Problem> {
+        self.terminal_input_for(sid, input, None)
+            .map(|_| ())
+            .map_err(|(e, _)| e)
+    }
+
+    /// Send input on behalf of an optional waiting caller.
+    ///
+    /// `Ok(Some(waiter))` means the input was delivered and the caller can be
+    /// answered now. `Ok(None)` means either there was no waiter, or delivery
+    /// is still pending (a deferred Enter, or a queue behind one) and the
+    /// waiter will be answered later by `finish_submit`. An error hands the
+    /// waiter back.
+    fn terminal_input_for(
+        &mut self,
+        sid: SessionId,
+        input: TerminalInput,
+        waiter: Option<SubmitWaiter>,
+    ) -> Result<Option<SubmitWaiter>, (Problem, Option<SubmitWaiter>)> {
         if let Some(wait) = self.pending_enters.get_mut(&sid) {
             if wait.following.len() >= 256
-                || wait.following.iter().map(TerminalInput::len).sum::<usize>() + input.len()
+                || wait.following.iter().map(|q| q.input.len()).sum::<usize>() + input.len()
                     > 4 * 1024 * 1024
             {
-                return Err(Problem::limit("terminal submit queue full"));
+                return Err((Problem::limit("terminal submit queue full"), waiter));
             }
-            wait.following.push_back(input);
-            return Ok(());
+            wait.following.push_back(QueuedInput { input, waiter });
+            return Ok(None);
         }
         let delayed = matches!(&input, TerminalInput::Submit(b) if !b.is_empty());
-        self.with_holder_write(sid, |t| match input {
+        if let Err(e) = self.with_holder_write(sid, |t| match input {
             TerminalInput::Submit(b) if b.is_empty() => t.queue(b"\r"),
             TerminalInput::Submit(b) | TerminalInput::Bytes(b) => t.queue(&b),
             TerminalInput::Key(k) => t.key(&k),
             TerminalInput::Paste(b) => t.paste(&b),
-        })?;
+        }) {
+            return Err((e, waiter));
+        }
+        self.note_terminal_activity(sid);
         if delayed {
             self.pending_enters.insert(
                 sid,
                 PendingEnter {
                     due: steady_now_ms() + 60,
+                    waiter,
                     following: VecDeque::new(),
                 },
             );
+            return Ok(None);
         }
-        self.note_terminal_activity(sid);
-        Ok(())
+        Ok(waiter)
+    }
+
+    /// Answer a caller whose reply was held for delivery.
+    fn finish_submit(&mut self, waiter: SubmitWaiter, outcome: Result<(), &Problem>) {
+        let Some(fd) = self.find_ipc_client_by_cookie(waiter.owner) else {
+            return;
+        };
+        let resp = match outcome {
+            Ok(()) => mcp_response(&waiter.rpc_id, mcp_tool_result(waiter.data, false)),
+            Err(e) => mcp_tool_error(&waiter.rpc_id, e),
+        };
+        if let Ok(raw) = encode(&Packet {
+            request_id: waiter.rid,
+            message: Message::McpResponse(resp),
+        }) {
+            self.enqueue_to(fd, Rc::new(raw));
+        }
+    }
+
+    /// The terminal can no longer take the Enter that was due, or the input
+    /// queued behind it. Nothing is retried: callers that are still waiting
+    /// are told, and the rest is logged.
+    fn fail_pending_submit(&mut self, sid: SessionId, reason: &str) {
+        let Some(wait) = self.pending_enters.remove(&sid) else {
+            return;
+        };
+        self.fail_submit_wait(sid, wait, reason);
+    }
+
+    fn fail_submit_wait(&mut self, sid: SessionId, wait: PendingEnter, reason: &str) {
+        let unsent = wait.following.len();
+        log_warn(
+            "server",
+            &format!(
+                "terminal {}: text was written but its Enter was not sent ({reason}); {unsent} queued input(s) dropped",
+                sid.0
+            ),
+        );
+        if let Some(waiter) = wait.waiter {
+            let e = Problem::io(format!(
+                "outcome_unknown: the text was written but Enter was not sent ({reason})"
+            ));
+            self.finish_submit(waiter, Err(&e));
+        }
+        for queued in wait.following {
+            if let Some(waiter) = queued.waiter {
+                let e = Problem::io(format!("not sent: an earlier submit did not complete ({reason})"));
+                self.finish_submit(waiter, Err(&e));
+            }
+        }
     }
 
     fn drain_submits(&mut self, now: u64) {
@@ -3572,13 +3769,25 @@ impl DaemonServer {
             let Some(mut wait) = self.pending_enters.remove(&sid) else {
                 continue;
             };
-            if self.with_holder_write(sid, |t| t.queue(b"\r")).is_err() {
+            if let Err(e) = self.with_holder_write(sid, |t| t.queue(b"\r")) {
+                self.fail_submit_wait(sid, wait, &e.message);
                 continue;
             }
             self.note_terminal_activity(sid);
-            while let Some(input) = wait.following.pop_front() {
-                if self.terminal_input(sid, input).is_err() {
-                    break;
+            if let Some(waiter) = wait.waiter.take() {
+                self.finish_submit(waiter, Ok(()));
+            }
+            while let Some(queued) = wait.following.pop_front() {
+                match self.terminal_input_for(sid, queued.input, queued.waiter) {
+                    Ok(Some(waiter)) => self.finish_submit(waiter, Ok(())),
+                    Ok(None) => {}
+                    Err((e, waiter)) => {
+                        if let Some(waiter) = waiter {
+                            self.finish_submit(waiter, Err(&e));
+                        }
+                        self.fail_submit_wait(sid, wait, &e.message);
+                        break;
+                    }
                 }
                 if let Some(next) = self.pending_enters.get_mut(&sid) {
                     next.following = wait.following;
@@ -3586,6 +3795,13 @@ impl DaemonServer {
                 }
             }
         }
+    }
+
+    /// Deliver a signal a client asked for, and remember that it was asked
+    /// for so the reaper can tell a requested close from an outside kill.
+    pub(crate) fn signal_terminal(&mut self, sid: SessionId, sig: i32) -> Result<(), Problem> {
+        self.signalled_by_client.insert(sid);
+        self.with_holder_write(sid, |t| t.send_signal(sig))
     }
 
     pub(crate) fn with_holder_write<T>(
@@ -4085,7 +4301,7 @@ impl DaemonServer {
             }),
             Message::TerminalAttach(m) => {
                 let sid = m.session_id;
-                self.ensure_session_recovered(sid);
+                self.recover_for_attach(&caller, sid)?;
                 self.require_connection(sid)?;
                 if let Some(t) = self.terminals.get_mut(&sid) {
                     if t.has_pending_pushes() {
@@ -4153,7 +4369,7 @@ impl DaemonServer {
                 if !alive {
                     return Err(Problem::invalid("terminal has already exited"));
                 }
-                self.with_holder_write(sid, |t| t.send_signal(m.signal))?;
+                self.signal_terminal(sid, m.signal)?;
                 Message::Ack(Ack {})
             }
             Message::TerminalClose(m) => {
@@ -4173,7 +4389,7 @@ impl DaemonServer {
                     } else {
                         libc::SIGHUP
                     };
-                    if let Err(e) = self.with_holder_write(sid, |t| t.send_signal(sig)) {
+                    if let Err(e) = self.signal_terminal(sid, sig) {
                         if self.terminals.get(&sid).is_some_and(|t| !t.summary.alive) {
                             self.destroy_terminal(sid, ReapPaneAction::None, "closed");
                         } else {
@@ -5080,6 +5296,7 @@ impl DaemonServer {
             return;
         };
         if sig != libc::SIGCHLD as u32 {
+            log_info("server", &format!("stopping on signal {sig}"));
             self.running = false;
             return;
         }
@@ -5183,6 +5400,9 @@ impl DaemonServer {
                 soonest = soonest.min(p.next_retry_ms);
             }
         }
+        for r in self.reconnect_retry.values() {
+            soonest = soonest.min(r.due_ms);
+        }
         let ws_t = self.ws_v2.next_timeout_ms(now);
         soonest = soonest.min(now + ws_t);
         if let Some(ft) = self.fleet.next_timeout_ms(now) {
@@ -5244,7 +5464,11 @@ impl DaemonServer {
         }
     }
 
-    pub fn run(&mut self) {
+    /// Run until a termination signal arrives. Returns the process exit
+    /// code: zero for a requested stop, non-zero when the loop itself failed,
+    /// so that a service manager restarts the daemon.
+    pub fn run(&mut self) -> i32 {
+        let mut exit_code = 0;
         let mut events = epoll::EventVec::with_capacity(64);
         while self.running {
             let timeout = if self.transcript_watcher.has_pending_work() {
@@ -5252,7 +5476,9 @@ impl DaemonServer {
             } else {
                 self.next_timeout_ms()
             };
-            if self.ep.wait(&mut events, timeout).is_err() {
+            if let Err(e) = self.ep.wait(&mut events, timeout) {
+                log_error("server", &format!("event loop failed: {}", e.message));
+                exit_code = 1;
                 break;
             }
             let iteration_start = Instant::now();
@@ -5515,6 +5741,7 @@ impl DaemonServer {
             self.drain_fleet_actions();
 
             self.retry_late_holders();
+            self.retry_reconnects(now);
             let start = Instant::now();
             self.sweep_reaper();
             self.loop_stats.section("housekeeping.reaper", start);
@@ -5525,6 +5752,7 @@ impl DaemonServer {
             self.loop_stats.iteration(iteration_start);
         }
         self.flush_terminal_timestamps(true);
+        exit_code
     }
 }
 
@@ -5721,10 +5949,7 @@ pub fn run_daemon_main(args: &[String]) -> i32 {
         return 1;
     }
     match DaemonServer::new(cfg) {
-        Ok(mut srv) => {
-            srv.run();
-            0
-        }
+        Ok(mut srv) => srv.run(),
         Err(e) => {
             eprintln!("side2d: {e}");
             1
@@ -5778,6 +6003,24 @@ fn is_shared_codex_daemon_mcp_client(peer_pid: i32) -> bool {
         cur = ppid;
     }
     false
+}
+
+#[cfg(test)]
+mod reconnect_retry_tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_doubles_up_to_the_cap() {
+        let mut delay = next_reconnect_delay_ms(None);
+        assert_eq!(delay, RECONNECT_RETRY_FIRST_MS);
+        let mut seen = vec![delay];
+        for _ in 0..8 {
+            delay = next_reconnect_delay_ms(Some(delay));
+            seen.push(delay);
+        }
+        assert_eq!(&seen[..6], &[250, 500, 1000, 2000, 4000, 5000]);
+        assert_eq!(*seen.last().unwrap(), RECONNECT_RETRY_MAX_MS);
+    }
 }
 
 #[cfg(test)]

@@ -888,6 +888,10 @@ pub fn load_agent_profiles(state_dir: &Path) -> Result<BTreeMap<String, AgentPro
     Ok(result)
 }
 
+/// Receipts are never expired (see docs/agent-v1.md): removing one defeats
+/// duplicate protection for that request. New reservations fail closed here.
+const LEDGER_CAPACITY: usize = 16384;
+
 pub struct AgentLedger {
     dir: OwnedFd,
     count: usize,
@@ -910,10 +914,27 @@ impl AgentLedger {
             return Err(Problem::io("open agent-requests dir failed"));
         }
         let dir = unsafe { OwnedFd::from_raw_fd(raw) };
-        let count = fs::read_dir(&req_dir)
-            .map(|rd| rd.take(16384).count())
-            .unwrap_or(0);
+        // A `<key>.new` file is a receipt update that a crash interrupted
+        // before its rename. The reservation under `<key>` is still there and
+        // still says the outcome is uncertain, so the leftover is discarded;
+        // keeping it would make every later update of that key fail.
+        let mut count = 0usize;
+        if let Ok(entries) = fs::read_dir(&req_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.as_encoded_bytes().ends_with(b".new") {
+                    let _ = fs::remove_file(entry.path());
+                } else {
+                    count += 1;
+                }
+            }
+        }
         Ok(Self { dir, count })
+    }
+
+    /// Reservations held and the number at which new ones are refused.
+    pub fn usage(&self) -> (usize, usize) {
+        (self.count, LEDGER_CAPACITY)
     }
 
     pub fn key(actor: &AgentActor, request_id: &str) -> String {
@@ -969,11 +990,11 @@ impl AgentLedger {
     }
 
     pub fn reserve(&mut self, key: &str, receipt: &Value) -> Result<(), Problem> {
-        if self.count >= 16384 {
+        if self.count >= LEDGER_CAPACITY {
             return Err(Problem::limit("agent request ledger full"));
         }
-        self.count += 1;
         self.write_synced(key, receipt)?;
+        self.count += 1;
         let _ = unsafe { libc::fsync(self.dir.as_raw_fd()) };
         Ok(())
     }

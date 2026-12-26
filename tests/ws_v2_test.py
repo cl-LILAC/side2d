@@ -387,6 +387,59 @@ def test_holder_progress(exe: str, root: Path):
         close_fixture_terminal(c, sid, signum=0)
 
 
+def test_holder_reconnect_retry(exe: str, root: Path):
+    """A holder that misses one reconnect must be retried without a client request."""
+    proc, _, ws = start_daemon(exe, root, extra_args=["--holders"])
+    with ExitStack() as cleanup:
+        cleanup.callback(stop_daemon, proc)
+        c = cleanup.enter_context(closing(UnixWsClient(ws)))
+        c.recv_json()
+        ticker = ["/bin/sh", "-c", "i=0; while :; do i=$((i+1)); echo tick-$i; sleep 0.1; done"]
+        sid = c.call("terminal.create", dict(cwd=str(root), argv=ticker))["payload"]["session_id"]
+        pidfd = track_fixture_holder(cleanup, root, sid)
+        assert c.call("terminal.attach", dict(session_id=sid))["ok"]
+        is_frame = lambda e: e["event"] == "terminal.frame" and e["payload"]["session_id"] == sid
+        c.wait_event(is_frame)
+        holder_sock = str(root / "state" / "holders" / f"term-{sid}.sock")
+
+        def quiet(seconds):
+            """True if the terminal publishes nothing for this long."""
+            c.events.clear()
+            try:
+                c.wait_event(is_frame, timeout=seconds)
+            except TimeoutError:
+                return True
+            return False
+
+        # A holder serves one connection, so connecting to it evicts the
+        # daemon. Stop the holder as soon as it has accepted us: the daemon's
+        # reconnect attempt then cannot complete its handshake. If the daemon
+        # won the race and is connected again, let the holder run and retry.
+        for attempt in range(40):
+            with closing(socket.socket(socket.AF_UNIX)) as intruder:
+                intruder.settimeout(5)
+                intruder.connect(holder_sock)
+                intruder.sendall(ipc_encode(4, 1, b""))
+                assert ipc_recv(intruder)[:2] == (5, 1)
+                signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
+                # Long enough for the reconnect attempt to give up.
+                time.sleep(1.5)
+            signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+            listed = c.call("terminal.list")["payload"]["terminals"]
+            assert any(t["session_id"] == sid and t["alive"] for t in listed), listed
+            if quiet(0.25):
+                break
+        else:
+            raise AssertionError("could not interrupt a holder reconnect")
+        # The holder is running and the daemon is not connected to it. No
+        # request names this terminal: only a timed retry brings it back.
+        try:
+            c.wait_event(is_frame, timeout=10)
+        except TimeoutError:
+            raise AssertionError("holder was not reconnected after a failed attempt")
+        close_fixture_terminal(c, sid)
+
+
 def test_mesh_progress(exe: str, root: Path):
     """An outbound mesh wait must not pause other requests or terminal output."""
     conf = root / "side2"
@@ -3014,6 +3067,7 @@ def main():
             test_foreground_change(exe, root / f"change-{held}", held)
         test_gateway_capacity(exe, root / "capacity")
         test_holder_progress(exe, root / "holder")
+        test_holder_reconnect_retry(exe, root / "holder-retry")
         proc, sock, ws_sock = start_daemon(exe, root / "main")
         try:
             c, _ = test_handshake_and_framing(ws_sock)

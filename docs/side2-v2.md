@@ -193,7 +193,7 @@ indices. Desktop methods require local peer credentials at the hub.
 | tab.select_shell | tab_id, session_id or index | selected shell |
 | terminal.list | — | host, terminals[] |
 | terminal.create | argv[]?, cwd?, cols?, rows? | session_id |
-| terminal.attach | session_id, binary_frames?, stream_id?, sizing_policy?, cols?, rows?, cell_w_px?, cell_h_px? | host, session_id, attached, cols, rows, generation, binary_frames, then snapshot |
+| terminal.attach | session_id, binary_frames?, stream_id?, sizing_policy?, cols?, rows?, cell_w_px?, cell_h_px? | host, session_id, attached, cols, rows, generation, binary_frames, then snapshot. Needs `term:write` when it resizes, or when the session is still waiting for lazy reboot recovery and the attach would start it |
 | terminal.detach | session_id | host, session_id, detached |
 | terminal.input | session_id, data or bytes or text | session_id |
 | terminal.key | session_id, key, action?, mods?, utf8? | session_id |
@@ -220,7 +220,7 @@ indices. Desktop methods require local peer credentials at the hub.
 | buffer.highlights, buffer.proposals, buffer.annotations, buffer.diagnostics | buffer_id | empty items[] on headless builds |
 | buffer.open, buffer.get, buffer.resolve | legacy editor requests | unavailable when buffer_review is false |
 | fleet.status | — | local, hosts[] |
-| daemon.stats | — | uptime_ms, slow_threshold_ms, loop, last_minute, sections[], terminals, ipc_clients, ws_clients |
+| daemon.stats | — | uptime_ms, slow_threshold_ms, loop, last_minute, sections[], terminals, ipc_clients, ws_clients, agent_ledger {entries, capacity} |
 | fleet.peer.upsert | peer_id, ssh, label?, auto_connect? | peer description |
 | fleet.peer.remove | peer_id | id, removed |
 | fleet.peer.reconnect | peer_id | id, reconnecting |

@@ -132,11 +132,21 @@ fn check_labels(labels: &[Label]) -> Result<(), Problem> {
     Ok(())
 }
 
+/// Session IDs are small counters handed out by this daemon. A client names
+/// one when it places a terminal in a tab, and the allocator then moves past
+/// it, so an absurd value must not be allowed to exhaust or wrap the counter.
+pub const MAX_SESSION_ID: u64 = 1 << 62;
+/// How far beyond the next unallocated ID a request may name one.
+pub const SESSION_ID_RESERVE_WINDOW: u64 = 1 << 20;
+
 fn check_nodes(nodes: &[SplitNode]) -> Result<(), Problem> {
     if nodes.is_empty() || nodes.len() > 64 {
         return Err(Problem::invalid("tab must contain 1..64 layout nodes"));
     }
     for (i, n) in nodes.iter().enumerate() {
+        if !n.is_split && n.session_id.0 > MAX_SESSION_ID {
+            return Err(Problem::invalid("session id out of range"));
+        }
         if n.is_split {
             let f = n.first as usize;
             let s = n.second as usize;
@@ -619,6 +629,9 @@ impl WorkspaceStore {
 
     pub fn allocate_session_id(&mut self) -> Result<u64, Problem> {
         let allocated = self.next_session;
+        if allocated == 0 || allocated > MAX_SESSION_ID {
+            return Err(Problem::limit("session ids exhausted"));
+        }
         let next = allocated + 1;
         let body = format!("{next}\n");
         atomic_file(&self.dir.join("session_seq"), body.as_bytes())?;
@@ -626,8 +639,21 @@ impl WorkspaceStore {
         Ok(allocated)
     }
 
+    /// A request may only name session IDs near the ones already handed
+    /// out. Without this, one tab naming a huge ID would move the allocator
+    /// to it and use up the whole range.
+    fn check_named_session_ids(&self, nodes: &[SplitNode]) -> Result<(), Problem> {
+        let limit = self.next_session.saturating_add(SESSION_ID_RESERVE_WINDOW);
+        for n in nodes {
+            if !n.is_split && n.kind == PaneKind::Terminal && n.session_id.0 >= limit {
+                return Err(Problem::invalid("session id out of range"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn reserve_session_id(&mut self, used_id: u64) {
-        if used_id >= self.next_session {
+        if used_id >= self.next_session && used_id <= MAX_SESSION_ID {
             self.next_session = used_id + 1;
             let _ = self.save_session_seq();
         }
@@ -704,7 +730,7 @@ impl WorkspaceStore {
             self.next_tab = self.next_tab.max(t.tab_id.0 + 1);
             for n in &t.nodes {
                 if !n.is_split && n.kind == PaneKind::Terminal && n.session_id.0 != 0 {
-                    self.next_session = self.next_session.max(n.session_id.0 + 1);
+                    self.next_session = self.next_session.max(n.session_id.0.saturating_add(1));
                 }
             }
         }
@@ -889,6 +915,7 @@ impl WorkspaceStore {
             return Err(Problem::limit("too many tabs"));
         }
         check_nodes(&req.nodes)?;
+        self.check_named_session_ids(&req.nodes)?;
         check_labels(&req.labels)?;
         check_meta(&req.meta_json)?;
         if !next.spaces.iter().any(|s| s.space_id == req.space_id) {
@@ -951,6 +978,7 @@ impl WorkspaceStore {
             return Err(Problem::invalid("invalid tab title"));
         }
         check_nodes(&req.nodes)?;
+        self.check_named_session_ids(&req.nodes)?;
         check_labels(&req.labels)?;
         check_meta(&req.meta_json)?;
         let mut next = self.workspace.clone();

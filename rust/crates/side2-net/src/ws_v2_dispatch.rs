@@ -1097,6 +1097,9 @@ impl DaemonServer {
                 stats["terminals"] = json!(self.terminals.len());
                 stats["ipc_clients"] = json!(self.ipc_client_count());
                 stats["ws_clients"] = json!(self.ws_v2.client_count());
+                if let Some((entries, capacity)) = self.agent_ledger.as_ref().map(|l| l.usage()) {
+                    stats["agent_ledger"] = json!({"entries": entries, "capacity": capacity});
+                }
                 Ok(Some(stats))
             }
             "resume" => {
@@ -1829,7 +1832,7 @@ impl DaemonServer {
                 };
                 let has_cols = lookup_param(req, "cols").is_some_and(|v| !v.is_null());
                 let has_rows = lookup_param(req, "rows").is_some_and(|v| !v.is_null());
-                self.ensure_session_recovered(sid);
+                self.recover_for_attach(caller, sid)?;
                 let resize = if has_cols && has_rows {
                     if !has_scopes(caller, Scope::TERM_WRITE) {
                         return Err(Problem::invalid(
@@ -1932,7 +1935,7 @@ impl DaemonServer {
                 if !alive {
                     return Err(Problem::invalid("terminal has already exited"));
                 }
-                self.with_holder_write(sid, |t| t.send_signal(sig))?;
+                self.signal_terminal(sid, sig)?;
                 Ok(Some(json!({"session_id": sid.0.to_string(), "signal": sig})))
             }
             "terminal.rename" => {
@@ -1963,7 +1966,7 @@ impl DaemonServer {
                     .alive;
                 if alive {
                     let s = if sig != 0 { sig } else { libc::SIGHUP };
-                    if let Err(e) = self.with_holder_write(sid, |t| t.send_signal(s)) {
+                    if let Err(e) = self.signal_terminal(sid, s) {
                         if self.terminals.get(&sid).is_some_and(|t| !t.summary.alive) {
                             self.destroy_terminal(sid, side2_core::ReapPaneAction::None, "closed");
                         } else {
@@ -3161,6 +3164,29 @@ impl DaemonServer {
             self.auto_recovered_count += 1;
             self.next_recovery_ms = steady_now_ms() + self.reboot_cfg.stagger_ms;
         }
+    }
+
+    /// Attaching to a session that is waiting for lazy recovery starts its
+    /// process. That is a write, so a caller that may only read cannot cause
+    /// it; attaching to a running or exited terminal stays a read.
+    pub(crate) fn recover_for_attach(
+        &mut self,
+        caller: &CallerContext,
+        sid: SessionId,
+    ) -> Result<(), Problem> {
+        let pending = !self.terminals.contains_key(&sid)
+            && !self.late_holders.contains_key(&sid)
+            && self.pending_recoveries.iter().any(|c| c.session_id == sid);
+        if !pending {
+            return Ok(());
+        }
+        if !has_scopes(caller, Scope::TERM_WRITE) {
+            return Err(Problem::invalid(
+                "permission_denied: missing scope [term:write] to start a session awaiting recovery",
+            ));
+        }
+        self.ensure_session_recovered(sid);
+        Ok(())
     }
 
     pub(crate) fn ensure_session_recovered(&mut self, sid: SessionId) -> bool {
