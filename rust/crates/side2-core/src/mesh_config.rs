@@ -1164,7 +1164,14 @@ struct StoreInner {
     active: BTreeMap<String, MeshConfigBundle>,
     last_good: BTreeMap<String, MeshConfigBundle>,
     conflicts: BTreeMap<String, ConfigConflict>,
+    /// Per namespace, the hashes of bundles an operator rolled back. A peer
+    /// still holds them, signed and unexpired, and would otherwise put one
+    /// straight back at its next sync.
+    rolled_back: BTreeMap<String, Vec<String>>,
 }
+
+/// How many rolled-back bundles are remembered per namespace.
+const ROLLED_BACK_MAX: usize = 16;
 
 pub struct MeshConfigStore {
     state_dir: PathBuf,
@@ -1184,6 +1191,7 @@ impl MeshConfigStore {
                 active: BTreeMap::new(),
                 last_good: BTreeMap::new(),
                 conflicts: BTreeMap::new(),
+                rolled_back: BTreeMap::new(),
             }),
         }
     }
@@ -1224,6 +1232,19 @@ impl MeshConfigStore {
     }
     fn conflict_path(&self, ns: &str) -> PathBuf {
         self.mesh_config_dir().join(format!("{ns}.conflict.json"))
+    }
+    fn rolled_back_path(&self, ns: &str) -> PathBuf {
+        self.mesh_config_dir().join(format!("{ns}.rolled_back.json"))
+    }
+
+    fn save_rolled_back(&self, ns: &str, hashes: &[String]) -> Result<(), Problem> {
+        if hashes.is_empty() {
+            let _ = fs::remove_file(self.rolled_back_path(ns));
+            return Ok(());
+        }
+        let mut s = serde_json::to_string_pretty(&json!({ "sha256": hashes })).unwrap_or_default();
+        s.push('\n');
+        write_file_atomic_mode(&self.rolled_back_path(ns), s.as_bytes(), 0o600)
     }
 
     fn ensure_storage_dirs(&self) -> Result<(), Problem> {
@@ -1356,6 +1377,7 @@ impl MeshConfigStore {
         inner.active.clear();
         inner.last_good.clear();
         inner.conflicts.clear();
+        inner.rolled_back.clear();
         self.load_trusted_keys_locked(&mut inner)?;
         self.load_local_overrides_locked(&mut inner)?;
 
@@ -1378,6 +1400,26 @@ impl MeshConfigStore {
                         inner.conflicts.insert(ns.to_string(), c);
                     }
                 }
+            }
+            if let Some(raw) =
+                read_regular_file_bounded(&self.rolled_back_path(ns), MAX_CONFIG_BUNDLE_BYTES)?
+            {
+                // A list that cannot be read must not be taken for an empty
+                // one: that would let a rolled-back bundle return.
+                let parsed = parse_json_strict(&raw, MAX_CONFIG_BUNDLE_BYTES, 4);
+                let hashes = parsed
+                    .value
+                    .get("sha256")
+                    .and_then(|v| v.as_array())
+                    .filter(|_| parsed.ok)
+                    .ok_or_else(|| {
+                        Problem::invalid(format!("corrupt {ns}.rolled_back.json"))
+                    })?;
+                let hashes: Vec<String> = hashes
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                inner.rolled_back.insert(ns.to_string(), hashes);
             }
         }
         Ok(())
@@ -1487,6 +1529,20 @@ impl MeshConfigStore {
             return mk_err(ConfigApplyStatus::Expired, "config bundle expired".into());
         }
 
+        let was_rolled_back = inner
+            .rolled_back
+            .get(&bundle.ns)
+            .is_some_and(|hashes| hashes.contains(&bundle.sha256));
+        if was_rolled_back && !force_resolve {
+            return mk_err(
+                ConfigApplyStatus::StaleRevision,
+                format!(
+                    "revision {} was rolled back on this host; publish a newer revision, or apply this one with force",
+                    bundle.revision
+                ),
+            );
+        }
+
         let prev_bundle = inner.active.get(&bundle.ns).cloned();
         if let Some(current) = prev_bundle.as_ref() {
             if bundle.revision <= current.revision {
@@ -1551,6 +1607,13 @@ impl MeshConfigStore {
             let _ = fs::remove_file(self.conflict_path(&bundle.ns));
             Ok(())
         });
+        if persist.is_ok() && was_rolled_back {
+            // An operator applied it again on purpose.
+            if let Some(hashes) = inner.rolled_back.get_mut(&bundle.ns) {
+                hashes.retain(|h| h != &bundle.sha256);
+                let _ = self.save_rolled_back(&bundle.ns, hashes);
+            }
+        }
 
         if let Err(e) = persist {
             return mk_err(
@@ -1617,6 +1680,20 @@ impl MeshConfigStore {
             )));
         };
         self.ensure_storage_dirs()?;
+        // Record what is being replaced before replacing it, so that a
+        // crash between the two cannot leave it free to return.
+        if let Some(replaced) = inner.active.get(ns).map(|b| b.sha256.clone()) {
+            let hashes = inner.rolled_back.entry(ns.to_string()).or_default();
+            if !hashes.contains(&replaced) {
+                hashes.push(replaced);
+                if hashes.len() > ROLLED_BACK_MAX {
+                    let excess = hashes.len() - ROLLED_BACK_MAX;
+                    hashes.drain(..excess);
+                }
+            }
+            let hashes = hashes.clone();
+            self.save_rolled_back(ns, &hashes)?;
+        }
         let mut s = serde_json::to_string_pretty(&bundle_to_json(&restored)).unwrap_or_default();
         s.push('\n');
         write_file_atomic_mode(&self.active_path(ns), s.as_bytes(), 0o600)?;

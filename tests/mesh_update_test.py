@@ -567,6 +567,23 @@ def main() -> int:
         st_b_rb = json.loads(run_ctl(ctl_bin, sock_b, ["mesh", "config-status", "--json"], env_b).stdout)
         assert st_b_rb["namespaces"]["ui_defaults"]["revision"] == 1
         assert len(st_b_rb["conflicts"]) == 0
+
+        # A still serves rev 2. The next sync must not undo the rollback.
+        resync = run_ctl(
+            ctl_bin, sock_b,
+            ["mesh", "config-sync", "--peer", f"127.0.0.1:{port_a}", "--fp", fp_a, "--ns", "ui_defaults", "--json"],
+            env_b,
+            check=False,
+        )
+        resync_out = json.loads(resync.stdout) if resync.stdout.strip() else {}
+        assert resync_out.get("applied") is not True, resync_out
+        st_b_after = json.loads(run_ctl(ctl_bin, sock_b, ["mesh", "config-status", "--json"], env_b).stdout)
+        assert st_b_after["namespaces"]["ui_defaults"]["revision"] == 1, st_b_after
+        assert st_b_after["namespaces"]["ui_defaults"]["sha256"] == sha_cfg1, st_b_after
+
+        # It survives a restart of the store: the record is on disk.
+        rolled = json.loads((state_b / "mesh_config" / "ui_defaults.rolled_back.json").read_text())
+        assert rolled["sha256"] == [sha_cfg2], rolled
         print("Scenario 1 PASS: signed data-only config sync, override precedence, .lua reject, conflict & rollback")
 
         # ==================================================================
