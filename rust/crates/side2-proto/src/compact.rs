@@ -32,7 +32,9 @@ fn style_key(s: &CellStyle) -> u64 {
 
 pub fn pack_frame(frame: &TerminalFrame) -> WireResult<CompactTerminalFrame> {
     let mut styles: Vec<CellStyle> = Vec::new();
-    let mut style_hashes: Vec<u64> = Vec::new();
+    // Style indices by `style_key`. Distinct styles can share a key, so a
+    // key maps to every index that has it.
+    let mut by_key: std::collections::HashMap<u64, Vec<u16>> = std::collections::HashMap::new();
     let mut changed = Vec::with_capacity(frame.changed.len());
 
     let mut intern_style = |c: &Cell| -> WireResult<u16> {
@@ -43,18 +45,20 @@ pub fn pack_frame(frame: &TerminalFrame) -> WireResult<CompactTerminalFrame> {
             underline: c.underline,
             wide: c.wide,
         };
-        let h = style_key(&st);
-        for (i, existing) in styles.iter().enumerate() {
-            if style_hashes[i] == h && *existing == st {
-                return Ok(i as u16);
-            }
+        // Neighbouring cells nearly always share a style.
+        if styles.last() == Some(&st) {
+            return Ok((styles.len() - 1) as u16);
+        }
+        let same_key = by_key.entry(style_key(&st)).or_default();
+        if let Some(&idx) = same_key.iter().find(|&&i| styles[i as usize] == st) {
+            return Ok(idx);
         }
         if styles.len() >= 65535 {
             return Err(Problem::limit("too many styles in compact frame"));
         }
         let idx = styles.len() as u16;
         styles.push(st);
-        style_hashes.push(h);
+        same_key.push(idx);
         Ok(idx)
     };
 
@@ -145,9 +149,18 @@ pub fn pack_frame(frame: &TerminalFrame) -> WireResult<CompactTerminalFrame> {
 
 pub fn unpack_frame(frame: &CompactTerminalFrame) -> WireResult<TerminalFrame> {
     const MAX_ROW_CELLS: usize = 16384;
-    let mut changed = Vec::with_capacity(frame.changed.len());
+    // A run of thousands of cells takes a few bytes on the wire, so a small
+    // frame could otherwise expand to gigabytes. A terminal has at most
+    // 32768 cells; this leaves room for eight screens of rows.
+    const MAX_FRAME_CELLS: usize = 1 << 18;
+    let mut changed = Vec::with_capacity(frame.changed.len().min(1024));
+    let mut frame_cells = 0usize;
 
     for crow in &frame.changed {
+        let row_budget = MAX_ROW_CELLS.min(MAX_FRAME_CELLS - frame_cells);
+        if crow.runs.iter().map(|r| r.count as usize).sum::<usize>() > row_budget {
+            return Err(Problem::invalid("malformed IPC payload"));
+        }
         let mut cells = Vec::new();
         for run in &crow.runs {
             let st = frame
@@ -228,6 +241,7 @@ pub fn unpack_frame(frame: &CompactTerminalFrame) -> WireResult<TerminalFrame> {
                 _ => return Err(Problem::invalid("malformed IPC payload")),
             }
         }
+        frame_cells += cells.len();
         changed.push(Row { y: crow.y, cells });
     }
 

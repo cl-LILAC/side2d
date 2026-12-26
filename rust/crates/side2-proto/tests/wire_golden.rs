@@ -491,3 +491,48 @@ fn negative_codec_checks() {
     let too_small = from_hex("00000009");
     assert_eq!(payload_size(&too_small).unwrap_err().code, ErrorCode::Limit);
 }
+
+#[test]
+fn compact_frames_keep_every_style_and_cannot_expand_without_bound() {
+    use side2_proto::{pack_frame, unpack_frame, CompactRow, CompactRun};
+
+    // More distinct styles than cells that share one: every cell must come
+    // back with its own colours.
+    let cells: Vec<Cell> = (0..2000u32)
+        .map(|i| Cell {
+            grapheme: vec!['a' as u32 + (i % 26)],
+            fg: Color { tag: ColorTag::Rgb, index: 0, r: (i % 251) as u8, g: (i % 7) as u8, b: (i / 251) as u8 },
+            bg: Color { tag: ColorTag::Palette, index: (i % 200) as u8, r: 0, g: 0, b: 0 },
+            attrs: (i % 3) as u8,
+            underline: 0,
+            wide: 0,
+        })
+        .collect();
+    let frame = TerminalFrame {
+        session_id: SessionId(1),
+        cols: 500,
+        rows: 4,
+        changed: cells
+            .chunks(500)
+            .enumerate()
+            .map(|(y, row)| Row { y: y as u32, cells: row.to_vec() })
+            .collect(),
+        ..Default::default()
+    };
+    let compact = pack_frame(&frame).unwrap();
+    assert!(compact.styles.len() > 1000, "{}", compact.styles.len());
+    assert_eq!(unpack_frame(&compact).unwrap(), frame);
+
+    // A few bytes per row must not become gigabytes of cells.
+    let mut bomb = compact.clone();
+    bomb.changed = (0..100_000u32)
+        .map(|y| CompactRow {
+            y,
+            runs: vec![CompactRun { style_idx: 0, mode: 0, count: 16_000, utf8: Default::default() }],
+        })
+        .collect();
+    assert!(unpack_frame(&bomb).is_err());
+    // One full screen of the largest terminal is still accepted.
+    bomb.changed.truncate(2);
+    assert_eq!(unpack_frame(&bomb).unwrap().changed.len(), 2);
+}
