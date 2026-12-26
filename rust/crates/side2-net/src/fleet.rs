@@ -43,6 +43,9 @@ const PING_TIMEOUT_MS: u64 = 20_000;
 const HANDSHAKE_STEP_TIMEOUT_MS: u64 = 20_000;
 const INITIAL_BACKOFF_MS: u32 = 1_000;
 const MAX_BACKOFF_MS: u32 = 30_000;
+/// A link must stay up this long before its reconnect delay starts over.
+/// One that completes the handshake and then drops keeps backing off.
+const STABLE_LINK_MS: u64 = 30_000;
 const KILL_GRACE_MS: u64 = 500;
 
 const FLEET_WANTED_CAPS: u64 = WIRE_CAP_COMPACT_FRAMES
@@ -163,7 +166,9 @@ struct Peer {
     pid: libc::pid_t,
     sock_fd: Option<OwnedFd>,
     stderr_fd: Option<OwnedFd>,
-    tx_queue: VecDeque<Vec<u8>>,
+    /// Encoded packets not yet fully written, with the request each
+    /// belongs to.
+    tx_queue: VecDeque<(RequestId, Vec<u8>)>,
     tx_offset: usize,
     tx_queued_bytes: usize,
     rx_buf: Vec<u8>,
@@ -175,6 +180,8 @@ struct Peer {
     targets: Vec<String>,
     target_idx: usize,
     backoff_ms: u32,
+    /// When the handshake completed, or zero when not connected.
+    connected_at_ms: u64,
     next_retry_ms: u64,
     kill_pid: libc::pid_t,
     kill_deadline_ms: u64,
@@ -237,6 +244,7 @@ impl Peer {
             targets,
             target_idx: 0,
             backoff_ms: INITIAL_BACKOFF_MS,
+            connected_at_ms: 0,
             next_retry_ms: 0,
             kill_pid: 0,
             kill_deadline_ms: 0,
@@ -305,12 +313,12 @@ impl Peer {
             return false;
         }
         self.tx_queued_bytes += bytes.len();
-        self.tx_queue.push_back(bytes);
+        self.tx_queue.push_back((pkt.request_id, bytes));
         self.flush_tx(ep, fd)
     }
 
     fn flush_tx(&mut self, ep: &Epoll, fd: RawFd) -> bool {
-        while let Some(front) = self.tx_queue.front() {
+        while let Some((_, front)) = self.tx_queue.front() {
             let slice = &front[self.tx_offset..];
             let n = unsafe {
                 libc::send(
@@ -1376,6 +1384,19 @@ impl FleetMesh {
         }
 
         peer.phase = HandshakePhase::None;
+        // A request still whole in the queue never reached the peer. One
+        // that was written, even in part, may have been carried out.
+        let never_sent: BTreeSet<RequestId> = peer
+            .tx_queue
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i > 0 || peer.tx_offset == 0)
+            .map(|(_, (req, _))| *req)
+            .collect();
+        let connected_at = std::mem::take(&mut peer.connected_at_ms);
+        if connected_at != 0 && steady_now_ms().saturating_sub(connected_at) >= STABLE_LINK_MS {
+            peer.backoff_ms = INITIAL_BACKOFF_MS;
+        }
         peer.tx_queue.clear();
         peer.tx_offset = 0;
         peer.tx_queued_bytes = 0;
@@ -1389,15 +1410,20 @@ impl FleetMesh {
 
         // Fail all pending requests and close all bound clients.
         let pending = std::mem::take(&mut peer.pending);
-        for (_, route) in pending {
+        for (req, route) in pending {
+            let lost = if never_sent.contains(&req) {
+                "fleet peer disconnected before the request was sent".to_string()
+            } else {
+                "outcome_unknown: fleet peer disconnected after the request was sent".to_string()
+            };
             match route {
                 PendingRoute::InternalRpc { call_id, .. } => {
                     self.actions.push_back(FleetAction::RpcReply {
                         call_id,
                         reply: Err(Problem::io(if reason.is_empty() {
-                            "fleet peer disconnected"
+                            lost
                         } else {
-                            reason
+                            format!("{lost} ({reason})")
                         })),
                     });
                 }
@@ -1412,7 +1438,7 @@ impl FleetMesh {
                             request_id: orig_req_id,
                             message: Message::ErrorResponse(ErrorResponse {
                                 code: ErrorCode::Io,
-                                message: "fleet peer disconnected".to_string(),
+                                message: lost,
                             }),
                         },
                     });
@@ -1705,7 +1731,7 @@ impl FleetMesh {
                 peer.phase = HandshakePhase::Connected;
                 peer.state = FleetPeerState::Connected;
                 peer.error.clear();
-                peer.backoff_ms = INITIAL_BACKOFF_MS;
+                peer.connected_at_ms = now.max(1);
                 peer.last_seen_ms = now;
                 peer.next_ping_ms = now.saturating_add(PING_INTERVAL_MS);
 
