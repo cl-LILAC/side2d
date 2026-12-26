@@ -89,6 +89,10 @@ side2ctl mcp
 side2
 ```
 
+The state directory keeps two audit files, both mode 0600 and rotated at 4 MiB. `audit.jsonl` has one line per operation that changes something, written after it ran with its outcome. Terminal input is not logged per key press: what one caller sends to one terminal becomes a single `terminal.input` line with message and byte counts, written once the input has been quiet for a minute. `security.jsonl` repeats every denial and every token, mesh and peer change, so that ordinary activity cannot rotate them away.
+
+The selected space and tab are saved within two seconds and at shutdown; every other workspace change is on disk before it is acknowledged.
+
 For TLS 1.3 WebSocket deployment (`wss://`), install a private certificate chain and key under `~/.config/side2/wss/{chain.pem,key.pem}` or pass `--ws-v2-tls-listen`, `--ws-v2-tls-cert`, and `--ws-v2-tls-key`; see [docs/side2-v2.md](docs/side2-v2.md#tls-deployment).
 
 ## Protocols & Clients
