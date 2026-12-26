@@ -544,6 +544,48 @@ def test_gateway_capacity(exe: str, root: Path):
             assert report["ws_clients"] >= 1 and report["uptime_ms"] > 0, report
 
 
+def test_request_turns(exe: str, root: Path):
+    """A client that sends many requests at once is served in turns, and
+    every request is still answered exactly once and in order."""
+    proc, sock, ws = start_daemon(exe, root)
+    with ExitStack() as cleanup:
+        cleanup.callback(stop_daemon, proc)
+        ipc = cleanup.enter_context(closing(socket.socket(socket.AF_UNIX)))
+        ipc.settimeout(10)
+        ipc.connect(sock)
+        ipc.sendall(ipc_encode(0, 1, struct.pack(">H", 8) + ipc_str("turns")))
+        assert ipc_recv(ipc)[1] == 1
+        busy = cleanup.enter_context(closing(UnixWsClient(ws)))
+        assert busy.recv_json()["type"] == "welcome"
+        other = cleanup.enter_context(closing(UnixWsClient(ws)))
+        assert other.recv_json()["type"] == "welcome"
+
+        # Far more than one turn's worth, and more than one read's worth.
+        count = 5000
+        ipc.sendall(b"".join(ipc_encode(4, 100 + i, b"") for i in range(count)))
+        for i in range(600):
+            busy.send_frame(0x1, json.dumps({"type": "terminal.list", "id": f"b{i}"}).encode())
+        # A second client is answered while the first still has work queued.
+        assert other.call("ping")["ok"]
+        for i in range(count):
+            op, rid, _ = ipc_recv(ipc)
+            assert (op, rid) == (5, 100 + i), (i, op, rid)
+        seen = []
+        while len(seen) < 600:
+            msg = busy.recv_json(timeout=10)
+            if msg.get("type") == "response":
+                assert msg["ok"], msg
+                seen.append(msg["id"])
+        assert seen == [f"b{i}" for i in range(600)]
+        # Nothing is left queued for either client.
+        assert busy.call("ping")["ok"]
+        ipc.sendall(ipc_encode(4, 9, b""))
+        assert ipc_recv(ipc)[:2] == (5, 9)
+        # The work really was split into turns.
+        stats = other.call("daemon.stats")["payload"]
+        assert "request_backlog" in {sec["name"] for sec in stats["sections"]}, stats["sections"]
+
+
 def test_handshake_and_framing(ws_sock: str):
     # Socket permissions must be 0600
     st = os.stat(ws_sock)
@@ -3066,6 +3108,7 @@ def main():
         for held in (False, True):
             test_foreground_change(exe, root / f"change-{held}", held)
         test_gateway_capacity(exe, root / "capacity")
+        test_request_turns(exe, root / "turns")
         test_holder_progress(exe, root / "holder")
         test_holder_reconnect_retry(exe, root / "holder-retry")
         proc, sock, ws_sock = start_daemon(exe, root / "main")

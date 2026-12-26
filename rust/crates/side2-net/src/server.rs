@@ -528,6 +528,11 @@ struct PendingEnter {
     following: VecDeque<QueuedInput>,
 }
 
+/// Requests handled for one client before other ready clients get a turn.
+const REQUESTS_PER_CLIENT_TURN: usize = 32;
+/// WebSocket requests held for later turns, across all clients.
+const WS_BACKLOG_MAX: usize = 4096;
+
 const RECONNECT_RETRY_FIRST_MS: u64 = 250;
 const RECONNECT_RETRY_MAX_MS: u64 = 5_000;
 
@@ -607,6 +612,10 @@ pub struct DaemonServer {
     /// Holders whose last reconnect failed transiently: when to try again,
     /// and the delay that was used (doubled on each further failure).
     reconnect_retry: BTreeMap<SessionId, ReconnectRetry>,
+    /// IPC clients with complete requests still to handle.
+    ipc_backlog: BTreeSet<RawFd>,
+    /// WebSocket requests still to handle: descriptor, client and text.
+    ws_backlog: VecDeque<(RawFd, u64, String)>,
     /// Audit entry of the IPC request being handled, written when it ends.
     ipc_audit: Option<AuditEntry>,
     /// Terminals a client has sent a signal to. See `ReapCandidate`.
@@ -836,6 +845,8 @@ impl DaemonServer {
             reconnecting: BTreeSet::new(),
             reconnect_queue: VecDeque::new(),
             reconnect_retry: BTreeMap::new(),
+            ipc_backlog: BTreeSet::new(),
+            ws_backlog: VecDeque::new(),
             ipc_audit: None,
             signalled_by_client: BTreeSet::new(),
             running: true,
@@ -5061,8 +5072,21 @@ impl DaemonServer {
         if let Some(c) = self.clients.get_mut(&cfd) {
             c.incoming.extend_from_slice(&buf[..n as usize]);
         }
+        self.process_client_requests(cfd);
+    }
 
+    /// Handle the requests a client has sent, at most
+    /// `REQUESTS_PER_CLIENT_TURN` of them. A client with more waiting goes
+    /// on the backlog and continues after every other ready client has had
+    /// its turn, so one busy client cannot hold up the rest.
+    fn process_client_requests(&mut self, cfd: RawFd) {
+        let mut handled = 0usize;
         loop {
+            if handled >= REQUESTS_PER_CLIENT_TURN {
+                self.ipc_backlog.insert(cfd);
+                break;
+            }
+            handled += 1;
             let step = {
                 let Some(c) = self.clients.get_mut(&cfd) else {
                     return;
@@ -5497,7 +5521,68 @@ impl DaemonServer {
         }
     }
 
+    /// Handle a client's WebSocket requests, at most
+    /// `REQUESTS_PER_CLIENT_TURN` now and the rest from the backlog.
+    fn run_ws_requests(&mut self, fd: RawFd, texts: Vec<String>) {
+        if texts.is_empty() {
+            return;
+        }
+        let Some((client_id, _)) = self.ws_v2.client_info(fd) else {
+            return;
+        };
+        // Requests already waiting for this client run first.
+        let queued = self.ws_backlog.iter().any(|(_, id, _)| *id == client_id);
+        // A flood is handled as it arrives once the backlog is large:
+        // holding more of it in memory would not make anyone wait less.
+        let limit = if queued {
+            0
+        } else if self.ws_backlog.len() >= WS_BACKLOG_MAX {
+            usize::MAX
+        } else {
+            REQUESTS_PER_CLIENT_TURN
+        };
+        let mut texts = texts.into_iter();
+        for txt in texts.by_ref().take(limit) {
+            let request_start = Instant::now();
+            self.handle_ws_v2_message(fd, &txt);
+            self.loop_stats.section("ws_v2.request", request_start);
+        }
+        self.ws_backlog.extend(texts.map(|txt| (fd, client_id, txt)));
+    }
+
+    /// Give each client with requests waiting one more turn.
+    fn drain_request_backlog(&mut self) {
+        for cfd in std::mem::take(&mut self.ipc_backlog) {
+            if self.clients.contains_key(&cfd) {
+                self.process_client_requests(cfd);
+            }
+        }
+        let mut turns: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut later = VecDeque::new();
+        for (fd, client_id, txt) in std::mem::take(&mut self.ws_backlog) {
+            // The descriptor may now belong to another client.
+            if self.ws_v2.client_info(fd).map(|(id, _)| id) != Some(client_id) {
+                continue;
+            }
+            let turn = turns.entry(client_id).or_insert(0);
+            if *turn >= REQUESTS_PER_CLIENT_TURN {
+                later.push_back((fd, client_id, txt));
+                continue;
+            }
+            *turn += 1;
+            let request_start = Instant::now();
+            self.handle_ws_v2_message(fd, &txt);
+            self.loop_stats.section("ws_v2.request", request_start);
+        }
+        // Requests that arrived while draining are behind the ones kept.
+        later.extend(std::mem::take(&mut self.ws_backlog));
+        self.ws_backlog = later;
+    }
+
     fn next_timeout_ms(&self) -> i32 {
+        if !self.ipc_backlog.is_empty() || !self.ws_backlog.is_empty() {
+            return 0;
+        }
         let now = steady_now_ms();
         let mut soonest = now + 500;
         if !self.context_jobs.is_empty() {
@@ -5713,11 +5798,7 @@ impl DaemonServer {
                         );
                         texts.extend(pipelined);
                     }
-                    for txt in texts {
-                        let request_start = Instant::now();
-                        self.handle_ws_v2_message(efd, &txt);
-                        self.loop_stats.section("ws_v2.request", request_start);
-                    }
+                    self.run_ws_requests(efd, texts);
                 } else if self.clients.contains_key(&efd) {
                     section = "ipc";
                     if flags.intersects(epoll::EventFlags::IN | epoll::EventFlags::RDHUP) {
@@ -5738,6 +5819,12 @@ impl DaemonServer {
                     section = "stale_fd";
                 }
                 self.loop_stats.section(section, section_start);
+            }
+
+            if self.running && (!self.ipc_backlog.is_empty() || !self.ws_backlog.is_empty()) {
+                let start = Instant::now();
+                self.drain_request_backlog();
+                self.loop_stats.section("request_backlog", start);
             }
 
             // Sections named `housekeeping.*` are parts of `housekeeping`.
@@ -5870,6 +5957,7 @@ impl DaemonServer {
             self.retry_late_holders();
             self.retry_reconnects(now);
             self.audit.flush_idle_input(wall_now_ms());
+            self.store.flush_focus(false);
             let start = Instant::now();
             self.sweep_reaper();
             self.loop_stats.section("housekeeping.reaper", start);
@@ -5880,6 +5968,8 @@ impl DaemonServer {
             self.loop_stats.iteration(iteration_start);
         }
         self.flush_terminal_timestamps(true);
+        self.store.flush_focus(true);
+        self.audit.flush_input();
         exit_code
     }
 }

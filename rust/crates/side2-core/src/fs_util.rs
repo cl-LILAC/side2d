@@ -124,6 +124,17 @@ pub fn default_config_dir() -> PathBuf {
 }
 
 pub fn write_file_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Problem> {
+    write_file_atomic(path, bytes, mode, true)
+}
+
+/// Replace a file in one step without waiting for it to reach the disk. A
+/// crash can leave it empty or short, so use this only for a copy that a
+/// reader checks and can do without.
+pub fn replace_file_unsynced(path: &Path, bytes: &[u8]) -> Result<(), Problem> {
+    write_file_atomic(path, bytes, 0o600, false)
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32, sync: bool) -> Result<(), Problem> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -144,7 +155,10 @@ pub fn write_file_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()
         .open(&tmp)
         .map_err(|e| Problem::io(format!("open temp {}: {e}", tmp.display())))?;
     let _ = f.set_permissions(fs::Permissions::from_mode(mode));
-    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+    if let Err(e) = f
+        .write_all(bytes)
+        .and_then(|_| if sync { f.sync_all() } else { Ok(()) })
+    {
         let _ = fs::remove_file(&tmp);
         return Err(Problem::io(format!("write temp {}: {e}", tmp.display())));
     }

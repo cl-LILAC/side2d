@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use side2_proto::{
@@ -16,7 +16,7 @@ use side2_proto::{
     TerminalSessionRegister, WorkspaceState,
 };
 
-use crate::fs_util::{atomic_file, lock_file, private_directory};
+use crate::fs_util::{atomic_file, lock_file, private_directory, replace_file_unsynced};
 
 pub fn flatten_split_nodes(nodes: &mut Vec<SplitNode>, active_leaf: &mut u32) -> bool {
     if nodes.is_empty() {
@@ -538,6 +538,18 @@ pub struct WorkspaceStore {
     next_space: u64,
     next_tab: u64,
     next_session: u64,
+    /// When the oldest focus change that is only in memory was made.
+    focus_dirty_since: Option<Instant>,
+}
+
+/// A change of the selected space or tab reaches the disk within this long.
+/// It is not worth a synchronous write: losing it in a crash costs a click.
+pub const FOCUS_FLUSH_AFTER: Duration = Duration::from_secs(2);
+
+impl Drop for WorkspaceStore {
+    fn drop(&mut self) {
+        self.flush_focus(true);
+    }
 }
 
 impl WorkspaceStore {
@@ -553,6 +565,7 @@ impl WorkspaceStore {
             next_space: 1,
             next_tab: 1,
             next_session: 1,
+            focus_dirty_since: None,
         };
         store.load_layout();
         store.load_workspace();
@@ -770,19 +783,63 @@ impl WorkspaceStore {
         Ok(next)
     }
 
-    fn commit_workspace(&mut self, mut next: WorkspaceState) -> Result<(), Problem> {
-        next.workspace_rev += 1;
+    /// Write a state to disk. `workspace` is the durable copy. The JSON
+    /// mirrors are for people and for recovery when it is unreadable, so
+    /// they are replaced without waiting for the disk; the loader skips a
+    /// mirror that a crash left incomplete.
+    fn persist(&self, next: &WorkspaceState) -> Result<(), Problem> {
         let bytes = encode(&Packet {
             request_id: RequestId(0),
             message: Message::WorkspaceState(next.clone()),
         })?;
         atomic_file(&self.dir.join("workspace"), &bytes)?;
-        if !self.workspace.spaces.is_empty() {
-            let _ = Self::write_json_mirror(&self.dir.join("workspace.json.bak"), &self.workspace);
+        let json = self.dir.join("workspace.json");
+        if !self.workspace.spaces.is_empty() && json.exists() {
+            // The mirror on disk is the previous state: keep it as the
+            // backup without writing it again.
+            let bak = self.dir.join("workspace.json.bak");
+            let tmp = self.dir.join("workspace.json.bak.tmp");
+            let _ = fs::remove_file(&tmp);
+            if fs::hard_link(&json, &tmp).is_ok() && fs::rename(&tmp, &bak).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
         }
-        let _ = Self::write_json_mirror(&self.dir.join("workspace.json"), &next);
-        self.workspace = next;
+        if let Ok(mut text) = serde_json::to_string_pretty(&workspace_to_json(next)) {
+            text.push('\n');
+            let _ = replace_file_unsynced(&json, text.as_bytes());
+        }
         Ok(())
+    }
+
+    /// Apply a change and acknowledge it only once it is on disk.
+    fn commit_workspace(&mut self, mut next: WorkspaceState) -> Result<(), Problem> {
+        next.workspace_rev += 1;
+        self.persist(&next)?;
+        self.workspace = next;
+        self.focus_dirty_since = None;
+        Ok(())
+    }
+
+    /// Apply a change of selection only. It is written with the next
+    /// structural change, or by `flush_focus`.
+    fn commit_focus(&mut self, mut next: WorkspaceState) {
+        next.workspace_rev += 1;
+        self.workspace = next;
+        self.focus_dirty_since.get_or_insert_with(Instant::now);
+    }
+
+    /// Write a pending selection change once it is `FOCUS_FLUSH_AFTER` old,
+    /// or now if `force`. A failed write is retried on the next call.
+    pub fn flush_focus(&mut self, force: bool) {
+        let Some(since) = self.focus_dirty_since else {
+            return;
+        };
+        if !force && since.elapsed() < FOCUS_FLUSH_AFTER {
+            return;
+        }
+        if self.persist(&self.workspace).is_ok() {
+            self.focus_dirty_since = None;
+        }
     }
 
     pub fn referenced_sessions(&self) -> BTreeSet<SessionId> {
@@ -894,7 +951,7 @@ impl WorkspaceStore {
             return Err(Problem::missing("unknown space"));
         }
         next.active_space_id = id;
-        self.commit_workspace(next)?;
+        self.commit_focus(next);
         Ok(self.workspace.clone())
     }
 
@@ -1115,7 +1172,7 @@ impl WorkspaceStore {
         let spid = s.space_id;
         let copy = s.clone();
         next.active_space_id = spid;
-        self.commit_workspace(next)?;
+        self.commit_focus(next);
         Ok(copy)
     }
 
