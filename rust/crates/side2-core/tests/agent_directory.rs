@@ -71,7 +71,7 @@ fn cursor(v: &Value) -> u64 {
 
 #[test]
 fn metadata_is_read_only_for_both_transports() {
-    let mut ctx = CallerContext::default();
+    let mut ctx = CallerContext::local_peer();
     for scope in [Scope::TERM_META, Scope::TERM_READ] {
         ctx.scopes = scope | Scope::FLEET_ROUTE;
         for msg in [

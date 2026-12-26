@@ -1853,7 +1853,7 @@ impl WsV2State {
                 }
             }
         } else {
-            let mut ctx = CallerContext::default();
+            let mut ctx = CallerContext::local_peer();
             ctx.scopes = default_scopes_from_env("SIDE2_WS_V2_DEFAULT_SCOPES");
             ctx
         };

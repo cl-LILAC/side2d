@@ -254,7 +254,9 @@ impl Client {
             _socket: socket,
             cookie,
             peer_pid,
-            caller: CallerContext::default(),
+            // Only this user's processes reach the socket: the listener
+            // checks peer credentials before a client is created.
+            caller: CallerContext::local_peer(),
             bound_session_id: SessionId(0),
             fleet_bound_peer: None,
             ready: false,

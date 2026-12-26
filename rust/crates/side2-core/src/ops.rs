@@ -62,12 +62,15 @@ pub struct CallerContext {
     pub allowed_session_ids: Vec<u64>,
 }
 
+/// The default caller is nobody and may do nothing. A connection holds it
+/// until it has been identified, so a path that forgets to identify the
+/// caller fails closed.
 impl Default for CallerContext {
     fn default() -> Self {
         Self {
-            principal: "local".into(),
-            auth_kind: "uds_peercred".into(),
-            scopes: Scope::ALL,
+            principal: "unauthenticated".into(),
+            auth_kind: "none".into(),
+            scopes: Scope::NONE,
             conn_generation: 0,
             req_id: 0,
             op_id: String::new(),
@@ -82,6 +85,17 @@ impl Default for CallerContext {
 }
 
 impl CallerContext {
+    /// The owner of this daemon, connected over its Unix socket and
+    /// checked by peer credentials. Holds every scope.
+    pub fn local_peer() -> Self {
+        Self {
+            principal: "local".into(),
+            auth_kind: "uds_peercred".into(),
+            scopes: Scope::ALL,
+            ..Self::default()
+        }
+    }
+
     pub fn resource_scoped(&self) -> bool {
         !self.allowed_space_ids.is_empty() || !self.allowed_session_ids.is_empty()
     }
