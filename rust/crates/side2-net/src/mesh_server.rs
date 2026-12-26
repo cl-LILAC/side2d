@@ -1,6 +1,7 @@
 //! Epoll-driven mTLS 1.3 mesh listener (`--mesh-listen <addr:port>`) and pinned
 //! mTLS 1.3 client RPCs (`daemon/mesh_server.{hpp,cpp}`).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -17,7 +18,8 @@ use serde_json::{json, Value};
 use side2_core::{
     bundle_to_json, bundle_to_json_string, canonical_signed_manifest_json,
     config_apply_status_name, current_target_arch, current_target_os, hash_file_streaming,
-    is_allowed_config_namespace, log_info, log_warn, AuditEntry, AuditLog, HostReleaseCaps,
+    effective_scopes, format_scopes, is_allowed_config_namespace, log_info, log_warn, AuditEntry,
+    AuditLog, HostReleaseCaps, Scope,
     MeshConfigStore, ReleaseCache, ReleaseManifest, ReleaseTrustStore, TrustedReleaseKeys,
     MAX_RELEASE_BINARY_BYTES,
 };
@@ -746,6 +748,25 @@ pub struct MeshServer {
     local_label: String,
     stores: MeshServerStores,
     conns: BTreeMap<RawFd, MeshConn>,
+    /// When each (peer, request) pair was last reported as outside the
+    /// scopes of the peer's pin.
+    scope_gaps: RefCell<BTreeMap<(String, String), u64>>,
+}
+
+/// How often one peer's use of one request beyond its pin is reported.
+const SCOPE_GAP_REPORT_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
+const SCOPE_GAP_ENTRIES_MAX: usize = 1024;
+
+/// The scope a pinned peer's request falls under. A pin records the scopes
+/// its invite granted, and nothing has ever checked them: every pinned peer
+/// can make every request. This is the mapping a check would use.
+fn mesh_request_scope(req_type: &str) -> u64 {
+    match req_type {
+        "release.latest" | "release.announce" | "release.chunk" => Scope::FLEET_READ,
+        "config.latest" => Scope::CONFIG_READ,
+        "config.sync" => Scope::CONFIG_WRITE,
+        _ => Scope::NONE,
+    }
 }
 
 impl MeshServer {
@@ -793,6 +814,7 @@ impl MeshServer {
             local_label,
             stores,
             conns: BTreeMap::new(),
+            scope_gaps: RefCell::new(BTreeMap::new()),
         })
     }
 
@@ -920,6 +942,53 @@ impl MeshServer {
             ep.delete(fd);
             self.conns.remove(&fd);
         }
+    }
+
+    /// Report, without refusing anything, a request the peer's pin does not
+    /// cover. Whether pins can be enforced without breaking a working mesh
+    /// depends on what these reports show.
+    fn observe_scope_gap(
+        &self,
+        audit_log: &mut AuditLog,
+        peer_fp: &str,
+        req_type: &str,
+        peer_id: &str,
+        allowed_scopes: u64,
+    ) {
+        let needed = mesh_request_scope(req_type);
+        if needed == Scope::NONE || effective_scopes(allowed_scopes) & needed == needed {
+            return;
+        }
+        let now = wall_now_ms();
+        {
+            let mut seen = self.scope_gaps.borrow_mut();
+            let key = (peer_id.to_string(), req_type.to_string());
+            if let Some(last) = seen.get(&key) {
+                if now.saturating_sub(*last) < SCOPE_GAP_REPORT_INTERVAL_MS {
+                    return;
+                }
+            }
+            if seen.len() >= SCOPE_GAP_ENTRIES_MAX {
+                seen.clear();
+            }
+            seen.insert(key, now);
+        }
+        log_warn(
+            "mesh",
+            &format!(
+                "peer {peer_id} made {req_type}, which its pin does not cover (needs {}, pin has {}); allowed, pins are not enforced",
+                format_scopes(needed),
+                format_scopes(allowed_scopes),
+            ),
+        );
+        self.record_audit(
+            audit_log,
+            peer_fp,
+            "mesh.scope_observed",
+            &format!("peer:{peer_id} {req_type}"),
+            "allow",
+            &format!("pin_lacks={}", format_scopes(needed)),
+        );
     }
 
     fn record_audit(
@@ -1244,6 +1313,8 @@ impl MeshServer {
             );
             return (json!({"ok": false, "error": "peer not pinned or revoked"}), false);
         };
+
+        self.observe_scope_gap(audit_log, peer_fp, req_type, &active.peer_id, active.allowed_scopes);
 
         if req_type == "mesh.ping" {
             return (

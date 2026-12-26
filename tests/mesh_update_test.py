@@ -791,6 +791,21 @@ echo '{"ok":true}'
         assert any(e["op"] == "mesh.sync_release" and e["decision"] == "allow" for e in audit_b), audit_b
         assert any(e["op"] == "mesh.sync_release" and e["decision"] == "deny" for e in audit_b), audit_b
         assert any(e["op"] == "mesh.config_rollback" and e["decision"] == "allow" for e in audit_b), audit_b
+
+        # B was paired with the default scopes, which do not include config.
+        # Its config pulls were served all the same (asserted above), and A
+        # reported each kind of request once, as an allowed security event.
+        security_a = [
+            json.loads(line)
+            for line in (state_a / "security.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        gaps = [e for e in security_a if e["op"] == "mesh.scope_observed"]
+        assert gaps and all(e["decision"] == "allow" for e in gaps), security_a
+        gap_targets = [e["target"] for e in gaps]
+        assert any(t.endswith(" config.latest") for t in gap_targets), gap_targets
+        assert len(gap_targets) == len(set(gap_targets)), gap_targets
+        assert not any("release." in t for t in gap_targets), gap_targets
         print("Scenario 3 PASS: tampered binary, wrong key, expired manifest & release_seq downgrade rejected & audited")
 
         # ==================================================================
