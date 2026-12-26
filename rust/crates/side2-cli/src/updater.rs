@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ use side2_core::{
     MAX_RELEASE_BINARY_BYTES,
 };
 use side2_crypto::{hex_encode, random_bytes};
-use side2_net::unix_io::{peer_is_euid, unix_sockaddr};
+use side2_net::unix_io::{peer_cred, peer_is_euid, unix_sockaddr};
 use side2_proto::{
     decode, encode, payload_size, ErrorResponse, Hello, Message, Packet, Ping, RequestId,
     SessionId, TerminalAttach, TerminalList, WorkspaceGet, PROTOCOL_VERSION,
@@ -759,6 +759,20 @@ struct ProbeOutcome {
     daemon_id: u64,
     verified_holders: usize,
     reason: String,
+    /// Digest of the executable the answering daemon runs, when it could
+    /// be read. Reported, not enforced: a host may start the daemon from a
+    /// copy outside the release directory.
+    running_sha256: String,
+}
+
+/// Digest of the executable of the process at the other end of `fd`.
+fn peer_exe_sha256(fd: RawFd) -> String {
+    let Some((_, pid)) = peer_cred(fd).filter(|(_, pid)| *pid > 0) else {
+        return String::new();
+    };
+    hash_file_streaming(Path::new(&format!("/proc/{pid}/exe")), MAX_RELEASE_BINARY_BYTES)
+        .map(|d| d.sha256_hex)
+        .unwrap_or_default()
 }
 
 fn probe_daemon(
@@ -783,6 +797,7 @@ fn probe_daemon(
                 daemon_id: 0,
                 verified_holders: 0,
                 reason: format!("ready_timeout: {last_err}"),
+                running_sha256: String::new(),
             };
         }
         let attempt_deadline = ready_deadline.min(now.saturating_add(2500));
@@ -799,6 +814,7 @@ fn probe_daemon(
                         daemon_id: 0,
                         verified_holders: 0,
                         reason: format!("boot_crash_or_no_socket: {last_err}"),
+                        running_sha256: String::new(),
                     };
                 }
                 thread::sleep(Duration::from_millis(50));
@@ -884,6 +900,7 @@ fn probe_daemon(
                 daemon_id: w.daemon_id.0,
                 verified_holders: verified,
                 reason: format!("missing_expected_holders: {:?}", missing),
+                running_sha256: String::new(),
             };
         }
 
@@ -904,6 +921,7 @@ fn probe_daemon(
                 daemon_id: w.daemon_id.0,
                 verified_holders: verified,
                 reason: format!("stability_ping_failed: {e}"),
+                running_sha256: String::new(),
             };
         }
         if let Err(e) = ipc.call(Message::WorkspaceGet(WorkspaceGet {}), stab_deadline) {
@@ -912,6 +930,7 @@ fn probe_daemon(
                 daemon_id: w.daemon_id.0,
                 verified_holders: verified,
                 reason: format!("stability_workspace_failed: {e}"),
+                running_sha256: String::new(),
             };
         }
 
@@ -920,6 +939,7 @@ fn probe_daemon(
             daemon_id: w.daemon_id.0,
             verified_holders: verified,
             reason: String::new(),
+            running_sha256: peer_exe_sha256(ipc.fd.as_raw_fd()),
         };
     }
 }
@@ -1251,6 +1271,7 @@ pub fn run_updater_main(args: &[String]) -> i32 {
                     daemon_id: 0,
                     verified_holders: 0,
                     reason: re,
+                    running_sha256: String::new(),
                 }
             } else {
                 probe_daemon(
@@ -1278,6 +1299,8 @@ pub fn run_updater_main(args: &[String]) -> i32 {
                         "prev_daemon_id": prev_daemon_id,
                         "new_daemon_id": probe.daemon_id,
                         "verified_holders": probe.verified_holders,
+                        "running_sha256": probe.running_sha256,
+                        "running_build_matches": probe.running_sha256 == sha,
                     }),
                     0,
                 );
@@ -1402,6 +1425,8 @@ pub fn run_updater_main(args: &[String]) -> i32 {
                             "release_target": tx.candidate_release,
                             "new_daemon_id": health.daemon_id,
                             "verified_holders": health.verified_holders,
+                            "running_sha256": health.running_sha256,
+                            "running_build_matches": health.running_sha256 == tx.candidate_sha256,
                         }),
                         0,
                     );

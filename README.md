@@ -95,6 +95,16 @@ The selected space and tab are saved within two seconds and at shutdown; every o
 
 For TLS 1.3 WebSocket deployment (`wss://`), install a private certificate chain and key under `~/.config/side2/wss/{chain.pem,key.pem}` or pass `--ws-v2-tls-listen`, `--ws-v2-tls-cert`, and `--ws-v2-tls-key`; see [docs/side2-v2.md](docs/side2-v2.md#tls-deployment).
 
+### Updates and the mesh
+
+An update that is interrupted is not held against the build. `side2d updater resume` looks at what is installed and running: a candidate that is serving with its sessions is committed, an upgrade that never switched is aborted, and only a candidate that is installed and not serving is rolled back and quarantined. A committed update reports `running_sha256` and `running_build_matches`, the digest of the executable the daemon is running; these are reported and not enforced. `side2d updater unquarantine --sha256 <hex>` lifts a quarantine. The daemon and the updater share `update_trust.json` under a lock, and a file that cannot be read stops every update until it is repaired.
+
+A mesh config bundle that was rolled back with `side2ctl mesh config-rollback` is refused as `stale_revision` if a peer offers it again. Publish a newer revision, or apply the same one with force, to move on.
+
+A pin records the scopes its invite granted. They are not enforced: every pinned peer can make every mesh request. A request outside the pin's scopes is served and written once a day per peer and request as a `mesh.scope_observed` line in `security.jsonl`, under these scopes: `fleet:read` for release requests, `config:read` for `config.latest` and `config:write` for `config.sync`.
+
+When a fleet link drops, a request that had not left this host fails with "disconnected before the request was sent" and may be sent again. Any other fails with `outcome_unknown`, because the peer may have carried it out.
+
 ## Protocols & Clients
 
 | Project / Client | Protocol | Role |

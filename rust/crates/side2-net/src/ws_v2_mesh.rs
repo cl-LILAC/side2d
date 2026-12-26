@@ -3810,9 +3810,9 @@ impl DaemonServer {
         let Some(call) = self.mesh_call.as_ref() else {
             return;
         };
-        let active = self.ws_v2.client_matches_id(call.cfd, call.client_id)
-            && (call.caller.token_id.is_empty()
-                || self.auth.is_token_active(&call.caller.token_id, wall_now_ms()));
+        let authorised = call.caller.token_id.is_empty()
+            || self.auth.is_token_active(&call.caller.token_id, wall_now_ms());
+        let active = self.ws_v2.client_matches_id(call.cfd, call.client_id) && authorised;
         if !active {
             call.cancel.store(true, Ordering::Relaxed);
         }
@@ -3824,7 +3824,15 @@ impl DaemonServer {
         let call = self.mesh_call.take().unwrap();
         let local_host = self.local_host.clone();
 
-        if call.cancel.load(Ordering::Relaxed) {
+        // The other host has already consumed the invite and pinned this
+        // one. If the caller merely went away, record the pairing here too:
+        // dropping it would leave the two hosts half paired with the invite
+        // spent. A caller whose token was revoked gets nothing.
+        let finish_join = authorised
+            && matches!(outcome, Ok(MeshAsyncOutcome::Join { .. }))
+            && call.cancel.load(Ordering::Relaxed);
+
+        if call.cancel.load(Ordering::Relaxed) && !finish_join {
             self.audit_ws(
                 &call.caller,
                 &local_host,

@@ -395,6 +395,9 @@ def main() -> int:
         assert out_st.get("lock_held") is False
         assert out_st.get("pending_tx", {}).get("state") == "committed"
 
+        # The daemon that answered the probe runs the candidate's bytes.
+        assert out1.get("running_build_matches") is True, out1
+        assert out1.get("running_sha256") == out1.get("sha256"), out1
         print("Test 1 PASS: happy-path upgrade committed with real holder survival")
 
         # ------------------------------------------------------------------
@@ -747,6 +750,7 @@ while True:
         ]
         rc6, out6 = run_updater(updater_bin, resume_args, env)
         assert rc6 == 0 and out6.get("action") == "committed" and out6.get("resumed") is True, out6
+        assert out6.get("running_build_matches") is True, out6
         assert os.readlink(release_root / "current") == "releases/rel-b"
         assert get_daemon_id(side2d_bin, sock, env) == daemon_id_t6, "resume restarted a healthy daemon"
         trust = json.loads(trust_path.read_text(encoding="utf-8"))
