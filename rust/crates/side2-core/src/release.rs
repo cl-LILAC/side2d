@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -787,10 +788,17 @@ pub struct TrustHistoryEvent {
     pub detail: String,
 }
 
+#[derive(Default)]
 struct TrustInner {
     highest_seq: BTreeMap<String, u64>,
     quarantined: BTreeMap<String, QuarantineRecord>,
     history: Vec<TrustHistoryEvent>,
+    /// Identity of the file this was read from: modification time, size and
+    /// inode. `None` when there was no file.
+    stamp: Option<(i128, u64, u64)>,
+    /// Top-level fields this version does not know. They are written back
+    /// unchanged, so another version's or an operator's data survives.
+    extra: Map<String, Value>,
 }
 
 impl TrustInner {
@@ -827,12 +835,18 @@ impl TrustInner {
                 })
             })
             .collect();
-        json!({
+        let mut doc = json!({
             "schema_version": RELEASE_TRUST_SCHEMA_VERSION,
             "highest_accepted_seq": Value::Object(jseq),
             "quarantined": Value::Object(jq),
             "history": jh,
-        })
+        });
+        if let Some(obj) = doc.as_object_mut() {
+            for (key, value) in &self.extra {
+                obj.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        doc
     }
 
     fn append_history(&mut self, ev: TrustHistoryEvent) {
@@ -857,11 +871,7 @@ impl ReleaseTrustStore {
         }
         Ok(Self {
             state_dir: p,
-            inner: Mutex::new(TrustInner {
-                highest_seq: BTreeMap::new(),
-                quarantined: BTreeMap::new(),
-                history: Vec::new(),
-            }),
+            inner: Mutex::new(TrustInner::default()),
         })
     }
 
@@ -875,14 +885,76 @@ impl ReleaseTrustStore {
         self.state_dir.join("update_trust.json")
     }
 
+    /// Replace what is in memory with what is on disk. On any error the
+    /// state in memory is left as it was.
     pub fn load(&self) -> Result<(), Problem> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.highest_seq.clear();
-        inner.quarantined.clear();
-        inner.history.clear();
+        let fresh = self.read_file()?;
+        *self.inner.lock().unwrap() = fresh;
+        Ok(())
+    }
 
+    fn file_stamp(&self) -> Option<(i128, u64, u64)> {
+        let meta = fs::symlink_metadata(self.path()).ok()?;
+        let mtime = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+        Some((mtime, meta.size(), meta.ino()))
+    }
+
+    /// Pick up a change another process made to the file. The updater
+    /// writes it while the daemon runs. A file that cannot be read keeps
+    /// the last state that could.
+    fn refresh(&self) {
+        let stamp = self.file_stamp();
+        if self.inner.lock().unwrap().stamp == stamp {
+            return;
+        }
+        if let Err(e) = self.load() {
+            crate::log_warn("release", &format!("update_trust.json not reloaded: {}", e.message));
+        }
+    }
+
+    /// Hold the lock that serialises changes to the file across processes.
+    fn lock_for_update(&self) -> Result<fs::File, Problem> {
+        private_directory(&self.state_dir)?;
+        let path = self.state_dir.join("update_trust.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| Problem::io(format!("open {}: {e}", path.display())))?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(Problem::io(format!(
+                "lock {}: {}",
+                path.display(),
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(file)
+    }
+
+    /// Change the file: read what is there now, apply `change`, write it
+    /// back, all under the lock. Nothing is written if the file on disk
+    /// cannot be read, so a damaged file is never replaced by a partial one.
+    fn update(&self, change: impl FnOnce(&mut TrustInner)) -> Result<(), Problem> {
+        let _lock = self.lock_for_update()?;
+        let mut fresh = self.read_file()?;
+        change(&mut fresh);
+        self.save_locked(&fresh)?;
+        fresh.stamp = self.file_stamp();
+        *self.inner.lock().unwrap() = fresh;
+        Ok(())
+    }
+
+    fn read_file(&self) -> Result<TrustInner, Problem> {
+        let mut inner = TrustInner {
+            stamp: self.file_stamp(),
+            ..Default::default()
+        };
         let Some(raw) = read_regular_bounded(&self.path(), MAX_TRUST_FILE_BYTES)? else {
-            return Ok(());
+            inner.stamp = None;
+            return Ok(inner);
         };
         let parsed = parse_json_strict(&raw, MAX_TRUST_FILE_BYTES, 32);
         if !parsed.ok || !parsed.value.is_object() {
@@ -896,6 +968,14 @@ impl ReleaseTrustStore {
             )));
         }
         let obj = parsed.value.as_object().unwrap();
+        for (key, value) in obj {
+            if !matches!(
+                key.as_str(),
+                "schema_version" | "highest_accepted_seq" | "quarantined" | "history"
+            ) {
+                inner.extra.insert(key.clone(), value.clone());
+            }
+        }
         if let Some(sv) = obj.get("schema_version") {
             if sv.as_u64() != Some(RELEASE_TRUST_SCHEMA_VERSION as u64) {
                 return Err(Problem::new(
@@ -988,7 +1068,7 @@ impl ReleaseTrustStore {
                 inner.history.drain(..excess);
             }
         }
-        Ok(())
+        Ok(inner)
     }
 
     fn save_locked(&self, inner: &TrustInner) -> Result<(), Problem> {
@@ -1017,6 +1097,7 @@ impl ReleaseTrustStore {
             return res;
         }
         let m = res.manifest.as_ref().unwrap();
+        self.refresh();
         let inner = self.inner.lock().unwrap();
         if let Some(q) = inner.quarantined.get(&m.sha256) {
             res.ok = false;
@@ -1050,20 +1131,20 @@ impl ReleaseTrustStore {
     ) -> Result<(), Problem> {
         validate_manifest_fields(manifest, true)
             .map_err(|e| Problem::invalid(format!("cannot record invalid manifest: {e}")))?;
-        let mut inner = self.inner.lock().unwrap();
-        let cur = inner.highest_seq.entry(manifest.channel.clone()).or_insert(0);
-        if manifest.release_seq > *cur {
-            *cur = manifest.release_seq;
-        }
-        inner.append_history(TrustHistoryEvent {
-            ts_ms: now_ms,
-            action: "accepted".into(),
-            sha256: manifest.sha256.clone(),
-            release_seq: manifest.release_seq,
-            version: manifest.version.clone(),
-            detail: detail.to_string(),
-        });
-        self.save_locked(&inner)
+        self.update(|inner| {
+            let cur = inner.highest_seq.entry(manifest.channel.clone()).or_insert(0);
+            if manifest.release_seq > *cur {
+                *cur = manifest.release_seq;
+            }
+            inner.append_history(TrustHistoryEvent {
+                ts_ms: now_ms,
+                action: "accepted".into(),
+                sha256: manifest.sha256.clone(),
+                release_seq: manifest.release_seq,
+                version: manifest.version.clone(),
+                detail: detail.to_string(),
+            });
+        })
     }
 
     pub fn quarantine_sha256(
@@ -1082,35 +1163,66 @@ impl ReleaseTrustStore {
         if !valid_utf8(reason.as_bytes()) || reason.len() > 1024 {
             return Err(Problem::invalid("invalid quarantine reason"));
         }
-        let mut inner = self.inner.lock().unwrap();
-        inner.quarantined.insert(
-            sha256.to_string(),
-            QuarantineRecord {
+        self.update(|inner| {
+            inner.quarantined.insert(
+                sha256.to_string(),
+                QuarantineRecord {
+                    sha256: sha256.to_string(),
+                    reason: reason.to_string(),
+                    quarantined_at_ms: now_ms,
+                },
+            );
+            inner.append_history(TrustHistoryEvent {
+                ts_ms: now_ms,
+                action: "quarantined".into(),
                 sha256: sha256.to_string(),
-                reason: reason.to_string(),
-                quarantined_at_ms: now_ms,
-            },
-        );
-        inner.append_history(TrustHistoryEvent {
-            ts_ms: now_ms,
-            action: "quarantined".into(),
-            sha256: sha256.to_string(),
-            release_seq,
-            version: version.to_string(),
-            detail: reason.to_string(),
-        });
-        self.save_locked(&inner)
+                release_seq,
+                version: version.to_string(),
+                detail: reason.to_string(),
+            });
+        })
+    }
+
+    /// Lift a quarantine, so the build may be applied again. Returns
+    /// whether it was quarantined.
+    pub fn release_quarantine(
+        &self,
+        sha256: &str,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<bool, Problem> {
+        if !valid_utf8(reason.as_bytes()) || reason.len() > 1024 {
+            return Err(Problem::invalid("invalid reason"));
+        }
+        let mut was = false;
+        self.update(|inner| {
+            was = inner.quarantined.remove(sha256).is_some();
+            if was {
+                inner.append_history(TrustHistoryEvent {
+                    ts_ms: now_ms,
+                    action: "unquarantined".into(),
+                    sha256: sha256.to_string(),
+                    release_seq: 0,
+                    version: String::new(),
+                    detail: reason.to_string(),
+                });
+            }
+        })?;
+        Ok(was)
     }
 
     pub fn is_quarantined(&self, sha256: &str) -> bool {
+        self.refresh();
         self.inner.lock().unwrap().quarantined.contains_key(sha256)
     }
 
     pub fn quarantine_info(&self, sha256: &str) -> Option<QuarantineRecord> {
+        self.refresh();
         self.inner.lock().unwrap().quarantined.get(sha256).cloned()
     }
 
     pub fn highest_accepted_seq(&self, channel: &str) -> u64 {
+        self.refresh();
         self.inner
             .lock()
             .unwrap()

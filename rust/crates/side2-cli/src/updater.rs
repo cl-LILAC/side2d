@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use side2_core::{
-    default_socket, default_state, hash_file_streaming, MAX_RELEASE_BINARY_BYTES,
+    default_socket, default_state, hash_file_streaming, ReleaseTrustStore,
+    MAX_RELEASE_BINARY_BYTES,
 };
 use side2_crypto::{hex_encode, random_bytes};
 use side2_net::unix_io::{peer_is_euid, unix_sockaddr};
@@ -329,45 +330,30 @@ impl PendingTx {
     }
 }
 
-fn is_quarantined(state_dir: &Path, sha256: &str) -> bool {
-    let p = state_dir.join("update_trust.json");
-    let Ok(raw) = fs::read_to_string(&p) else {
-        return false;
-    };
-    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-        return false;
-    };
-    v.get("quarantined")
-        .and_then(|q| q.as_object())
-        .map(|m| m.contains_key(sha256))
-        .unwrap_or(false)
+/// `update_trust.json` is read and written only through the daemon's own
+/// store, which locks it and refuses a file it cannot parse. An unreadable
+/// file is an error here, never "not quarantined".
+fn is_quarantined(state_dir: &Path, sha256: &str) -> Result<bool, String> {
+    ReleaseTrustStore::open(state_dir)
+        .map(|store| store.is_quarantined(sha256))
+        .map_err(|e| format!("update_trust_unreadable: {}", e.message))
 }
 
 fn quarantine_sha256(state_dir: &Path, sha256: &str, reason: &str) -> Result<(), String> {
     if sha256.is_empty() {
         return Ok(());
     }
-    let p = state_dir.join("update_trust.json");
-    let mut root = if let Ok(raw) = fs::read_to_string(&p) {
-        serde_json::from_str::<Value>(&raw)
-            .ok()
-            .filter(|v| v.is_object())
-            .unwrap_or_else(|| json!({}))
-    } else {
-        json!({})
-    };
-    if !root.get("quarantined").map(|v| v.is_object()).unwrap_or(false) {
-        root["quarantined"] = json!({});
+    let mut reason = reason.to_string();
+    if reason.len() > 512 {
+        let mut cut = 512;
+        while !reason.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        reason.truncate(cut);
     }
-    root["quarantined"][sha256] = json!({
-        "reason": reason,
-        "quarantined_at_ms": wall_now_ms(),
-    });
-    let out = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".into())
-    );
-    atomic_write_file(&p, out.as_bytes(), 0o600)
+    ReleaseTrustStore::new(state_dir)
+        .and_then(|store| store.quarantine_sha256(sha256, &reason, wall_now_ms(), 0, ""))
+        .map_err(|e| e.message)
 }
 
 struct CmdResult {
@@ -991,10 +977,11 @@ fn emit_json(v: Value, code: i32) -> i32 {
 pub fn run_updater_main(args: &[String]) -> i32 {
     if args.len() < 2 || args[1] == "--help" || args[1] == "-h" {
         eprintln!(
-            "side2d updater <apply|resume|status> [options...]\n\
+            "side2d updater <apply|resume|status|unquarantine> [options...]\n\
   apply --candidate <bin> --sha256 <hex> [--release-id <id>] [--release-root <dir>] [--state-dir <dir>] [--socket <sock>] [--restart-cmd <sh>] [--self-check-cmd <sh> | --no-self-check] [--crash-detect-ms N] [--ready-timeout-ms N] [--stability-ms N]\n\
   resume [--release-root <dir>] [--state-dir <dir>] [--socket <sock>] [--restart-cmd <sh>] [--crash-detect-ms N] [--ready-timeout-ms N] [--stability-ms N]\n\
-  status [--release-root <dir>] [--state-dir <dir>]"
+  status [--release-root <dir>] [--state-dir <dir>]\n\
+  unquarantine --sha256 <hex> [--release-root <dir>] [--state-dir <dir>]"
         );
         return 0;
     }
@@ -1119,15 +1106,20 @@ pub fn run_updater_main(args: &[String]) -> i32 {
             let Some(sha) = normalize_sha256(&expected_sha) else {
                 return emit_json(json!({"ok": false, "error": "invalid_sha256"}), 1);
             };
-            if is_quarantined(&state_dir, &sha) {
-                return emit_json(
-                    json!({
-                        "ok": false,
-                        "error": "candidate_quarantined",
-                        "sha256": sha,
-                    }),
-                    1,
-                );
+            match is_quarantined(&state_dir, &sha) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return emit_json(
+                        json!({
+                            "ok": false,
+                            "error": "candidate_quarantined",
+                            "sha256": sha,
+                        }),
+                        1,
+                    );
+                }
+                // Without the record of what is quarantined, nothing is applied.
+                Err(e) => return emit_json(json!({"ok": false, "error": e}), 1),
             }
 
             let cand_path = PathBuf::from(&candidate);
@@ -1380,11 +1372,71 @@ pub fn run_updater_main(args: &[String]) -> i32 {
             }
 
             tx.attempts += 1;
+            let was_rolling_back = tx.state == "rolling_back";
+
+            // An interruption says nothing about the candidate. Look at what
+            // is installed and running before deciding its fate.
+            let current = read_current_link(&release_root).unwrap_or_default();
+            let (running_daemon, _) = query_running_daemon(&socket_path, &state_dir);
+            if running_daemon != 0 {
+                let health = probe_daemon(
+                    &socket_path,
+                    &tx.expected_session_ids,
+                    0,
+                    crash_detect_ms,
+                    ready_timeout_ms,
+                    stability_ms,
+                );
+                if health.ok && current == tx.candidate_release {
+                    // The switch completed and the candidate is serving
+                    // with every session it should have.
+                    tx.state = "committed".into();
+                    tx.last_error.clear();
+                    let _ = tx.save(&release_root);
+                    return emit_json(
+                        json!({
+                            "ok": true,
+                            "action": "committed",
+                            "resumed": true,
+                            "tx_id": tx.tx_id,
+                            "release_target": tx.candidate_release,
+                            "new_daemon_id": health.daemon_id,
+                            "verified_holders": health.verified_holders,
+                        }),
+                        0,
+                    );
+                }
+                if health.ok && !current.is_empty() {
+                    // Another release is installed and healthy: either the
+                    // switch never happened, or the rollback had already
+                    // restored it. Nothing to undo.
+                    let action = if was_rolling_back { "rolled_back" } else { "aborted" };
+                    tx.state = action.into();
+                    if !was_rolling_back {
+                        tx.last_error = "interrupted_before_switch".into();
+                    }
+                    let _ = tx.save(&release_root);
+                    return emit_json(
+                        json!({
+                            "ok": true,
+                            "action": action,
+                            "resumed": true,
+                            "tx_id": tx.tx_id,
+                            "current_release": current,
+                            "new_daemon_id": health.daemon_id,
+                            "verified_holders": health.verified_holders,
+                        }),
+                        0,
+                    );
+                }
+            }
+
             tx.state = "rolling_back".into();
             let _ = tx.save(&release_root);
 
-            if !tx.candidate_sha256.is_empty() {
-                let _ = quarantine_sha256(&state_dir, &tx.candidate_sha256, "interrupted_upgrade_resumed");
+            // The candidate is installed and is not serving properly.
+            if !tx.candidate_sha256.is_empty() && current == tx.candidate_release {
+                let _ = quarantine_sha256(&state_dir, &tx.candidate_sha256, "interrupted_upgrade_unhealthy");
             }
 
             let restore_target = if !tx.last_good_release.is_empty() {
@@ -1458,6 +1510,25 @@ pub fn run_updater_main(args: &[String]) -> i32 {
                     }),
                     1,
                 )
+            }
+        }
+        "unquarantine" => {
+            let _lock = match UpdaterLock::try_acquire(&lock_path) {
+                Ok(Some(l)) => l,
+                Ok(None) => return emit_json(json!({"ok": false, "error": "updater_busy"}), 1),
+                Err(e) => return emit_json(json!({"ok": false, "error": e}), 1),
+            };
+            let Some(sha) = normalize_sha256(&expected_sha) else {
+                return emit_json(json!({"ok": false, "error": "invalid_sha256"}), 1);
+            };
+            match ReleaseTrustStore::new(&state_dir)
+                .and_then(|store| store.release_quarantine(&sha, "operator", wall_now_ms()))
+            {
+                Ok(was) => emit_json(
+                    json!({"ok": true, "sha256": sha, "was_quarantined": was}),
+                    0,
+                ),
+                Err(e) => emit_json(json!({"ok": false, "error": e.message}), 1),
             }
         }
         _ => emit_json(json!({"ok": false, "error": format!("unknown updater subcommand: {sub}")}), 1),

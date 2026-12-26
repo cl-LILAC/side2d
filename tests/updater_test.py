@@ -717,7 +717,99 @@ while True:
         assert out_halt.get("reason") == "max_recovery_attempts_exceeded", out_halt
 
         print("Test 5 PASS: interrupted pending_tx resumed cleanly and bounded recovery attempts")
-        print("updater_test: ALL 5 recovery matrix scenarios passed!")
+
+        # ------------------------------------------------------------------
+        # Test 6: an interruption alone never condemns a healthy build
+        # ------------------------------------------------------------------
+        # The updater died while probing: Release B is installed, serving and
+        # has its session. `resume` must commit it, not quarantine it.
+        daemon_id_t6 = get_daemon_id(side2d_bin, sock, env)
+        sha_b = sha256_file(release_root / "releases" / "rel-b" / "side2d")
+        healthy_tx = dict(synthetic_tx)
+        healthy_tx.update({
+            "tx_id": "synthetic-healthy-003",
+            "state": "probing",
+            "candidate_release": "releases/rel-b",
+            "candidate_sha256": sha_b,
+            "last_good_release": "releases/rel-a",
+            "attempts": 1,
+        })
+        pending_tx_path.write_text(json.dumps(healthy_tx, indent=2) + "\n", encoding="utf-8")
+        resume_args = [
+            "resume",
+            "--release-root", release_root,
+            "--state-dir", state_dir,
+            "--socket", sock,
+            "--restart-cmd", restart_cmd,
+            "--crash-detect-ms", "2000",
+            "--ready-timeout-ms", "10000",
+            "--stability-ms", "300",
+        ]
+        rc6, out6 = run_updater(updater_bin, resume_args, env)
+        assert rc6 == 0 and out6.get("action") == "committed" and out6.get("resumed") is True, out6
+        assert os.readlink(release_root / "current") == "releases/rel-b"
+        assert get_daemon_id(side2d_bin, sock, env) == daemon_id_t6, "resume restarted a healthy daemon"
+        trust = json.loads(trust_path.read_text(encoding="utf-8"))
+        assert sha_b not in trust.get("quarantined", {}), trust
+        assert json.loads(pending_tx_path.read_text())["state"] == "committed"
+
+        # The updater died before the switch: another release is still
+        # installed and healthy. Nothing is rolled back or quarantined.
+        early_tx = dict(healthy_tx)
+        early_tx.update({
+            "tx_id": "synthetic-early-004",
+            "state": "switching",
+            "candidate_release": "releases/rel-never-switched",
+            "candidate_sha256": "ab" * 32,
+            "last_good_release": "releases/rel-b",
+        })
+        pending_tx_path.write_text(json.dumps(early_tx, indent=2) + "\n", encoding="utf-8")
+        rc6b, out6b = run_updater(updater_bin, resume_args, env)
+        assert rc6b == 0 and out6b.get("action") == "aborted", out6b
+        assert os.readlink(release_root / "current") == "releases/rel-b"
+        assert get_daemon_id(side2d_bin, sock, env) == daemon_id_t6
+        trust = json.loads(trust_path.read_text(encoding="utf-8"))
+        assert "ab" * 32 not in trust.get("quarantined", {}), trust
+
+        # An operator can lift a quarantine; the other entries stay.
+        before_q = set(trust["quarantined"])
+        assert sha_broken in before_q and sha_sc in before_q, before_q
+        rc_un, out_un = run_updater(
+            updater_bin,
+            ["unquarantine", "--sha256", sha_sc, "--release-root", release_root, "--state-dir", state_dir],
+            env,
+        )
+        assert rc_un == 0 and out_un.get("was_quarantined") is True, out_un
+        trust = json.loads(trust_path.read_text(encoding="utf-8"))
+        assert set(trust["quarantined"]) == before_q - {sha_sc}, trust
+        assert any(h["action"] == "unquarantined" and h["sha256"] == sha_sc for h in trust["history"]), trust
+
+        # A trust file that cannot be read stops every apply, and a
+        # quarantine attempt does not replace it with a fresh one.
+        good_trust = trust_path.read_text(encoding="utf-8")
+        trust_path.write_text(good_trust[: len(good_trust) // 2], encoding="utf-8")
+        damaged = trust_path.read_text(encoding="utf-8")
+        rc_bad, out_bad = run_updater(
+            updater_bin,
+            [
+                "apply",
+                "--candidate", bin_c,
+                "--sha256", sha_c,
+                "--release-root", release_root,
+                "--state-dir", state_dir,
+                "--socket", sock,
+                "--restart-cmd", restart_cmd,
+                "--no-self-check",
+            ],
+            env,
+        )
+        assert rc_bad == 1 and str(out_bad.get("error", "")).startswith("update_trust_unreadable"), out_bad
+        assert trust_path.read_text(encoding="utf-8") == damaged
+        assert os.readlink(release_root / "current") == "releases/rel-b"
+        assert get_daemon_id(side2d_bin, sock, env) == daemon_id_t6
+        trust_path.write_text(good_trust, encoding="utf-8")
+        print("Test 6 PASS: healthy interrupted upgrades commit, quarantine can be lifted, damaged trust file fails closed")
+        print("updater_test: ALL 6 recovery matrix scenarios passed!")
         return 0
 
     finally:

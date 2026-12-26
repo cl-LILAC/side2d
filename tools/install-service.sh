@@ -107,9 +107,17 @@ if [ -L "$RELEASE_ROOT/updater.lock" ]; then
 fi
 exec 9>>"$RELEASE_ROOT/updater.lock"
 flock -n 9 || { echo "error: another release update is active" >&2; exit 1; }
+# The updater keeps the record of its last transaction. Only one that has
+# not reached an end state blocks an install.
 if [ -e "$RELEASE_ROOT/pending_tx.json" ]; then
-  echo "error: finish the pending update before installing" >&2
-  exit 1
+  TX_STATE="$(sed -n 's/^[[:space:]]*"state"[[:space:]]*:[[:space:]]*"\([a-z_]*\)".*/\1/p' "$RELEASE_ROOT/pending_tx.json" | head -n 1)"
+  case "$TX_STATE" in
+    committed|rolled_back|aborted|halted_manual_repair) ;;
+    *)
+      echo "error: finish the pending update before installing (state: ${TX_STATE:-unreadable}); run: side2d updater resume" >&2
+      exit 1
+      ;;
+  esac
 fi
 if [ -L "$RELEASE_DIR" ] || [ -L "$RELEASE_BIN" ]; then
   echo "error: refusing a linked release directory or binary" >&2
