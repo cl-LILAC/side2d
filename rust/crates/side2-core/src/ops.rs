@@ -606,6 +606,7 @@ pub fn classify_ws_v2_method(method: &str) -> Option<OpSpec> {
         "image.fetch" => op("image.fetch", Read, Scope::TRANSCRIPT_READ),
         "image.upload" => op("image.upload", NonIdempotentWrite, Scope::TERM_WRITE),
         "fleet.status" => op("fleet.status", Read, Scope::FLEET_READ),
+        "daemon.stats" => op("daemon.stats", Read, Scope::FLEET_READ),
         "transcript.subscribe" => op("transcript.subscribe", Read, Scope::TRANSCRIPT_READ),
         "transcript.unsubscribe" => {
             op("transcript.unsubscribe", IdempotentWrite, Scope::TRANSCRIPT_READ)

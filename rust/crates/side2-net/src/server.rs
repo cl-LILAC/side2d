@@ -14,6 +14,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{mpsc, Arc};
+use std::time::Instant;
 
 use crate::ws_v2::find_session_space_id;
 use rand::RngCore;
@@ -60,6 +61,7 @@ use crate::activity_srv::ActivityServer;
 use crate::exec_shell::{exec_shell_argv, unwrap_exec_shell_argv};
 use crate::fleet::FleetMesh;
 use crate::holder::{HeldTerminal, PumpResult, ReplyTo};
+use crate::loop_stats::LoopStats;
 use crate::mcp::{
     mcp_error, mcp_resources_list, mcp_response, mcp_tool_error, mcp_tool_result, mcp_tools_list,
     parse_prompt_v2_opened, row_text, McpReadStep, McpState, PendingPrompt, PendingTerminalRead,
@@ -470,6 +472,7 @@ struct PendingEnter {
 
 pub struct DaemonServer {
     pub(crate) id: DaemonId,
+    pub(crate) loop_stats: LoopStats,
     pub(crate) boot_id: String,
     pub(crate) local_host: String,
     pub(crate) agent_issuer: String,
@@ -693,6 +696,7 @@ impl DaemonServer {
         let images = crate::background::ImageQueue::new(&wakeup_efd, abs_state.clone())?;
         let mut srv = Self {
             id: DaemonId(did),
+            loop_stats: LoopStats::new(),
             boot_id,
             local_host,
             agent_issuer,
@@ -805,6 +809,10 @@ impl DaemonServer {
         if let Some(c) = self.clients.get_mut(&fd) {
             c.drop_flag = true;
         }
+    }
+
+    pub(crate) fn ipc_client_count(&self) -> usize {
+        self.clients.len()
     }
 
     pub(crate) fn holders_dir(&self) -> PathBuf {
@@ -3979,6 +3987,7 @@ impl DaemonServer {
             .map(|c| c.caller.clone())
             .unwrap_or_default();
         let spec = authorize_message(&caller, &msg)?;
+        self.loop_stats.set_detail(spec.name);
         if spec.kind != OpKind::Read && !matches!(msg, Message::AuthenticateToken(_)) {
             self.audit.record(&AuditEntry {
                 ts_ms: wall_now_ms(),
@@ -4928,7 +4937,10 @@ impl DaemonServer {
                     }
                 }
             }
-            match self.handle_request(cfd, pkt.message) {
+            let request_start = Instant::now();
+            let handled = self.handle_request(cfd, pkt.message);
+            self.loop_stats.section("ipc.request", request_start);
+            match handled {
                 Ok((reply, replay_from)) => {
                     self.enqueue_reply(cfd, rid, reply);
                     if let Some(seq) = replay_from {
@@ -5243,6 +5255,7 @@ impl DaemonServer {
             if self.ep.wait(&mut events, timeout).is_err() {
                 break;
             }
+            let iteration_start = Instant::now();
             let list: Vec<(RawFd, epoll::EventFlags)> = events
                 .iter()
                 .map(|ev| (ev.data.u64() as RawFd, ev.flags))
@@ -5252,7 +5265,10 @@ impl DaemonServer {
                 if !self.running {
                     break;
                 }
+                let section_start = Instant::now();
+                let section;
                 if efd == self.listener.as_raw_fd() {
+                    section = "ipc_accept";
                     while let Some(sock) =
                         accept_unix_nonblock(&self.ep, self.listener.as_raw_fd(), "ipc accept")
                     {
@@ -5269,9 +5285,12 @@ impl DaemonServer {
                     }
                 } else if self.ws_v2.accept_if_listener(&self.ep, efd) {
                     // Accepted incoming WS / WSS connection(s)
+                    section = "ws_accept";
                 } else if efd == self.signals.as_raw_fd() {
+                    section = "signal";
                     self.handle_signal();
                 } else if efd == self.wakeup_efd.as_raw_fd() {
+                    section = "worker_results";
                     drain_eventfd(self.wakeup_efd.as_raw_fd());
                     self.poll_lookups();
                     self.poll_resumes();
@@ -5280,16 +5299,20 @@ impl DaemonServer {
                     self.poll_launches();
                     self.poll_mesh_async();
                 } else if tw_fd == Some(efd) {
+                    section = "transcript_watch";
                     self.drain_transcript_watcher(true);
                 } else if self.fleet.owns_fd(efd) {
+                    section = "fleet";
                     self.fleet.on_event(&self.ep, efd, flags);
                     self.drain_fleet_actions();
                 } else if self.mesh_server.as_ref().is_some_and(|m| m.owns_fd(efd)) {
+                    section = "mesh_server";
                     if let Some(mut ms) = self.mesh_server.take() {
                         ms.handle_fd(&self.ep, efd, flags, &mut self.audit);
                         self.mesh_server = Some(ms);
                     }
                 } else if self.activity.owns_fd(efd) {
+                    section = "activity";
                     let snap = if self.activity.is_listener(efd) {
                         self.build_activity_snapshot()
                     } else {
@@ -5298,8 +5321,10 @@ impl DaemonServer {
                     self.activity
                         .on_event(&self.ep, efd, flags, &|| snap.clone());
                 } else if self.masters.contains_key(&efd) {
+                    section = "terminal_io";
                     self.handle_terminal_fd(efd, flags);
                 } else if self.ws_v2.owns_fd(efd) {
+                    section = "ws_v2";
                     let (needs_upgrade, mut texts, _alive) =
                         self.ws_v2.pump_client_io(&self.ep, efd, flags);
                     if needs_upgrade {
@@ -5336,9 +5361,12 @@ impl DaemonServer {
                         texts.extend(pipelined);
                     }
                     for txt in texts {
+                        let request_start = Instant::now();
                         self.handle_ws_v2_message(efd, &txt);
+                        self.loop_stats.section("ws_v2.request", request_start);
                     }
                 } else if self.clients.contains_key(&efd) {
+                    section = "ipc";
                     if flags.intersects(epoll::EventFlags::IN | epoll::EventFlags::RDHUP) {
                         self.read_client(efd);
                     }
@@ -5352,17 +5380,29 @@ impl DaemonServer {
                             c.drop_flag = true;
                         }
                     }
+                } else {
+                    // Event for an fd that was closed earlier in this batch.
+                    section = "stale_fd";
                 }
+                self.loop_stats.section(section, section_start);
             }
 
+            // Sections named `housekeeping.*` are parts of `housekeeping`.
+            let housekeeping_start = Instant::now();
             if self.transcript_watcher.has_pending_work() {
+                let start = Instant::now();
                 self.drain_transcript_watcher(false);
+                self.loop_stats.section("housekeeping.transcript_drain", start);
             }
             self.poll_reconnects();
             self.poll_launches();
             self.poll_mesh_async();
+            let start = Instant::now();
             self.probe_local_agents();
+            self.loop_stats.section("housekeeping.agent_probe", start);
+            let start = Instant::now();
             self.tick_reboot_recovery();
+            self.loop_stats.section("housekeeping.reboot_recovery", start);
 
             // Expire timed-out pending holder RPCs, fleet, mesh, activity & WS idle pings
             let now = steady_now_ms();
@@ -5381,12 +5421,14 @@ impl DaemonServer {
                 self.fleet.forward_from_client(&self.ep, cookie, packet);
             }
             self.drain_fleet_actions();
+            let start = Instant::now();
             self.ws_v2.flush_terminal_frames(
                 &self.ep,
                 &self.terminals,
                 &self.local_host,
                 self.store.workspace(),
             );
+            self.loop_stats.section("housekeeping.ws_frame_flush", start);
             let (dropped, unwatch_paths, dropped_peer_cookies) =
                 self.ws_v2.cleanup_dropped(&self.ep);
             if !dropped.is_empty() {
@@ -5473,8 +5515,14 @@ impl DaemonServer {
             self.drain_fleet_actions();
 
             self.retry_late_holders();
+            let start = Instant::now();
             self.sweep_reaper();
+            self.loop_stats.section("housekeeping.reaper", start);
+            let start = Instant::now();
             self.flush_terminal_timestamps(false);
+            self.loop_stats.section("housekeeping.timestamps_flush", start);
+            self.loop_stats.section("housekeeping", housekeeping_start);
+            self.loop_stats.iteration(iteration_start);
         }
         self.flush_terminal_timestamps(true);
     }

@@ -103,6 +103,25 @@ enum ConnectOutcome {
     ConfirmedDead(String),
 }
 
+/// Holders outlive the daemon and have no terminal of their own, so their
+/// stderr goes to one shared append-only log beside the holders directory.
+const HOLDER_LOG_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Path of the shared holder log, rotated to `holder.log.1` once it is large.
+/// Called in the daemon before forking a holder.
+fn holder_log_path(holders_dir: &Path) -> Option<PathBuf> {
+    let path = holders_dir.parent()?.join("holder.log");
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        if meta.len() >= HOLDER_LOG_MAX_BYTES {
+            let _ = fs::rename(&path, path.with_extension("log.1"));
+        }
+    }
+    Some(path)
+}
+
 fn connect_holder_socket(sock_path: &Path) -> ConnectOutcome {
     let addr = match unix_sockaddr(sock_path) {
         Ok(a) => a,
@@ -1159,6 +1178,8 @@ impl HeldTerminal {
             .collect::<Result<_, _>>()?;
         let mut ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
         ptrs.push(std::ptr::null());
+        let c_log = holder_log_path(holders_dir)
+            .and_then(|p| CString::new(p.as_os_str().as_encoded_bytes()).ok());
 
         let child = unsafe { libc::fork() };
         if child < 0 {
@@ -1184,6 +1205,20 @@ impl HeldTerminal {
                     libc::dup2(devnull, 2);
                     if devnull > 2 {
                         libc::close(devnull);
+                    }
+                }
+                // Startup errors and panic messages would otherwise be lost.
+                if let Some(log) = c_log.as_ref() {
+                    let fd = libc::open(
+                        log.as_ptr(),
+                        libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW,
+                        0o600 as libc::c_uint,
+                    );
+                    if fd >= 0 {
+                        libc::dup2(fd, 2);
+                        if fd > 2 {
+                            libc::close(fd);
+                        }
                     }
                 }
                 let mut empty: libc::sigset_t = std::mem::zeroed();

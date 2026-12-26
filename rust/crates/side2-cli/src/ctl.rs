@@ -56,6 +56,7 @@ fn usage_text() -> &'static str {
   mcp-install <claude|codex|agy|nanocoder> [--profile NAME] [--dry-run] [--config-path PATH]\n\
   register-session <session_id> --harness <name> --external-id <id> [--cwd DIR]\n\
   doctor [--json] [--ws-socket PATH]\n\
+  stats [--json] [--ws-socket PATH]\n\
   recover-sessions [--status] [--session <id>] [--json]\n\
   fleet [list [--json] | reconnect <id>]\n\
   token issue <label> --scopes <csv> [--space <name-or-id>] [--session <id>] [--host <id>] [--ttl <dur>] [--v1-only] [--json]\n\
@@ -1593,6 +1594,29 @@ fn run_ctl_inner(args: &[String]) -> Result<i32, Problem> {
                 }
             }
             let doc = run_doctor(&ws)?;
+            if compact {
+                println!("{}", serde_json::to_string(&doc).unwrap_or_default());
+            } else {
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            }
+            return Ok(0);
+        }
+        "stats" => {
+            let mut ws = derive_ws_unix_path(&sock_path, explicit_ws);
+            let mut compact = false;
+            while i < args.len() {
+                let a = &args[i];
+                i += 1;
+                if a == "--json" {
+                    compact = true;
+                } else if a == "--ws-socket" && i < args.len() {
+                    ws = PathBuf::from(&args[i]);
+                    i += 1;
+                } else {
+                    return Err(Problem::invalid("unknown stats option"));
+                }
+            }
+            let doc = ws_v2_call(&ws, "daemon.stats", json!({}), 5, None)?;
             if compact {
                 println!("{}", serde_json::to_string(&doc).unwrap_or_default());
             } else {

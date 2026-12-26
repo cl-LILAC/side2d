@@ -12,3 +12,25 @@ permissions:
 jobs:
   stack:
     uses: cl-LILAC/cl-side2/.github/workflows/side2-integration.yml@main
+
+  daemon:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    container: archlinux:base-devel
+    steps:
+      - name: Install build and test dependencies
+        run: pacman -Syu --noconfirm --needed git rustup clang python nodejs curl
+      - name: Check out the change under test
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Build side2d and run the Rust tests
+        run: make test JOBS=2
+      - name: Lint
+        run: make lint JOBS=2
+      - name: Run every integration suite
+        run: make test-integration
+      - name: Build the aarch64 binary
+        run: make static-all JOBS=2

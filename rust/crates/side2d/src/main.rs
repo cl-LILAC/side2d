@@ -162,6 +162,7 @@ fn is_ctl_subcmd(s: &str) -> bool {
             | "buf-list"
             | "buf-open"
             | "doctor"
+            | "stats"
             | "token"
             | "mesh"
             | "release"
@@ -197,8 +198,51 @@ fn exit_from_i32(code: i32) -> ExitCode {
     ExitCode::from((code & 0xff) as u8)
 }
 
+/// The release profile aborts on panic, so the hook is the only chance to
+/// record why a daemon or holder died. Holders write this to `holder.log`.
+fn install_panic_hook(args: &[String]) {
+    let mut role = args
+        .first()
+        .and_then(|a| Path::new(a).file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "side2d".into());
+    if let Some(sub) = args.get(1).filter(|a| !a.starts_with('-')) {
+        role.push(' ');
+        role.push_str(sub);
+        if sub == "hold" {
+            if let Some(id) = arg_value(args, "--id") {
+                role.push_str(&format!(" session={id}"));
+            }
+        }
+    }
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "unknown location".into());
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".into());
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        side2_core::log_error(
+            "panic",
+            &format!(
+                "{role} pid={} unix_ms={unix_ms} panicked at {location}: {message}",
+                std::process::id()
+            ),
+        );
+    }));
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
+    install_panic_hook(&args);
     let argv0 = args.first().map(|s| s.as_str()).unwrap_or("side2d");
     let prog = Path::new(argv0)
         .file_name()

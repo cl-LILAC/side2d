@@ -645,7 +645,10 @@ impl DaemonServer {
         };
 
         let op_spec = match authorize_ws_v2_method(&caller, &method, remote_host) {
-            Ok(spec) => spec,
+            Ok(spec) => {
+                self.loop_stats.set_detail(spec.name);
+                spec
+            }
             Err(e) => {
                 self.audit_ws(&caller, &eff_host, &method, "scope", &method, "deny", "permission_denied");
                 self.ws_v2.send_client_json(
@@ -1088,6 +1091,13 @@ impl DaemonServer {
                     "epoch": self.ws_v2.epoch.to_string(),
                     "cursor": self.ws_v2.cursor.to_string(),
                 })))
+            }
+            "daemon.stats" => {
+                let mut stats = self.loop_stats.to_json();
+                stats["terminals"] = json!(self.terminals.len());
+                stats["ipc_clients"] = json!(self.ipc_client_count());
+                stats["ws_clients"] = json!(self.ws_v2.client_count());
+                Ok(Some(stats))
             }
             "resume" => {
                 let req_epoch = req_u64(req, "epoch")?;

@@ -481,6 +481,14 @@ def test_gateway_capacity(exe: str, root: Path):
             assert ui.call("ping")["ok"]
         with closing(UnixWsClient(ws)) as reopened:
             assert reopened.recv_json()["type"] == "welcome"
+            # The reactor latency report covers this request and names its sections.
+            stats = reopened.call("daemon.stats")
+            assert stats["ok"], stats
+            report = stats["payload"]
+            assert report["slow_threshold_ms"] == 20 and report["loop"]["iterations"] > 0, report
+            names = {section["name"] for section in report["sections"]}
+            assert {"ws_v2", "ws_v2.request", "housekeeping"} <= names, names
+            assert report["ws_clients"] >= 1 and report["uptime_ms"] > 0, report
 
 
 def test_handshake_and_framing(ws_sock: str):

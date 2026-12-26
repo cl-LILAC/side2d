@@ -6,6 +6,7 @@ mod background;
 pub mod exec_shell;
 pub mod fleet;
 pub mod holder;
+pub mod loop_stats;
 pub mod mcp;
 mod mcp_edits;
 mod mcp_workspace;

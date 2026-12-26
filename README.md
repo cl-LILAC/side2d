@@ -55,6 +55,12 @@ make build
 # Build and run the Cargo workspace test suite
 make test
 
+# Run every tests/ integration suite against build/side2d in a scratch home
+make test-integration
+
+# Clippy: compiler warnings and correctness lints are errors
+make lint
+
 # Cross-build static x86_64 (dist/side2d) and aarch64 (dist/side2d-arm64) binaries
 make static-all
 
@@ -71,6 +77,9 @@ make install-service
 # Inspect daemon health, listeners, tokens, and mesh pins
 side2ctl status
 side2ctl doctor --json
+
+# Reactor latency: loop p50/p99/max and the slowest sections
+side2ctl stats
 
 # Zero-downtime daemon restart (keeps detached side2d hold PTYs alive)
 make restart-daemon

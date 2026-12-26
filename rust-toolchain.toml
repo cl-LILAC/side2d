@@ -1,0 +1,6 @@
+# One compiler for every host and for CI. Bump deliberately, in its own commit.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+profile = "minimal"

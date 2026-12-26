@@ -611,6 +611,10 @@ impl WsV2State {
         })
     }
 
+    pub fn client_count(&self) -> usize {
+        self.clients.len()
+    }
+
     pub fn owns_fd(&self, fd: RawFd) -> bool {
         self.unix_listener.as_ref().is_some_and(|l| l.as_raw_fd() == fd)
             || self.tcp_listener.as_ref().is_some_and(|l| l.as_raw_fd() == fd)

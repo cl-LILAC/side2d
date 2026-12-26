@@ -220,6 +220,7 @@ indices. Desktop methods require local peer credentials at the hub.
 | buffer.highlights, buffer.proposals, buffer.annotations, buffer.diagnostics | buffer_id | empty items[] on headless builds |
 | buffer.open, buffer.get, buffer.resolve | legacy editor requests | unavailable when buffer_review is false |
 | fleet.status | — | local, hosts[] |
+| daemon.stats | — | uptime_ms, slow_threshold_ms, loop, last_minute, sections[], terminals, ipc_clients, ws_clients |
 | fleet.peer.upsert | peer_id, ssh, label?, auto_connect? | peer description |
 | fleet.peer.remove | peer_id | id, removed |
 | fleet.peer.reconnect | peer_id | id, reconnecting |
