@@ -1549,8 +1549,11 @@ impl FleetMesh {
         if pkt.request_id.0 != 0 {
             if let Some(route) = peer.pending.remove(&pkt.request_id) {
                 self.deliver_routed_reply(id, route, pkt);
-                return;
             }
+            // Otherwise this answers a request that has timed out or whose
+            // client has gone. A push always has request ID zero, so a
+            // late reply must not be handed to every bound client as one.
+            return;
         }
 
         // Unsolicited push events: update mirror and fan out to bound clients.
