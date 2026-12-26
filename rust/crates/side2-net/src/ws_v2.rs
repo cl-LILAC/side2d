@@ -3160,6 +3160,7 @@ pub fn check_ws_v2_auth_and_audit(
             target: target_desc.to_string(),
             decision: "allow".into(),
             outcome: "ok".into(),
+            bytes: 0,
         });
     }
     Ok(spec.kind)

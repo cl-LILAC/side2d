@@ -949,6 +949,7 @@ impl MeshServer {
             target: target.to_string(),
             decision: decision.to_string(),
             outcome: outcome.to_string(),
+    bytes: 0,
         });
     }
 

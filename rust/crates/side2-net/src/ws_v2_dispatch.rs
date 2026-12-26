@@ -555,6 +555,22 @@ impl DaemonServer {
         decision: &str,
         outcome: &str,
     ) {
+        self.audit_ws_bytes(caller, host, op, scope, target, decision, outcome, 0);
+    }
+
+    /// As `audit_ws`, with the payload size of a terminal input request.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn audit_ws_bytes(
+        &self,
+        caller: &CallerContext,
+        host: &str,
+        op: &str,
+        scope: &str,
+        target: &str,
+        decision: &str,
+        outcome: &str,
+        bytes: u64,
+    ) {
         self.audit.record(&AuditEntry {
             ts_ms: wall_now_ms(),
             principal: if caller.principal.is_empty() {
@@ -569,6 +585,7 @@ impl DaemonServer {
             target: target.to_string(),
             decision: decision.to_string(),
             outcome: outcome.to_string(),
+            bytes,
         });
     }
 
@@ -780,7 +797,25 @@ impl DaemonServer {
         match res {
             Ok(Some(payload)) => {
                 if should_audit {
-                    self.audit_ws(&caller, &eff_host, &method, &scope_text, &audit_target, "allow", "ok");
+                    let bytes = if side2_core::is_input_op(&method) {
+                        ["data", "text", "utf8"]
+                            .iter()
+                            .filter_map(|k| lookup_param(&req, k).and_then(Value::as_str))
+                            .map(|v| v.len() as u64)
+                            .sum()
+                    } else {
+                        0
+                    };
+                    self.audit_ws_bytes(
+                        &caller,
+                        &eff_host,
+                        &method,
+                        &scope_text,
+                        &audit_target,
+                        "allow",
+                        "ok",
+                        bytes,
+                    );
                 }
                 self.ws_v2
                     .send_client_json(&self.ep, cfd, &json_ok_response(&req_id, payload));

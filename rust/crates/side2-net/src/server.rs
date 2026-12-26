@@ -456,6 +456,44 @@ impl TerminalInput {
     }
 }
 
+/// What an IPC request acts on, for its audit entry, and the size of its
+/// payload when it is terminal input.
+fn ipc_audit_target(msg: &Message) -> (String, u64) {
+    let session = |sid: SessionId| format!("session:{}", sid.0);
+    match msg {
+        Message::TerminalInputBytes(m) => (session(m.session_id), m.bytes.0.len() as u64),
+        Message::TerminalKeyEvent(m) => (session(m.session_id), m.utf8.0.len() as u64),
+        Message::TerminalPaste(m) => (session(m.session_id), m.utf8.0.len() as u64),
+        Message::TerminalDetach(m) => (session(m.session_id), 0),
+        Message::TerminalResize(m) => (session(m.session_id), 0),
+        Message::TerminalClose(m) => (session(m.session_id), 0),
+        Message::SpaceUpdate(m) => (format!("space:{}", m.space_id.0), 0),
+        Message::SpaceDelete(m) => (format!("space:{}", m.space_id.0), 0),
+        Message::SpaceSelect(m) => (format!("space:{}", m.space_id.0), 0),
+        Message::TabCreate(m) => (format!("space:{}", m.space_id.0), 0),
+        Message::TabUpdate(m) => (format!("tab:{}", m.tab_id.0), 0),
+        Message::TabClose(m) => (format!("tab:{}", m.tab_id.0), 0),
+        Message::TabSelect(m) => (format!("tab:{}", m.tab_id.0), 0),
+        Message::FleetPeerUpsert(m) => (format!("peer:{}", m.spec.id), 0),
+        Message::FleetPeerRemove(m) => (format!("peer:{}", m.id), 0),
+        Message::FleetPeerReconnect(m) => (format!("peer:{}", m.id), 0),
+        _ => (String::new(), 0),
+    }
+}
+
+/// MCP tools that only read. Calls to the others are audited.
+fn mcp_tool_reads_only(name: &str) -> bool {
+    matches!(
+        name,
+        "side2_list_terminals"
+            | "side2_terminal_read"
+            | "side2_list_spaces"
+            | "side2_fleet_status"
+            | "side2_workspace_context"
+            | "list_buffers"
+    )
+}
+
 struct ContextJob {
     owner: u64,
     rid: RequestId,
@@ -569,6 +607,8 @@ pub struct DaemonServer {
     /// Holders whose last reconnect failed transiently: when to try again,
     /// and the delay that was used (doubled on each further failure).
     reconnect_retry: BTreeMap<SessionId, ReconnectRetry>,
+    /// Audit entry of the IPC request being handled, written when it ends.
+    ipc_audit: Option<AuditEntry>,
     /// Terminals a client has sent a signal to. See `ReapCandidate`.
     signalled_by_client: BTreeSet<SessionId>,
     running: bool,
@@ -796,6 +836,7 @@ impl DaemonServer {
             reconnecting: BTreeSet::new(),
             reconnect_queue: VecDeque::new(),
             reconnect_retry: BTreeMap::new(),
+            ipc_audit: None,
             signalled_by_client: BTreeSet::new(),
             running: true,
             next_client_cookie: 1,
@@ -2209,7 +2250,40 @@ impl DaemonServer {
         name: &str,
         args: Value,
     ) {
+        let audit_base = (!mcp_tool_reads_only(name)).then(|| AuditEntry {
+            ts_ms: wall_now_ms(),
+            principal: caller.principal.clone(),
+            token_id: caller.token_id.clone(),
+            host: match args.get("host").and_then(Value::as_str).map(str::trim) {
+                Some(h) if !h.is_empty() => h.to_string(),
+                _ => "local".into(),
+            },
+            op: format!("mcp.{name}"),
+            scope: "mcp".into(),
+            target: args
+                .get("session_id")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                .map(|sid| format!("session:{sid}"))
+                .unwrap_or_default(),
+            decision: "allow".into(),
+            outcome: "ok".into(),
+            bytes: 0,
+        });
         let send_resp = |srv: &mut Self, resp: side2_proto::McpResponse| {
+            if let Some(base) = &audit_base {
+                let failed = resp.json.contains("\"isError\":true") || resp.json.contains("\"error\":");
+                let denied = resp.json.contains("permission_denied");
+                srv.audit.record(&AuditEntry {
+                    decision: if denied { "deny" } else { "allow" }.into(),
+                    outcome: match (denied, failed) {
+                        (true, _) => "permission_denied",
+                        (false, true) => "error",
+                        (false, false) => "ok",
+                    }
+                    .into(),
+                    ..base.clone()
+                });
+            }
             if let Ok(raw) = encode(&Packet {
                 request_id: rid,
                 message: Message::McpResponse(resp),
@@ -2759,6 +2833,13 @@ impl DaemonServer {
         })();
 
         if reply_deferred {
+            // The reply follows once the input is delivered.
+            if let Some(base) = &audit_base {
+                self.audit.record(&AuditEntry {
+                    outcome: "accepted".into(),
+                    ..base.clone()
+                });
+            }
             return;
         }
         match res {
@@ -3489,6 +3570,7 @@ impl DaemonServer {
         self.fail_pending_submit(sid, "terminal closed");
         self.reconnect_retry.remove(&sid);
         self.signalled_by_client.remove(&sid);
+        self.audit.flush_input_for_target(&format!("session:{}", sid.0));
         if let Some(mut t) = self.terminals.remove(&sid) {
             if let Some(fd) = t.raw_fd() {
                 self.ep.delete(fd);
@@ -4130,6 +4212,21 @@ impl DaemonServer {
         }
     }
 
+    /// Write the audit entry of the request that has just been handled.
+    fn finish_ipc_audit(&mut self, error: Option<&Problem>) {
+        let Some(mut entry) = self.ipc_audit.take() else {
+            return;
+        };
+        if let Some(e) = error {
+            let code = crate::ws_v2::map_problem_code(e);
+            if code == "permission_denied" {
+                entry.decision = "deny".into();
+            }
+            entry.outcome = code.into();
+        }
+        self.audit.record(&entry);
+    }
+
     fn handle_request(&mut self, cfd: RawFd, msg: Message) -> Result<(Message, Option<u64>), Problem> {
         if let Message::FleetBind(fb) = msg {
             let (ready, cookie) = self
@@ -4202,19 +4299,46 @@ impl DaemonServer {
             .get(&cfd)
             .map(|c| c.caller.clone())
             .unwrap_or_default();
-        let spec = authorize_message(&caller, &msg)?;
+        let spec = match authorize_message(&caller, &msg) {
+            Ok(spec) => spec,
+            Err(e) => {
+                if e.message.starts_with("permission_denied") {
+                    let spec = side2_core::classify_message(&msg);
+                    self.audit.record(&AuditEntry {
+                        ts_ms: wall_now_ms(),
+                        principal: caller.principal.clone(),
+                        token_id: caller.token_id.clone(),
+                        host: "local".into(),
+                        op: spec.name.to_string(),
+                        scope: side2_core::format_scopes(spec.required_scopes),
+                        target: ipc_audit_target(&msg).0,
+                        decision: "deny".into(),
+                        outcome: "permission_denied".into(),
+                        bytes: 0,
+                    });
+                }
+                return Err(e);
+            }
+        };
         self.loop_stats.set_detail(spec.name);
-        if spec.kind != OpKind::Read && !matches!(msg, Message::AuthenticateToken(_)) {
-            self.audit.record(&AuditEntry {
+        // Written by `finish_ipc_audit` once the outcome is known. A request
+        // that is carried out through another request keeps the outer entry.
+        if spec.kind != OpKind::Read
+            && !matches!(msg, Message::AuthenticateToken(_))
+            && self.ipc_audit.is_none()
+        {
+            let (target, bytes) = ipc_audit_target(&msg);
+            self.ipc_audit = Some(AuditEntry {
                 ts_ms: wall_now_ms(),
                 principal: caller.principal.clone(),
                 token_id: caller.token_id.clone(),
                 host: "local".into(),
                 op: spec.name.to_string(),
                 scope: side2_core::format_scopes(spec.required_scopes),
-                target: String::new(),
+                target,
                 decision: "allow".into(),
                 outcome: "ok".into(),
+                bytes,
             });
         }
 
@@ -4239,6 +4363,7 @@ impl DaemonServer {
                     target: "ipc".into(),
                     decision: if ctx.is_some() { "allow" } else { "deny" }.into(),
                     outcome: if ctx.is_some() { "ok" } else { "invalid_token" }.into(),
+                    bytes: 0,
                 });
                 let Some(mut ctx) = ctx else {
                     // Flush the error and stop consuming pipelined requests.
@@ -5154,7 +5279,9 @@ impl DaemonServer {
                 }
             }
             let request_start = Instant::now();
+            self.ipc_audit = None;
             let handled = self.handle_request(cfd, pkt.message);
+            self.finish_ipc_audit(handled.as_ref().err());
             self.loop_stats.section("ipc.request", request_start);
             match handled {
                 Ok((reply, replay_from)) => {
@@ -5742,6 +5869,7 @@ impl DaemonServer {
 
             self.retry_late_holders();
             self.retry_reconnects(now);
+            self.audit.flush_idle_input(wall_now_ms());
             let start = Instant::now();
             self.sweep_reaper();
             self.loop_stats.section("housekeeping.reaper", start);
