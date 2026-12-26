@@ -22,7 +22,7 @@ use rustix::event::epoll;
 use serde_json::{json, Value};
 use side2_core::{
     allows_host, allows_session, authorize_message, default_config_dir,
-    default_socket, default_state, direct_agent, enforce_resource, flatten_split_nodes, has_scopes,
+    default_socket, default_state, direct_agent_pid, enforce_resource, flatten_split_nodes, has_scopes,
     hash_file_streaming, holder_pty_child, init_log_from_env, load_agent_profiles,
     load_dead_timestamps, load_terminal_timestamps, log_error, log_info, log_warn,
     parse_auto_close_mode,
@@ -1353,9 +1353,13 @@ impl DaemonServer {
                 local_pid
             };
             let proc_info = probe_foreground_agent(if is_held { None } else { master_fd }, root);
+            let allow_exec_shell = self
+                .terminals
+                .get(&sid)
+                .is_some_and(|t| t.supports_exec_shell_submit());
+            let direct_pid = direct_agent_pid(root, &proc_info.harness, allow_exec_shell);
             probe.direct = proc_info.harness != "nanocoder"
-                && proc_info.pid == root
-                && direct_agent(root, &proc_info.harness);
+                && direct_pid.is_some_and(|dp| proc_info.pid == dp);
             probe.process = proc_info;
             let id = probe.process.external_session_id.clone();
             // Do not recursively resolve other terminals while probing. Include

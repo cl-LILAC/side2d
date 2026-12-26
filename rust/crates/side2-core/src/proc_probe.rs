@@ -47,6 +47,7 @@ fn boot_time_sec() -> u64 {
 
 struct TtyProc {
     stopped: bool,
+    parent: libc::pid_t,
     group: libc::pid_t,
     session: libc::pid_t,
     tty: i32,
@@ -58,13 +59,14 @@ fn read_tty_proc(pid: libc::pid_t) -> Option<TtyProc> {
     let end = raw.rfind(')')?;
     let mut fields = raw[end + 1..].split_whitespace();
     let stopped = fields.next()? == "T";
-    let _parent = fields.next()?;
+    let parent = fields.next()?.parse().ok()?;
     let group = fields.next()?.parse().ok()?;
     let session = fields.next()?.parse().ok()?;
     let tty = fields.next()?.parse().ok()?;
     let foreground = fields.next()?.parse().ok()?;
     Some(TtyProc {
         stopped,
+        parent,
         group,
         session,
         tty,
@@ -467,20 +469,83 @@ pub fn native_agent_path(path: &Path, harness: &str) -> bool {
     false
 }
 
-pub fn direct_agent(root: libc::pid_t, harness: &str) -> bool {
+fn is_exec_shell_cmdline(raw: &[u8]) -> bool {
+    let mut parts = raw.split(|&b| b == 0).filter(|s| !s.is_empty());
+    let Some(_exe) = parts.next() else {
+        return false;
+    };
+    let Some(subcmd) = parts.next() else {
+        return false;
+    };
+    let Some(sep) = parts.next() else {
+        return false;
+    };
+    let Some(_inner) = parts.next() else {
+        return false;
+    };
+    subcmd == b"exec-shell" && sep == b"--"
+}
+
+fn is_side2_exec_shell(pid: libc::pid_t) -> bool {
+    let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    let exe_name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if exe_name != "side2d" {
+        return false;
+    }
+    let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    is_exec_shell_cmdline(&cmdline)
+}
+
+/// Resolve the exact foreground PID eligible for guarded `agent.message` submission.
+///
+/// Accepts either:
+/// 1. A direct native agent (`root` is the session leader, foreground pgrp, and verified agent exe), or
+/// 2. When `allow_exec_shell` is true, a verified native agent forked directly by SIDE2's own
+///    `side2d exec-shell -- <agent>` wrapper (still strictly refusing plain shells: once the agent
+///    exits, `exec-shell` `exec`s `$SHELL` in-place, immediately invalidating `is_side2_exec_shell`).
+pub fn direct_agent_pid(
+    root: libc::pid_t,
+    harness: &str,
+    allow_exec_shell: bool,
+) -> Option<libc::pid_t> {
     if root <= 0 || harness.is_empty() {
-        return false;
+        return None;
     }
-    let Some(tty) = read_tty_proc(root) else {
-        return false;
-    };
-    if tty.session != root || tty.foreground != root || tty.tty == 0 {
-        return false;
+    let tty = read_tty_proc(root)?;
+    if tty.session != root || tty.tty == 0 {
+        return None;
     }
-    let Ok(actual) = fs::read_link(format!("/proc/{root}/exe")) else {
-        return false;
-    };
-    native_agent_path(&actual, harness)
+    if tty.foreground == root {
+        let actual = fs::read_link(format!("/proc/{root}/exe")).ok()?;
+        return native_agent_path(&actual, harness).then_some(root);
+    }
+    if !allow_exec_shell || !is_side2_exec_shell(root) {
+        return None;
+    }
+    let fg = tty.foreground;
+    if fg <= 0 || fg == root {
+        return None;
+    }
+    let fg_tty = read_tty_proc(fg)?;
+    if fg_tty.stopped
+        || fg_tty.parent != root
+        || fg_tty.session != root
+        || fg_tty.tty != tty.tty
+        || fg_tty.group != fg
+        || fg_tty.foreground != fg
+    {
+        return None;
+    }
+    let actual = fs::read_link(format!("/proc/{fg}/exe")).ok()?;
+    native_agent_path(&actual, harness).then_some(fg)
+}
+
+pub fn direct_agent(root: libc::pid_t, harness: &str) -> bool {
+    direct_agent_pid(root, harness, false).is_some()
 }
 
 pub fn holder_pty_child(holder_fd: RawFd) -> libc::pid_t {
@@ -535,5 +600,15 @@ mod tests {
         agent.start_time_ms = 0;
         assert!(!agent.has_exited());
         assert!(!agent.released_terminal());
+    }
+
+    #[test]
+    fn exec_shell_cmdline_parser_rejects_plain_shells() {
+        assert!(is_exec_shell_cmdline(
+            b"/home/u/.local/bin/side2d\0exec-shell\0--\0agy\0--resume\0abc\0"
+        ));
+        assert!(!is_exec_shell_cmdline(b"/bin/bash\0-l\0"));
+        assert!(!is_exec_shell_cmdline(b"/home/u/.local/bin/side2d\0exec-shell\0--\0"));
+        assert!(!is_exec_shell_cmdline(b"/home/u/.local/bin/side2d\0daemon\0"));
     }
 }

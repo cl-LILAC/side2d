@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rustix::event::epoll;
-use side2_core::{direct_agent, lock_file, private_directory, probe_foreground_agent, self_exe_path};
+use side2_core::{direct_agent_pid, lock_file, private_directory, probe_foreground_agent, self_exe_path};
 use side2_proto::{
     decode, encode, payload_size, Ack, AgentReport, AgentState, AgentStatusUpdate, AgentSubmit,
     AgentTurnReport, DaemonId, ErrorCode, ErrorResponse, Generation, Message, Packet, Problem,
@@ -19,7 +19,8 @@ use side2_proto::{
     TerminalBlocksRead, TerminalClose, TerminalCreate, TerminalExited, TerminalFrame,
     TerminalInputBytes, TerminalKeyEvent, TerminalList, TerminalListing, TerminalPaste,
     TerminalResize, TerminalScrollbackRead, TerminalSessionRegister, TerminalSignal,
-    TerminalSummary, WireBytes, WIRE_CAP_AGENT_PROMPT_V2, WIRE_CAP_AGENT_SUBMIT,
+    TerminalSummary, WireBytes, WIRE_CAP_AGENT_EXEC_SHELL_SUBMIT, WIRE_CAP_AGENT_PROMPT_V2,
+    WIRE_CAP_AGENT_SUBMIT,
 };
 use side2_vt::{steady_now_ms, wall_now_ms, Terminal, TerminalScreen};
 
@@ -431,7 +432,9 @@ impl HolderServer {
                 self.enqueue(&Packet {
                     request_id: RequestId(0),
                     message: Message::ServerCapabilities(ServerCapabilities {
-                        capabilities: WIRE_CAP_AGENT_SUBMIT | WIRE_CAP_AGENT_PROMPT_V2,
+                        capabilities: WIRE_CAP_AGENT_SUBMIT
+                            | WIRE_CAP_AGENT_PROMPT_V2
+                            | WIRE_CAP_AGENT_EXEC_SHELL_SUBMIT,
                         current_event_seq: 0,
                         oldest_event_seq: 0,
                         replay_gap: false,
@@ -449,9 +452,9 @@ impl HolderServer {
                     Err(Problem::invalid("pending terminal update"))
                 } else {
                     let fg = probe_foreground_agent(self.term.master_raw_fd(), self.term.pid);
-                    let direct = direct_agent(self.term.pid, &m.harness);
+                    let direct_pid = direct_agent_pid(self.term.pid, &m.harness, true);
                     self.term
-                        .submit_agent(&m, direct, fg.pid, &fg.harness, &fg.external_session_id)
+                        .submit_agent(&m, direct_pid, fg.pid, &fg.harness, &fg.external_session_id)
                         .map(|_| Message::Ack(Ack {}))
                 }
             }
@@ -1093,7 +1096,9 @@ impl HeldTerminal {
             pending_rpcs: BTreeMap::new(),
             screen,
             agent_status,
-            holder_capabilities: WIRE_CAP_AGENT_SUBMIT | WIRE_CAP_AGENT_PROMPT_V2,
+            holder_capabilities: WIRE_CAP_AGENT_SUBMIT
+                | WIRE_CAP_AGENT_PROMPT_V2
+                | WIRE_CAP_AGENT_EXEC_SHELL_SUBMIT,
             summary,
             created_at_ms,
             last_activity_ms,
@@ -1916,13 +1921,17 @@ impl HeldTerminal {
         self.local.is_some() || (self.holder_capabilities & WIRE_CAP_AGENT_PROMPT_V2) != 0
     }
 
+    pub fn supports_exec_shell_submit(&self) -> bool {
+        self.local.is_some() || (self.holder_capabilities & WIRE_CAP_AGENT_EXEC_SHELL_SUBMIT) != 0
+    }
+
     pub fn submit_local_agent(&mut self, req: &AgentSubmit) -> Result<(), Problem> {
         let Some(local) = &mut self.local else {
             return Err(Problem::invalid("not a local terminal"));
         };
         let fg = probe_foreground_agent(local.master_raw_fd(), local.pid);
-        let direct = direct_agent(local.pid, &req.harness);
-        local.submit_agent(req, direct, fg.pid, &fg.harness, &fg.external_session_id)?;
+        let direct_pid = direct_agent_pid(local.pid, &req.harness, true);
+        local.submit_agent(req, direct_pid, fg.pid, &fg.harness, &fg.external_session_id)?;
         self.last_activity_ms = local.last_activity_ms;
         Ok(())
     }

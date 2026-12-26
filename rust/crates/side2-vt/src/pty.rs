@@ -753,12 +753,15 @@ impl Terminal {
     pub fn submit_agent(
         &mut self,
         req: &side2_proto::AgentSubmit,
-        direct_ok: bool,
+        direct_pid: Option<libc::pid_t>,
         fg_pid: libc::pid_t,
         fg_harness: &str,
         fg_ext_id: &str,
     ) -> Result<(), Problem> {
         let refuse = || Problem::invalid("agent is not ready");
+        let Some(target_pid) = direct_pid else {
+            return Err(refuse());
+        };
         let status = self.current_agent_status();
         let Some(fd) = self.master_raw_fd() else {
             return Err(refuse());
@@ -781,7 +784,7 @@ impl Terminal {
         {
             return Err(refuse());
         }
-        if fg_pid != self.pid
+        if fg_pid != target_pid
             || fg_harness != req.harness
             || (!fg_ext_id.is_empty() && fg_ext_id != req.external_session_id)
         {
@@ -790,7 +793,7 @@ impl Terminal {
         let mut pending: libc::c_int = 0;
         let fg_pgrp = unsafe { libc::tcgetpgrp(fd) };
         let fion_rc = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut pending) };
-        if !direct_ok || fg_pgrp != self.pid || fion_rc != 0 || pending != 0 {
+        if fg_pgrp != target_pid || fion_rc != 0 || pending != 0 {
             return Err(refuse());
         }
         let payload = format!("\x1b[200~{}\x1b[201~\r", req.text);
