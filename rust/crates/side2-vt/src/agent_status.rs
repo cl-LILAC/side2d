@@ -1042,6 +1042,22 @@ pub fn valid_agent_text(text: &str) -> bool {
     true
 }
 
+fn is_empty_agy_prompt(prompt: &str, cursor_x: u16) -> bool {
+    if prompt == ">" {
+        return true;
+    }
+    if cursor_x != 2 {
+        return false;
+    }
+    matches!(
+        prompt,
+        "> Accept-edits mode: file edits auto-approved (shift+tab to cycle)"
+            | "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"
+            | "> Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)"
+            | "> Plan mode: research & plan only (shift+tab to cycle)"
+    )
+}
+
 pub fn empty_agent_prompt(frame: &TerminalFrame, harness: &str, prompt_v2: bool) -> bool {
     if !frame.is_full_snapshot
         || !frame.cursor.visible
@@ -1073,8 +1089,9 @@ pub fn empty_agent_prompt(frame: &TerminalFrame, harness: &str, prompt_v2: bool)
         }
         if padded {
             let footer = &lines[y + 2];
+            let line_y = lines[y].trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
             if harness != "agy"
-                || lines[y] != ">"
+                || !is_empty_agy_prompt(line_y, frame.cursor.x)
                 || !(footer == "? for shortcuts" || footer.starts_with("? for shortcuts  "))
                 || lines[y + 3..].iter().any(|r| !r.is_empty())
             {
@@ -1092,7 +1109,7 @@ pub fn empty_agent_prompt(frame: &TerminalFrame, harness: &str, prompt_v2: bool)
     let empty = (harness == "codex"
         && (prompt == "›" || prompt == "› Ask Codex to do anything"))
         || (harness == "claude" && (prompt == "❯" || nbsp))
-        || (harness == "agy" && prompt == ">");
+        || (harness == "agy" && is_empty_agy_prompt(prompt, frame.cursor.x));
     if !empty {
         return false;
     }

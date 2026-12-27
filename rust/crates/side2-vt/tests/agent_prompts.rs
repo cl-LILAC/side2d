@@ -63,11 +63,28 @@ fn only_supported_empty_prompt_layouts_allow_submission() {
         ("claude", 21, "❯\u{a0}\u{a0}"),
         ("claude", 21, "❯\u{200b}"),
         ("agy", 13, "> draft"),
+        ("agy", 21, "> Auto mode: please fix this"),
     ] {
         assert!(
             !empty_agent_prompt(&prompt(y, text), harness, true),
             "{harness} {text:?}"
         );
+    }
+
+    // Antigravity CLI 1.6.4 renders built-in mode hints inside the empty `>` prompt at cursor.x == 2.
+    for placeholder in [
+        "> Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+        "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+        "> Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+        "> Plan mode: research & plan only (shift+tab to cycle)",
+    ] {
+        for y in [13usize, 21usize] {
+            let f = prompt(y, placeholder);
+            assert!(empty_agent_prompt(&f, "agy", true), "y={y} {placeholder}");
+            let mut moved_cursor = f.clone();
+            moved_cursor.cursor.x = 1;
+            assert!(!empty_agent_prompt(&moved_cursor, "agy", true));
+        }
     }
 }
 

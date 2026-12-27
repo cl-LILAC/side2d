@@ -72,6 +72,34 @@ fn s2f2_text_and_space_runs_with_stream_id() {
 fn frozen_ordinals_and_caps() {
     assert_eq!(Message::VARIANT_COUNT, 150);
     assert_eq!(WIRE_CAP_TRANSCRIPT_BLOCKS, 1 << 17);
+    assert_eq!(WIRE_CAP_AGENT_EXEC_SHELL_SUBMIT, 1 << 18);
+    let all_caps = [
+        WIRE_CAP_COMPACT_FRAMES,
+        WIRE_CAP_EVENT_REPLAY,
+        WIRE_CAP_TRANSCRIPT_PUSH,
+        WIRE_CAP_FLEET_MESH,
+        WIRE_CAP_HEARTBEAT,
+        WIRE_CAP_IMAGE_FETCH,
+        WIRE_CAP_TERMINAL_RENAME,
+        WIRE_CAP_LIFECYCLE_EVENTS,
+        WIRE_CAP_TAB_UPDATE_IF_REVISION,
+        WIRE_CAP_TERMINAL_SEND_SIGNAL,
+        WIRE_CAP_WORKSPACE_EDITS,
+        WIRE_CAP_IMAGE_UPLOAD,
+        WIRE_CAP_AGENT_V1,
+        WIRE_CAP_AGENT_SUBMIT,
+        WIRE_CAP_AGENT_PROMPT_V2,
+        WIRE_CAP_PROMPT_V2,
+        WIRE_CAP_MCP_WORKSPACE,
+        WIRE_CAP_TRANSCRIPT_BLOCKS,
+        WIRE_CAP_AGENT_EXEC_SHELL_SUBMIT,
+    ];
+    let mut seen_bits = 0u64;
+    for cap in all_caps {
+        assert_eq!(cap.count_ones(), 1, "capability must be a single bit: {cap:#x}");
+        assert_eq!(seen_bits & cap, 0, "duplicate capability bit: {cap:#x}");
+        seen_bits |= cap;
+    }
     assert_eq!(Message::TranscriptBlock(Default::default()).opcode(), 149);
     assert_eq!(PROTOCOL_VERSION, 1);
     assert_eq!(WIRE_CAP_PROMPT_V2, 1 << 15);
